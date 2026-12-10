@@ -437,6 +437,21 @@ def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter, store=N
     return out
 
 
+def _skip_summary(skips: list[dict]) -> list[dict]:
+    """Group skip reasons ('only 34 days of history' -> 'only N days of history') with counts and examples."""
+    import re
+
+    groups: dict = {}
+    for s in skips:
+        key = (s["stage"], re.sub(r"[\d.,]+", "N", s["reason"]))
+        g = groups.setdefault(key, {"stage": s["stage"], "reason": key[1], "count": 0, "fno": 0, "examples": []})
+        g["count"] += 1
+        g["fno"] += int(bool(s["in_fno"]))
+        if len(g["examples"]) < 6:
+            g["examples"].append(s["symbol"])
+    return sorted(groups.values(), key=lambda g: -g["count"])
+
+
 def _other_build_running() -> int | None:
     """PID of another live plan build (fresh status from a different, alive process), else None."""
     import json
@@ -462,6 +477,13 @@ def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep:
     from .candles import historical_to_frame
 
     last = store.last_daily_date(sym)
+    if last:   # heal a short or corrupt cache (interrupted first download, bad dates): refetch the full history
+        n = len(store.load_daily(sym))
+        bad_date = last > (now.date() + timedelta(days=1)).isoformat()
+        if n < (200 if deep else 100) or bad_date:
+            if bad_date:
+                store.conn.execute("DELETE FROM daily_candles WHERE symbol=?", (sym,))
+            last = None
     if last and (now.date() - date.fromisoformat(last)).days < 150:
         windows = [(datetime.fromisoformat(last).replace(tzinfo=now.tzinfo) - timedelta(days=3), now)]
     else:
@@ -624,55 +646,72 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         fut_state = {"ok": True, "fails": 0}
         etf_syms = set(shares.loc[shares["is_etf"], "symbol"]) if "is_etf" in shares else set()
         chain_state = {"ok": True, "fails": 0, "reason": None}
+        skips: list[dict] = []   # why a symbol is not in the plan (shown in the dashboard's diagnostics)
+
+        def skip(sym, stage, reason):
+            skips.append({"symbol": sym, "in_fno": sym in fno_syms, "stage": stage, "reason": reason})
+
+        def _fno_row(sym, a):
+            """F&O row for one underlying: price levels + option chain (OI) + futures."""
+            s_cs, s_cr = cs[cs.underlying == sym], cr[cr.underlying == sym]
+            if s_cs.empty and chain_state["ok"]:
+                s_cs, s_cr = fetch_chain_now(groww, store, sym, info[sym], now, limiter, chain_state, cfg)
+            hist = ivh[ivh.underlying == sym]["atm_iv"] if not ivh.empty else None
+            ctx = fno_context(s_cs, s_cr, hist)
+            if s_cs.empty:
+                ctx["oi_view"] = "OI not available: " + (chain_state["reason"] or "Groww returned no option data")
+            if ctx.get("atm_iv"):
+                store.save_iv(sym, today, ctx["atm_iv"])
+            last_rows = s_cr[s_cr["ts"] == s_cr["ts"].max()] if not s_cr.empty else s_cr
+            atm_prem, spreads = None, {}
+            if not last_rows.empty and not s_cs.empty:
+                atm = s_cs.iloc[-1]["atm"]
+                ce = last_rows[(last_rows.side == "CE") & (last_rows.strike == atm)]["ltp"]
+                atm_prem = float(ce.iloc[0]) if not ce.empty and pd.notna(ce.iloc[0]) else None
+                lot = info[sym].get("lot_size")
+                for side in ("CE", "PE"):
+                    sp = spread_idea(last_rows, side, a["close"], a["atr"], lot)
+                    if sp:
+                        spreads[side] = sp
+            fv = {}
+            fgs = info[sym].get("fut_groww_symbol")
+            if fgs and fut_state["ok"]:
+                try:
+                    fv = futures_view(fetch_fno_daily(groww, fgs, info[sym].get("exchange", ex), "FNO", now, limiter),
+                                      a["close"])
+                    fut_state["fails"] = 0
+                except Exception as e:
+                    fut_state["fails"] += 1
+                    if is_forbidden(e) or fut_state["fails"] >= 5:
+                        fut_state["ok"] = False
+                        log.warning("Futures data unavailable from Groww (%s); skipping futures analysis.",
+                                    PLAIN[classify_error(e)])
+            return build_fno_row(sym, a, ctx, info[sym].get("lot_size"), atm_prem, spreads, cfg, fv)
+
         for sym, df in daily.items():
             try:
                 a = analyse(df, bench if sym != "NIFTY" else None)
                 if not a:
+                    skip(sym, "analysis", f"only {len(df)} days of price history (needs 60)")
                     continue
                 analysed[sym] = a
                 if sym in fno_syms:
-                    s_cs, s_cr = cs[cs.underlying == sym], cr[cr.underlying == sym]
-                    if s_cs.empty and chain_state["ok"]:
-                        s_cs, s_cr = fetch_chain_now(groww, store, sym, info[sym], now, limiter, chain_state, cfg)
-                    hist = ivh[ivh.underlying == sym]["atm_iv"] if not ivh.empty else None
-                    ctx = fno_context(s_cs, s_cr, hist)
-                    if s_cs.empty:
-                        ctx["oi_view"] = "OI not available: " + (chain_state["reason"] or "Groww returned no option data")
-                    if ctx.get("atm_iv"):
-                        store.save_iv(sym, today, ctx["atm_iv"])
-                    last_rows = s_cr[s_cr["ts"] == s_cr["ts"].max()] if not s_cr.empty else s_cr
-                    atm_prem, spreads = None, {}
-                    if not last_rows.empty and not s_cs.empty:
-                        atm = s_cs.iloc[-1]["atm"]
-                        ce = last_rows[(last_rows.side == "CE") & (last_rows.strike == atm)]["ltp"]
-                        atm_prem = float(ce.iloc[0]) if not ce.empty and pd.notna(ce.iloc[0]) else None
-                        lot = info[sym].get("lot_size")
-                        for side in ("CE", "PE"):
-                            sp = spread_idea(last_rows, side, a["close"], a["atr"], lot)
-                            if sp:
-                                spreads[side] = sp
-                    fv = {}
-                    fgs = info[sym].get("fut_groww_symbol")
-                    if fgs and fut_state["ok"]:
-                        try:
-                            fv = futures_view(fetch_fno_daily(groww, fgs, info[sym].get("exchange", ex), "FNO", now, limiter),
-                                              a["close"])
-                            fut_state["fails"] = 0
-                        except Exception as e:
-                            fut_state["fails"] += 1
-                            if is_forbidden(e) or fut_state["fails"] >= 5:
-                                fut_state["ok"] = False
-                                log.warning("Futures data unavailable from Groww (%s); skipping futures analysis.",
-                                            PLAIN[classify_error(e)])
-                    fno_rows.append(build_fno_row(sym, a, ctx, info[sym].get("lot_size"), atm_prem, spreads, cfg, fv))
+                    try:
+                        fno_rows.append(_fno_row(sym, a))
+                    except Exception as e:   # OI / futures trouble: still list the idea with price levels only
+                        skip(sym, "options data", f"{type(e).__name__}: {e}")
+                        fno_rows.append(build_fno_row(sym, a, {"oi_view": f"OI not available ({type(e).__name__})"},
+                                                      info[sym].get("lot_size"), None, {}, cfg, {}))
                 if sym not in INDEX_NAMES:
                     t = a.get("turnover_cr")
                     if t is not None and not math.isnan(t) and t < cfg["shares"]["min_turnover_cr"]:
                         low_turnover += 1
+                        skip(sym, "liquidity", f"trades only ₹{t:.1f} cr a day (minimum {cfg['shares']['min_turnover_cr']} cr)")
                         continue
                     share_rows.append(build_share_row(sym, a, sym in fno_syms, cfg, sym in etf_syms))
             except Exception as e:  # one bad symbol must never stop the whole plan
                 skipped_analysis.append(sym)
+                skip(sym, "analysis", f"{type(e).__name__}: {e}")
                 log.warning("%s: skipped in analysis (%s: %s).", sym, type(e).__name__, e)
         if skipped_analysis:
             log.warning("%d symbols skipped during analysis because of bad or missing data: %s",
@@ -717,7 +756,15 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         sh_df = pd.DataFrame(share_rows)
         if not sh_df.empty:
             sh_df = sh_df.reindex(sh_df["score"].abs().sort_values(ascending=False).index).reset_index(drop=True)
-        store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track, extra={"plan_commodities": commodities},
+        for sym, (kind, _t) in failed.items():
+            skip(sym, "download", PLAIN[kind])
+        not_downloaded = [t[0] for t in targets if t[0] not in daily and t[0] not in failed]
+        for sym in not_downloaded:
+            skip(sym, "download", "no data returned")
+        trades_df = pd.DataFrame(trades)
+        extra = {"plan_commodities": commodities, "plan_skips": pd.DataFrame(skips),
+                 "plan_trades": trades_df.dropna(subset=["r"]) if not trades_df.empty else trades_df}
+        store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track, extra=extra,
                         mood={"value": mood["value"], "zone": mood["zone"], "advice": advice(mood["value"]),
                               "components": mood["components"],
                               "stats": {"shares_in_list": int(len(shares)), "downloaded": int(len(daily)),
@@ -725,7 +772,9 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                                         "too_short_history": max(0, int(len(daily) - len(analysed) - len(skipped_analysis))),
                                         "low_turnover": int(low_turnover), "share_rows": int(len(share_rows)),
                                         "share_setups": int(sum(not r["action"].startswith("Watch") for r in share_rows)),
-                                        "failed_download": int(len(failed))}})
+                                        "failed_download": int(len(failed)),
+                                        "fno_underlyings": int(len(fno)), "fno_rows": int(len(fno_df)),
+                                        "skips_by_reason": _skip_summary(skips)}})
         n_setups = int(sum(not r["action"].startswith("Watch") for r in share_rows))
         msg = (f"Plan for {pdate} ready: {len(fno_df)} F&O underlyings, {len(sh_df)} shares ranked "
                f"({n_setups} with a trade setup), "

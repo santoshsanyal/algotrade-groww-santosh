@@ -84,7 +84,14 @@ class Store:
         df = self.query("SELECT date AS time, open, high, low, close, volume FROM daily_candles WHERE symbol=? ORDER BY date",
                         (symbol,))
         if not df.empty:
-            df["time"] = pd.to_datetime(df["time"]).dt.tz_localize("Asia/Kolkata")
+            from .candles import clean_ohlc
+
+            df["time"] = pd.to_datetime(df["time"], errors="coerce")
+            today = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize()
+            df = df[(df["time"] >= "2000-01-01") & (df["time"] <= today + pd.Timedelta(days=1))]
+            df = clean_ohlc(df)
+            if not df.empty:
+                df["time"] = df["time"].dt.tz_localize("Asia/Kolkata")
         return df
 
     def last_daily_date(self, symbol: str) -> str | None:

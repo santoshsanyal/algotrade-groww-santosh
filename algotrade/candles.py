@@ -70,5 +70,21 @@ def historical_to_frame(resp: dict) -> pd.DataFrame:
         unit = "ms" if t.max() > 1e11 else "s"
         df["time"] = pd.to_datetime(t, unit=unit, utc=True).dt.tz_convert(IST)
     else:
-        df["time"] = pd.to_datetime(t).dt.tz_localize(IST) if pd.to_datetime(t).dt.tz is None else pd.to_datetime(t)
-    return df
+        parsed = pd.to_datetime(t, errors="coerce")
+        df["time"] = parsed.dt.tz_localize(IST) if parsed.dt.tz is None else parsed.dt.tz_convert(IST)
+    return clean_ohlc(df.dropna(subset=["time"]))
+
+
+def clean_ohlc(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop unusable candles: missing or zero/negative prices (Groww can send a 0-price placeholder candle),
+    and make high/low consistent with open/close."""
+    if df.empty:
+        return df
+    px = ["open", "high", "low", "close"]
+    for c in px:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=px)
+    df = df[(df[px] > 0).all(axis=1)].copy()
+    df["high"] = df[px].max(axis=1)
+    df["low"] = df[px].min(axis=1)
+    return df.reset_index(drop=True)

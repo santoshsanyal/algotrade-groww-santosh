@@ -10,6 +10,14 @@ import pandas as pd
 INDEX_NAMES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"}
 
 
+def tok(x) -> str:
+    """Exchange tokens as clean strings ('2885', not '2885.0' when pandas read the column as float)."""
+    if x is None or (isinstance(x, float) and x != x):
+        return ""
+    t = str(x).strip()
+    return t[:-2] if t.endswith(".0") and t[:-2].isdigit() else t
+
+
 def options_frame(instruments: pd.DataFrame, exchange: str = "NSE") -> pd.DataFrame:
     df = instruments[
         (instruments["exchange"] == exchange)
@@ -42,7 +50,7 @@ def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None
         if not u.get("include_all_fno_stocks", True):
             opts = opts[opts["underlying_symbol"].isin(u["indices"] + ["SENSEX", "BANKEX"])]
         cash = instruments[(instruments["exchange"] == ex) & (instruments["segment"] == "CASH")]
-        tok2gs = (dict(zip(cash["exchange_token"].astype(str), cash["groww_symbol"]))
+        tok2gs = (dict(zip(cash["exchange_token"].map(tok), cash["groww_symbol"]))
                   if {"groww_symbol", "exchange_token"} <= set(cash.columns) else {})
         futs = instruments[(instruments["exchange"] == ex) & (instruments["segment"] == "FNO") &
                            (instruments["instrument_type"] == "FUT")].copy()
@@ -55,15 +63,15 @@ def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None
                 continue
             exp = g["expiry_date"].min()
             near = g[g["expiry_date"] == exp]
-            tok = near["underlying_exchange_token"].iloc[0]
+            utok = tok(near["underlying_exchange_token"].iloc[0])
             f = futs[futs["underlying_symbol"] == sym].sort_values("expiry_date") if not futs.empty else futs
             rows.append({
                 "underlying": sym, "exchange": ex,
                 "is_index": sym in INDEX_NAMES,
                 "nearest_expiry": exp,
                 "lot_size": int(near["lot_size"].dropna().iloc[0]) if near["lot_size"].notna().any() else None,
-                "underlying_exchange_token": tok,
-                "groww_symbol": tok2gs.get(str(tok)) or f"{ex}-{sym}",
+                "underlying_exchange_token": utok,
+                "groww_symbol": tok2gs.get(utok) or f"{ex}-{sym}",
                 "n_strikes": near["strike_price"].nunique(),
                 "fut_groww_symbol": f["groww_symbol"].iloc[0] if not f.empty and "groww_symbol" in f else None,
                 "fut_trading_symbol": f["trading_symbol"].iloc[0] if not f.empty else None,

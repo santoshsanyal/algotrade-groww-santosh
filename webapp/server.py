@@ -321,6 +321,13 @@ def get_health():
     return _health
 
 
+@app.get("/api/diagnose")
+def diagnose(live: bool = True):
+    from algotrade.diagnose import report
+
+    return {"text": report(store=store(), cfg=cfg(), live=live)}
+
+
 @app.get("/api/glossary")
 def glossary():
     from webapp.glossary import GLOSSARY, GRADE_TEXT

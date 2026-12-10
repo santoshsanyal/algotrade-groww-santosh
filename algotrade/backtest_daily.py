@@ -14,6 +14,8 @@ import pandas as pd
 from .analysis import analyse
 
 COST_PCT = 0.1
+MAX_GAP = 0.20          # a >20% overnight jump is a split/bonus or a bad candle, not a tradable move
+MIN_RISK_PCT = 0.15     # stops closer than 0.15% of price make R meaningless (bad or frozen candles)
 
 
 def simulate_next_day(a: dict, nxt: pd.Series, side: str) -> float | None:
@@ -49,11 +51,19 @@ def simulate_next_day(a: dict, nxt: pd.Series, side: str) -> float | None:
 
 
 def backtest_symbol(df: pd.DataFrame, bench: pd.DataFrame | None, days: int = 60) -> list[dict]:
-    df = df.reset_index(drop=True)
+    from .candles import clean_ohlc
+
+    df = clean_ohlc(df.copy())
     out = []
     t = pd.to_datetime(df["time"])
     bt = pd.to_datetime(bench["time"]) if bench is not None else None
     for i in range(max(60, len(df) - 1 - days), len(df) - 1):
+        nxt, cur = df.iloc[i + 1], df.iloc[i]
+        try:
+            if abs(float(nxt["open"]) / float(cur["close"]) - 1) > MAX_GAP or (t.iloc[i + 1] - t.iloc[i]).days > 10:
+                continue
+        except (ZeroDivisionError, ValueError, TypeError):
+            continue
         hist = df.iloc[max(0, i - 259): i + 1]
         b = bench[bt.dt.date <= t.iloc[i].date()].tail(260) if bench is not None else None
         a = analyse(hist, b)
@@ -61,7 +71,10 @@ def backtest_symbol(df: pd.DataFrame, bench: pd.DataFrame | None, days: int = 60
             continue
         sides = ["LONG", "SHORT"] if a["setup"] == "BOTH" else [a["setup"]]
         for side in sides:
-            r = simulate_next_day(a, df.iloc[i + 1], side)
+            e, st = (a["long_entry"], a["long_stop"]) if side == "LONG" else (a["short_entry"], a["short_stop"])
+            if not e or abs(e - st) / e * 100 < MIN_RISK_PCT:
+                continue
+            r = simulate_next_day(a, nxt, side)
             out.append({"date": str(t.iloc[i].date()), "side": side, "setup": a["setup"], "grade": a["grade"],
                         "triggered": r is not None, "r": r})
     return out

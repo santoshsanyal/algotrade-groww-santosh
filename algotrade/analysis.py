@@ -158,7 +158,9 @@ def grade_for(score: float) -> str:
 
 def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
     """Full analysis of one symbol. Returns None if there is too little history."""
-    df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    from .candles import clean_ohlc
+
+    df = clean_ohlc(df.copy())
     if len(df) < 60:
         return None
     if "volume" not in df:

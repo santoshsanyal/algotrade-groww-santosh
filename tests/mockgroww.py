@@ -55,12 +55,13 @@ class MockGroww:
     SEGMENT_CASH, SEGMENT_FNO = "CASH", "FNO"
 
     def __init__(self, today: datetime | None = None, forbid_market_data=False, forbid_chain=False,
-                 rate_limit_every=0, mcx=True):
+                 rate_limit_every=0, mcx=True, zero_candles=False):
         self.today = today or datetime.now(IST)
         self.forbid_market_data = forbid_market_data
         self.forbid_chain = forbid_chain
         self.rate_limit_every = rate_limit_every
         self.mcx = mcx
+        self.zero_candles = zero_candles   # Groww-style placeholder candles with 0 prices for stocks
         self.calls = {"hist": 0, "chain": 0, "ltp": 0}
         days = pd.bdate_range(end=self.today.date(), periods=420)
         self.days = [pd.Timestamp(d).tz_localize(IST) + pd.Timedelta(hours=9, minutes=15) for d in days]
@@ -175,6 +176,12 @@ class MockGroww:
             return {"candles": []}
         d = df[(df["time"] >= st.normalize()) & (df["time"] <= en)]
         fut = groww_symbol.endswith("FUT")
+        if self.zero_candles and segment == "CASH" and key in STOCKS:
+            rows = [[int(r.time.timestamp()), r.open, r.high, r.low, r.close, r.volume, None] for r in d.itertuples()]
+            if len(rows) > 30:
+                rows[-12] = [rows[-12][0], 0, 0, 0, 0, 0, None]     # a zero candle inside the history
+            rows.append([int((d["time"].iloc[-1] + pd.Timedelta(days=1)).timestamp()), 0.0, 0.0, 0.0, 0.0, 0, None])
+            return {"candles": rows}
         return {"candles": [[int(r.time.timestamp()), r.open * (1.003 if fut else 1), r.high, r.low,
                              r.close * (1.003 if fut else 1), r.volume] + ([r.oi] if (fut or segment != "CASH") else [])
                             for r in d.itertuples()]}

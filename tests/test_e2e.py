@@ -135,6 +135,39 @@ def test_card_sizing_follows_settings(home):
     assert big.risk_rupees <= 100000 * 0.02
 
 
+def test_zero_price_candles_do_not_drop_stocks_or_wreck_the_track_record(home):
+    """Real-account bug: F&O stocks vanished from the plan and the track record showed −6.5R per trade."""
+    _, store, _ = build(home, MockGroww(zero_candles=True))
+    _, _, fno, shares, track = store.latest_plan()
+    assert set(fno["underlying"]) == {s for s, v in STOCKS.items() if v[2]} | set(INDICES)
+    assert {"RELIANCE", "SBIN", "MRF"} <= set(shares["symbol"])
+    trades = store.plan_table("plan_trades")
+    assert trades["r"].min() > -4 and abs(trades["r"].mean()) < 1.5
+    assert (store.load_daily("RELIANCE")[["open", "close"]] > 0).all().all()
+
+
+def test_short_cache_is_refilled(home):
+    cfg, store, g = build(home)
+    store.conn.execute("DELETE FROM daily_candles WHERE symbol='RELIANCE' AND date < date('now', '-40 days')")
+    store.conn.commit()
+    assert len(store.load_daily("RELIANCE")) < 60
+    prep.run(g, store, cfg, RateLimiter(FAST["per_sec"], FAST["per_min"]))
+    assert len(store.load_daily("RELIANCE")) > 200
+    assert "RELIANCE" in set(store.latest_plan()[2]["underlying"])
+
+
+def test_skip_reasons_and_diagnostic_report(home):
+    from algotrade.diagnose import report
+    cfg, store, g = build(home)
+    sk = store.plan_table("plan_skips")
+    assert {"ILLIQUID"} <= set(sk["symbol"]) and sk["reason"].str.contains("cr a day").any()
+    mood = store.latest_mood()
+    assert mood["stats"]["fno_underlyings"] == 13 and mood["stats"]["skips_by_reason"]
+    text = report(g, store, cfg, live=True)
+    for must in ("Last plan", "Why symbols are missing", "Cached daily history", "F&O universe: 13", "RELIANCE (NSE-RELIANCE)"):
+        assert must in text, must
+
+
 def test_plan_without_option_chain_access(home):
     build(home, MockGroww(forbid_chain=True))
     assert status(home)["state"] == "done"

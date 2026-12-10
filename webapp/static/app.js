@@ -228,13 +228,16 @@ function renderPlanHero() {
     ${st.running ? `<div class="small">${esc(st.message || "")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>` : ""}
     ${!st.running && (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin-bottom:8px">⚠️ ${esc(st.message)}</div>` : ""}
     <div class="stats" style="margin-top:10px">
-      <div class="stat"><div class="k">F&O underlyings</div><div class="v">${P.fno.length}</div></div>
+      <div class="stat"><div class="k">F&O underlyings</div><div class="v">${P.fno.length}${stats.fno_underlyings && stats.fno_underlyings !== P.fno.length ? ` <span class="muted small">of ${stats.fno_underlyings}</span>` : ""}</div></div>
       <div class="stat"><div class="k">Shares ranked</div><div class="v">${P.shares.length}</div></div>
       <div class="stat"><div class="k">With a setup</div><div class="v">${setups}</div></div>
       <div class="stat"><div class="k">Risk per trade</div><div class="v">${rupee(P.settings.risk_per_trade)}</div></div>
       ${th ? `<div class="stat" title="Same setups on the last ${P.backtest_days} trading days"><div class="k">Past win rate</div><div class="v">${fmt0(th.win)}%</div></div>
       <div class="stat"><div class="k">Avg per trade</div><div class="v ${th.r >= 0 ? "up" : "down"}">${th.r >= 0 ? "+" : ""}${fmt(th.r)}R</div></div>` : ""}
     </div>
+    ${(stats.skips_by_reason || []).length ? `<details style="margin-top:10px"><summary class="small" style="cursor:pointer">Why aren't all ${stats.fno_underlyings || ""} F&O underlyings and ${stats.shares_in_list || ""} shares in the plan?</summary>
+      <div class="small" style="margin-top:6px">${stats.skips_by_reason.slice(0, 8).map((g) => `<div style="margin:3px 0"><b>${fmt0(g.count)}</b> ${esc(g.reason)}${g.fno ? ` <span class="chip b">${g.fno} F&O</span>` : ""} <span class="muted">e.g. ${esc(g.examples.join(", "))}</span></div>`).join("")}
+      <div class="muted" style="margin-top:4px">More detail: 🩺 Health check → Create report.</div></div></details>` : ""}
     <div class="muted small" style="margin-top:10px">${P.built_at ? "Built " + esc(String(P.built_at).slice(0, 16).replace("T", " ")) + " IST · " : ""}${stats.downloaded ? `${stats.downloaded} symbols downloaded, ${stats.analysed} analysed` : ""}${stats.failed_download ? `, ${stats.failed_download} failed` : ""}.
       Levels are conditional: act only if price crosses the entry after 9:30 AM.</div>`;
   $("#btn-build").onclick = buildPlan;
@@ -621,6 +624,14 @@ async function renderHealth(poll) {
       streaming feed, background collector) and tells you in plain words what to fix. Nothing is traded.</div>
       ${H.finished ? `<div class="muted small" style="margin-top:6px">Last run ${esc(String(H.finished).slice(0, 16).replace("T", " "))} IST</div>` : ""}</div>
     ${(H.results || []).length ? `<div class="panel" style="padding:0">${H.results.map((r) => `<div class="hc"><div class="ic">${ic[r.status] || "•"}</div><div><b>${esc(r.name)}</b><div class="muted">${esc(r.detail)}</div>${r.fix && r.status !== "ok" ? `<div class="fix">→ ${esc(r.fix)}</div>` : ""}</div></div>`).join("")}</div>` : H.running ? `<div class="skeleton"></div>` : ""}`;
+  el.insertAdjacentHTML("beforeend", `<div class="panel" style="margin-top:14px"><div class="panel-title"><h3>🧾 Diagnostic report</h3>
+      <div class="row"><button class="btn" id="dg-copy" ${S.diag ? "" : "disabled"}>⧉ Copy report</button><button class="btn primary" id="dg-run">Create report</button></div></div>
+      <div class="muted">Explains why symbols are missing from the plan, what Groww's data looks like on your account and which trades drive the track record.
+      It contains no keys or account details, so you can copy it and send it to support.</div>
+      ${S.diag ? `<pre class="log" style="white-space:pre-wrap;margin-top:10px;max-height:60vh;overflow:auto">${esc(S.diag)}</pre>` : ""}</div>`);
+  $("#dg-run").onclick = async () => { const b = $("#dg-run"); b.disabled = true; b.textContent = "Working… (about 20 s)";
+    try { S.diag = (await api("/api/diagnose")).text; } catch (e) { S.diag = "Could not create the report: " + e.message; } renderHealth(true); };
+  $("#dg-copy").onclick = () => navigator.clipboard?.writeText(S.diag || "").then(() => toast("Report copied. Paste it in the chat."));
   $("#hc-run").onclick = async () => { S.health = await api("/api/health", { method: "POST" }); renderHealth(true); waitHealth(); };
   if (H.running) waitHealth();
 }

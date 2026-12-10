@@ -21,6 +21,7 @@ CREATE INDEX IF NOT EXISTS ix_cr ON chain_rows(underlying, ts);
 CREATE TABLE IF NOT EXISTS signals (time TEXT, underlying TEXT, action TEXT, trading_symbol TEXT, strike REAL,
   entry REAL, stop_loss REAL, target REAL, exit_by TEXT, lots INT, lot_size INT, risk_rupees REAL, reason TEXT,
   status TEXT);
+CREATE TABLE IF NOT EXISTS plan_meta (plan_date TEXT PRIMARY KEY, built_at TEXT);
 """
 
 
@@ -65,6 +66,31 @@ class Store:
         with self.lock:
             self.conn.execute(f"INSERT INTO signals VALUES ({','.join('?' * len(cols))})", [card[c] for c in cols])
             self.conn.commit()
+
+    def save_plan(self, plan_date: str, built_at: str, options: pd.DataFrame, equity: pd.DataFrame) -> None:
+        with self.lock:
+            for name, df in (("plan_options", options), ("plan_equity", equity)):
+                try:
+                    self.conn.execute(f"DELETE FROM {name} WHERE plan_date=?", (plan_date,))
+                except sqlite3.OperationalError:
+                    pass  # table not created yet
+                if not df.empty:
+                    df.assign(plan_date=plan_date).to_sql(name, self.conn, if_exists="append", index=False)
+            self.conn.execute("INSERT OR REPLACE INTO plan_meta VALUES (?,?)", (plan_date, built_at))
+            self.conn.commit()
+
+    def latest_plan(self) -> tuple[str | None, str | None, pd.DataFrame, pd.DataFrame]:
+        meta = self.query("SELECT * FROM plan_meta ORDER BY plan_date DESC LIMIT 1")
+        if meta.empty:
+            return None, None, pd.DataFrame(), pd.DataFrame()
+        d, b = meta["plan_date"].iloc[0], meta["built_at"].iloc[0]
+        out = []
+        for name in ("plan_options", "plan_equity"):
+            try:
+                out.append(self.query(f"SELECT * FROM {name} WHERE plan_date=?", (d,)).drop(columns=["plan_date"]))
+            except Exception:
+                out.append(pd.DataFrame())
+        return d, b, out[0], out[1]
 
     def query(self, sql: str, params: tuple = ()) -> pd.DataFrame:
         with self.lock:

@@ -159,6 +159,7 @@ class Collector:
         rows = list(self.universe[["underlying", "nearest_expiry", "is_index"]].itertuples(index=False))
         while not self.stop.is_set():
             if not is_market_open(self.cfg):
+                self.maybe_build_plan()
                 time.sleep(30)
                 continue
             if not self.gate.ok("option chain"):
@@ -172,6 +173,28 @@ class Collector:
                 except Exception as e:  # keep going on single failures
                     if not self.gate.hit("option chain", e):
                         log.warning("chain %s failed: %s", r.underlying, e)
+
+    def maybe_build_plan(self) -> None:
+        """After the close (from 15:35 IST, or any time on a non-trading day), build tomorrow's plan once."""
+        from datetime import time as dtime
+
+        from .prep import plan_date_for, run as build
+
+        now = now_ist()
+        if now.weekday() < 5 and dtime(9, 0) <= now.time() < dtime(15, 35):
+            return
+        pdate = plan_date_for(now).isoformat()
+        if getattr(self, "_plan_tried", None) == pdate:
+            return
+        self._plan_tried = pdate
+        have = self.store.query("SELECT 1 FROM plan_meta WHERE plan_date=?", (pdate,))
+        if not have.empty:
+            return
+        log.info("Building next-day plan for %s ...", pdate)
+        try:
+            build(self.groww, self.store, self.cfg, self.limiter)
+        except Exception as e:
+            log.error("Next-day plan failed: %s", e)
 
     def run(self) -> None:
         self.start_feed()

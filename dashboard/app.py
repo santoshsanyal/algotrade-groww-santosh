@@ -1,11 +1,11 @@
-"""Dashboard. Run:  streamlit run dashboard/app.py   (or ./start.sh)
+"""Dashboard. Run:  ./start.sh   (or: streamlit run dashboard/app.py)
 Starting the dashboard also starts the live collector in the background."""
+import subprocess
 import sys
+import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-
-import time
 
 import pandas as pd
 import plotly.graph_objects as go
@@ -14,11 +14,14 @@ import streamlit as st
 from algotrade import backend
 from algotrade.config import ROOT, load_config
 from algotrade.storage import Store
+from algotrade.timeutil import is_market_open
 
 cfg = load_config()
 st.set_page_config(page_title="AlgoTrade", layout="wide")
-st.title("AlgoTrade · live market view")
-st.caption("Signals only. This tool never places orders.")
+st.title("AlgoTrade")
+st.caption(f"Signals only. This tool never places orders. Capital ₹{cfg['capital']:,} · "
+           f"risk per trade ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f}")
+
 
 # ---- backend (collector) control -------------------------------------------
 @st.cache_resource
@@ -27,6 +30,7 @@ def _autostart():
 
 
 _autostart()
+PREP_LOG = backend.DATA / "prep.log"
 with st.sidebar:
     st.header("Backend")
     pid = backend.running_pid()
@@ -39,75 +43,129 @@ with st.sidebar:
     if c2.button("Stop", disabled=not pid):
         backend.stop()
         st.rerun()
-    auto = st.checkbox("Auto-refresh every 15 s", value=True)
+    auto = st.checkbox("Auto-refresh every 15 s", value=is_market_open(cfg))
     with st.expander("Collector log", expanded=not pid):
         st.code(backend.tail() or "(no log yet)", language=None)
 
 db = ROOT / cfg["storage"]["sqlite_path"]
-if not db.exists():
-    st.info("Starting up. Data will appear here once the collector has fetched it (market hours 09:15–15:30 IST).")
-    if auto:
-        time.sleep(15)
-        st.rerun()
-    st.stop()
 store = Store(db)
+market_open = is_market_open(cfg)
+names = ["📈 Live market", "🗓️ Next-day plan"]
+tabs = dict(zip(names if market_open else names[::-1], st.tabs(names if market_open else names[::-1])))
 
-latest = store.query(
-    "SELECT * FROM chain_summary WHERE rowid IN (SELECT MAX(rowid) FROM chain_summary GROUP BY underlying)"
-)
-if latest.empty:
-    st.info("Waiting for the first option chain snapshot (market hours only). Check the collector log on the left.")
-    if auto:
-        time.sleep(15)
-        st.rerun()
-    st.stop()
 
-st.subheader("Breakout signals today")
-st.caption("Guidance only. Place trades yourself in Groww. Rows marked SKIP don't fit your capital or risk limit.")
-sig = store.query("SELECT * FROM signals WHERE substr(time,1,10)=date('now','+330 minutes') ORDER BY time DESC")
-if sig.empty:
-    st.write("No breakout yet today.")
-else:
-    take = sig[sig["status"] == "TAKE"]
-    if not take.empty:
-        top = take.iloc[0]
-        st.success(f"**{top['action']} {top['trading_symbol']}** near ₹{top['entry']:.2f} · SL ₹{top['stop_loss']:.2f} · "
-                   f"Target ₹{top['target']:.2f} · {top['lots']} lot(s) · exit by {top['exit_by']}  \n{top['reason']}")
-    st.dataframe(sig.drop(columns=["reason"]), use_container_width=True, hide_index=True)
+# ---- live tab ---------------------------------------------------------------
+def render_live():
+    latest = store.query(
+        "SELECT * FROM chain_summary WHERE rowid IN (SELECT MAX(rowid) FROM chain_summary GROUP BY underlying)")
+    if latest.empty:
+        st.info("Waiting for the first option chain snapshot (market hours 09:15–15:30 IST). "
+                "Check the collector log on the left.")
+        return
+    st.subheader("Breakout signals today")
+    st.caption("Guidance only. Place trades yourself in Groww. Rows marked SKIP don't fit your capital or risk limit.")
+    sig = store.query("SELECT * FROM signals WHERE substr(time,1,10)=date('now','+330 minutes') ORDER BY time DESC")
+    if sig.empty:
+        st.write("No breakout yet today.")
+    else:
+        take = sig[sig["status"] == "TAKE"]
+        if not take.empty:
+            top = take.iloc[0]
+            st.success(f"**{top['action']} {top['trading_symbol']}** near ₹{top['entry']:.2f} · SL ₹{top['stop_loss']:.2f} · "
+                       f"Target ₹{top['target']:.2f} · {top['lots']} lot(s) · exit by {top['exit_by']}  \n{top['reason']}")
+        st.dataframe(sig.drop(columns=["reason"]), width="stretch", hide_index=True)
 
-st.subheader("F&O scanner (latest snapshot per underlying)")
-st.dataframe(latest.sort_values("underlying"), use_container_width=True, hide_index=True)
+    st.subheader("F&O scanner (latest snapshot per underlying)")
+    st.dataframe(latest.sort_values("underlying"), width="stretch", hide_index=True)
+    syms = sorted(latest["underlying"])
+    sym = st.selectbox("Underlying", syms, index=syms.index("NIFTY") if "NIFTY" in syms else 0)
+    row = latest[latest["underlying"] == sym].iloc[0]
+    for col, (k, label) in zip(st.columns(6), [("spot", "Spot"), ("atm", "ATM"), ("pcr", "PCR"), ("max_pain", "Max pain"),
+                                               ("support", "Put OI wall"), ("resistance", "Call OI wall")]):
+        v = row[k]
+        col.metric(label, "-" if pd.isna(v) else f"{v:,.2f}")
+    candles = store.query("SELECT * FROM candles_1m WHERE symbol=? ORDER BY start DESC LIMIT 375", (sym,)).iloc[::-1]
+    if not candles.empty:
+        fig = go.Figure(go.Candlestick(x=candles["start"], open=candles["open"], high=candles["high"],
+                                       low=candles["low"], close=candles["close"], name=sym))
+        fig.update_layout(height=380, margin=dict(l=10, r=10, t=30, b=10), xaxis_rangeslider_visible=False)
+        st.plotly_chart(fig, width="stretch")
+    chain = store.query("SELECT * FROM chain_rows WHERE underlying=? AND ts=(SELECT MAX(ts) FROM chain_rows WHERE underlying=?)",
+                        (sym, sym))
+    if not chain.empty:
+        st.subheader(f"Option chain · expiry {chain['expiry'].iloc[0]}")
+        wide = chain.pivot_table(index="strike", columns="side", values=["ltp", "oi", "iv", "delta"])
+        wide.columns = [f"{s} {m}" for m, s in wide.columns]
+        order = [c for c in ["CE oi", "CE iv", "CE delta", "CE ltp", "PE ltp", "PE delta", "PE iv", "PE oi"] if c in wide.columns]
+        st.dataframe(wide[order].reset_index(), width="stretch", hide_index=True)
+        oi = go.Figure()
+        for side, color in (("CE", "#d62728"), ("PE", "#2ca02c")):
+            d = chain[chain["side"] == side]
+            oi.add_bar(x=d["strike"], y=d["oi"], name=f"{side} OI", marker_color=color)
+        oi.update_layout(barmode="group", height=320, margin=dict(l=10, r=10, t=30, b=10))
+        st.plotly_chart(oi, width="stretch")
 
-sym = st.selectbox("Underlying", sorted(latest["underlying"]),
-                   index=sorted(latest["underlying"]).index("NIFTY") if "NIFTY" in set(latest["underlying"]) else 0)
-row = latest[latest["underlying"] == sym].iloc[0]
-c = st.columns(6)
-for col, (k, label) in zip(c, [("spot", "Spot"), ("atm", "ATM"), ("pcr", "PCR"), ("max_pain", "Max pain"),
-                               ("support", "Put OI wall"), ("resistance", "Call OI wall")]):
-    v = row[k]
-    col.metric(label, "-" if pd.isna(v) else f"{v:,.2f}")
 
-candles = store.query("SELECT * FROM candles_1m WHERE symbol=? ORDER BY start DESC LIMIT 375", (sym,)).iloc[::-1]
-if not candles.empty:
-    fig = go.Figure(go.Candlestick(x=candles["start"], open=candles["open"], high=candles["high"],
-                                   low=candles["low"], close=candles["close"], name=sym))
-    fig.update_layout(height=380, margin=dict(l=10, r=10, t=30, b=10), xaxis_rangeslider_visible=False)
-    st.plotly_chart(fig, use_container_width=True)
+# ---- next-day plan tab -------------------------------------------------------
+def render_plan():
+    st.caption("Built after the market closes (from 3:35 PM IST) from daily candles and today's option-chain data. "
+               "Levels are conditional: act only if price actually breaks them tomorrow.")
+    pdate, built, opts, eq = store.latest_plan()
+    c1, c2 = st.columns([3, 1])
+    c1.write(f"**Plan for {pdate}** (built {str(built)[:16].replace('T', ' ')})" if pdate else "No plan built yet.")
+    if c2.button("Build / refresh plan now"):
+        PREP_LOG.parent.mkdir(parents=True, exist_ok=True)
+        subprocess.Popen([sys.executable, "-m", "algotrade.prep"], cwd=str(ROOT),
+                         stdout=open(PREP_LOG, "a"), stderr=subprocess.STDOUT, start_new_session=True)
+        st.info("Building in the background (about 1–2 minutes). Refresh the page after that.")
+    if PREP_LOG.exists():
+        with st.expander("Plan builder log"):
+            st.code("\n".join(PREP_LOG.read_text(errors="ignore").splitlines()[-15:]), language=None)
+    if not pdate:
+        return
 
-chain = store.query("SELECT * FROM chain_rows WHERE underlying=? AND ts=(SELECT MAX(ts) FROM chain_rows WHERE underlying=?)",
-                    (sym, sym))
-if not chain.empty:
-    st.subheader(f"Option chain · expiry {chain['expiry'].iloc[0]}")
-    wide = chain.pivot_table(index="strike", columns="side", values=["ltp", "oi", "iv", "delta"])
-    wide.columns = [f"{s} {m}" for m, s in wide.columns]
-    order = [c for c in ["CE oi", "CE iv", "CE delta", "CE ltp", "PE ltp", "PE delta", "PE iv", "PE oi"] if c in wide.columns]
-    st.dataframe(wide[order].reset_index(), use_container_width=True, hide_index=True)
-    oi = go.Figure()
-    for side, color in (("CE", "#d62728"), ("PE", "#2ca02c")):
-        d = chain[chain["side"] == side]
-        oi.add_bar(x=d["strike"], y=d["oi"], name=f"{side} OI", marker_color=color)
-    oi.update_layout(barmode="group", height=320, margin=dict(l=10, r=10, t=30, b=10))
-    st.plotly_chart(oi, use_container_width=True)
+    st.subheader("Options: tomorrow's breakout levels")
+    f1, f2, f3 = st.columns(3)
+    only_fit = f1.checkbox(f"Only lots that fit ₹{cfg['capital']:,}", value=True)
+    only_idx = f2.checkbox("Indices only", value=False)
+    only_edge = f3.checkbox("Hide 'No clear edge'", value=True)
+    o = opts.copy()
+    if not o.empty:
+        if only_fit:
+            o = o[o["fits_capital"] != "no"]
+        if only_idx:
+            o = o[o["underlying"].isin(["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"])]
+        if only_edge:
+            o = o[o["bias"] != "No clear edge"]
+        st.dataframe(o, width="stretch", hide_index=True)
+        if not o.empty:
+            sym = st.selectbox("Explain a setup", list(o["underlying"]))
+            r = o[o["underlying"] == sym].iloc[0]
+            st.markdown(
+                f"**{sym}** closed at {r['close']:,.2f}. Bias: **{r['bias']}**.\n\n"
+                f"- If it trades **above {r['buy_ce_above']:,.2f}** after 9:30 → consider **BUY CE** (ATM). "
+                f"Idea is wrong if it falls back below {r['ce_invalid_below']:,.2f}. Spot target ≈ {r['ce_target_spot']:,.2f}.\n"
+                f"- If it trades **below {r['buy_pe_below']:,.2f}** after 9:30 → consider **BUY PE** (ATM). "
+                f"Idea is wrong if it climbs back above {r['pe_invalid_above']:,.2f}. Spot target ≈ {r['pe_target_spot']:,.2f}.\n"
+                f"- Lot size {r['lot_size']}, estimated 1-lot cost ₹{r['est_lot_cost'] if pd.notna(r['est_lot_cost']) else '?'} "
+                f"(fits capital: {r['fits_capital']}).\n"
+                + (f"- Notes: {r['notes']}\n" if r['notes'] else "")
+                + "\nThe live tab will alert you with exact strike, entry, stop-loss and lots if the breakout happens.")
+    else:
+        st.write("No option setups.")
+
+    st.subheader("Equity (cash stocks): breakout buy ideas")
+    st.caption(f"Long only. Quantity sized so a stop-loss hit costs at most ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f} "
+               f"and the position fits ₹{cfg['capital']:,}. Place a buy-stop above 'buy_above' only if it triggers.")
+    if eq.empty:
+        st.write("No equity setups met the rules for tomorrow.")
+    else:
+        st.dataframe(eq, width="stretch", hide_index=True)
+
+
+for name, tab in tabs.items():
+    with tab:
+        render_live() if name.startswith("📈") else render_plan()
 
 st.caption("Data source: Groww Trade API. Signals only; place trades yourself in Groww.")
 if auto:

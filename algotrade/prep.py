@@ -71,6 +71,9 @@ def fno_context(chain_summary: pd.DataFrame, chain_rows: pd.DataFrame, iv_hist: 
     first, last = chain_summary.iloc[0], chain_summary.iloc[-1]
     out["pcr"] = last["pcr"]
     out["max_pain"] = last["max_pain"]
+    out["call_oi_wall"] = last.get("resistance")
+    out["put_oi_wall"] = last.get("support")
+    out["snapshots"] = int(chain_summary["ts"].nunique()) if "ts" in chain_summary else 1
     if pd.notna(first["pcr"]) and pd.notna(last["pcr"]):
         out["pcr_change"] = float(last["pcr"]) - float(first["pcr"])
     if not chain_rows.empty:
@@ -79,7 +82,13 @@ def fno_context(chain_summary: pd.DataFrame, chain_rows: pd.DataFrame, iv_hist: 
         ce = b.loc[b.side == "CE", "oi"].sum() - a.loc[a.side == "CE", "oi"].sum()
         pe = b.loc[b.side == "PE", "oi"].sum() - a.loc[a.side == "PE", "oi"].sum()
         price_up = (last["spot"] or 0) >= (first["spot"] or 0)
-        if pe > ce and pe > 0:
+        out["ce_oi_change"], out["pe_oi_change"] = float(ce), float(pe)
+        out["ce_oi_total"] = float(b.loc[b.side == "CE", "oi"].sum())
+        out["pe_oi_total"] = float(b.loc[b.side == "PE", "oi"].sum())
+        if ts0 == ts1:
+            out["oi_view"] = ("end-of-day option data only (no intraday change: the collector wasn't running "
+                              "during market hours)")
+        elif pe > ce and pe > 0:
             out["oi_view"] = "put writers added more OI than call writers (support building, bullish)"
         elif ce > pe and ce > 0:
             out["oi_view"] = "call writers added more OI than put writers (resistance building, bearish)"
@@ -150,6 +159,9 @@ def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float
         "support": a["support"], "resistance": a["resistance"], "trend": f"{a['trend_daily']} / wk {a['trend_weekly']}",
         "rsi": round(a["rsi"], 1), "pcr": ctx.get("pcr"), "pcr_change": ctx.get("pcr_change"),
         "max_pain": ctx.get("max_pain"), "oi_view": ctx.get("oi_view"), "atm_iv": ctx.get("atm_iv"),
+        "call_oi_wall": ctx.get("call_oi_wall"), "put_oi_wall": ctx.get("put_oi_wall"),
+        "call_oi": ctx.get("ce_oi_total"), "put_oi": ctx.get("pe_oi_total"),
+        "call_oi_change": ctx.get("ce_oi_change"), "put_oi_change": ctx.get("pe_oi_change"),
         "iv_percentile": ctx.get("iv_pct"), "lot_size": lot, "est_lot_cost": round(cost) if cost else None,
         "fits_capital": "yes" if fits else ("no" if fits is False else "unknown"),
         "futures_buildup": fut.get("buildup"), "futures_oi_change_%": fut.get("oi_change_pct"),
@@ -269,6 +281,33 @@ def fetch_fno_daily(groww, gsym: str, exchange: str, segment: str, now: datetime
             return groww.get_historical_candles(**kw)
 
     return historical_to_frame(with_retry(call, tries=2))
+
+
+def fetch_chain_now(groww, store, sym: str, info: dict, now: datetime, limiter, state: dict, cfg: dict):
+    """No option data saved today (collector not running in market hours): fetch the chain once now."""
+    from .access import is_forbidden
+    from .optionchain import chain_to_frame, summary, window
+
+    try:
+        limiter.acquire()
+        resp = groww.get_option_chain(exchange=info.get("exchange", "NSE"), underlying=sym,
+                                      expiry_date=pd.Timestamp(info["nearest_expiry"]).date().isoformat())
+        spot, df = chain_to_frame(resp)
+        df = window(df, spot, cfg["universe"]["strikes_around_atm"])
+        summ = summary(df, spot)
+        ts = now.isoformat()
+        store.chain(ts, sym, str(info["nearest_expiry"]), summ, df)
+        state["fails"] = 0
+        return (pd.DataFrame([{"ts": ts, "underlying": sym, **summ}]),
+                df.assign(ts=ts, underlying=sym))
+    except Exception as e:
+        state["fails"] += 1
+        if is_forbidden(e) or state["fails"] >= 5:
+            state["ok"] = False
+            state["reason"] = ("your Groww plan doesn't include option chain data" if is_forbidden(e)
+                               else PLAIN[classify_error(e)])
+            log.warning("Option chain (OI) data unavailable: %s. OI, PCR and max pain will be blank.", state["reason"])
+        return pd.DataFrame(), pd.DataFrame()
 
 
 def futures_view(fut: pd.DataFrame, spot_close: float | None) -> dict:
@@ -558,6 +597,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         skipped_analysis: list[str] = []
         low_turnover = 0
         fut_state = {"ok": True, "fails": 0}
+        chain_state = {"ok": True, "fails": 0, "reason": None}
         for sym, df in daily.items():
             try:
                 a = analyse(df, bench if sym != "NIFTY" else None)
@@ -566,8 +606,12 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                 analysed[sym] = a
                 if sym in fno_syms:
                     s_cs, s_cr = cs[cs.underlying == sym], cr[cr.underlying == sym]
+                    if s_cs.empty and chain_state["ok"]:
+                        s_cs, s_cr = fetch_chain_now(groww, store, sym, info[sym], now, limiter, chain_state, cfg)
                     hist = ivh[ivh.underlying == sym]["atm_iv"] if not ivh.empty else None
                     ctx = fno_context(s_cs, s_cr, hist)
+                    if s_cs.empty:
+                        ctx["oi_view"] = "OI not available: " + (chain_state["reason"] or "Groww returned no option data")
                     if ctx.get("atm_iv"):
                         store.save_iv(sym, today, ctx["atm_iv"])
                     last_rows = s_cr[s_cr["ts"] == s_cr["ts"].max()] if not s_cr.empty else s_cr

@@ -120,6 +120,7 @@ def fno_card(r: pd.Series, cfg: dict, key: str) -> None:
         c[2].metric("Target", f"{tgt:,.2f}")
         lot_cost = r.get("est_lot_cost")
         c[3].metric("1 lot costs about", _money(lot_cost), help=f"Lot size {r.get('lot_size')}")
+        oi_block(r)
         if r.get("fits_capital") == "no":
             msg = f"1 lot costs more than your ₹{cfg['capital']:,.0f} limit."
             if pd.notna(r.get("spread")):
@@ -127,6 +128,34 @@ def fno_card(r: pd.Series, cfg: dict, key: str) -> None:
                         f"max profit {_money(r['spread_max_profit'])}.")
             st.warning(msg)
         reasons_block(r["reasons"], bullish)
+
+
+def _num(v, fmt="{:,.0f}"):
+    return "–" if v is None or (isinstance(v, float) and pd.isna(v)) else fmt.format(v)
+
+
+def oi_block(r: pd.Series) -> None:
+    """Open interest summary for an F&O card."""
+    if r.get("pcr") is None or pd.isna(r.get("pcr")):
+        st.caption(f"📊 **Open interest:** {r.get('oi_view') or 'not available'}")
+        return
+    pcr = float(r["pcr"])
+    mood = "more puts than calls written (traders expect support)" if pcr > 1.1 else \
+        "more calls than puts written (traders expect a ceiling)" if pcr < 0.8 else "balanced"
+    c = st.columns(4)
+    c[0].metric("PCR (put/call OI)", f"{pcr:.2f}", help=mood)
+    c[1].metric("Biggest call OI (ceiling)", _num(r.get("call_oi_wall")),
+                help="Strike where most calls are open: sellers often defend it as resistance")
+    c[2].metric("Biggest put OI (floor)", _num(r.get("put_oi_wall")),
+                help="Strike where most puts are open: often acts as support")
+    c[3].metric("Max pain", _num(r.get("max_pain")), help="Price at which option buyers lose the most at expiry")
+    lines = [f"**Option OI today:** {r.get('oi_view')}"]
+    if r.get("call_oi_change") is not None and pd.notna(r.get("call_oi_change")) and r.get("call_oi_change") != 0:
+        lines.append(f"call OI {r['call_oi_change']:+,.0f}, put OI {r['put_oi_change']:+,.0f} during the day")
+    if r.get("futures_buildup") is not None and pd.notna(r.get("futures_buildup")):
+        lines.append(f"**Futures:** {r['futures_buildup']}"
+                     + (f" (OI {r['futures_oi_change_%']:+.1f}%)" if pd.notna(r.get('futures_oi_change_%')) else ""))
+    st.caption("📊 " + " · ".join(lines))
 
 
 def share_card(r: pd.Series, cfg: dict, key: str) -> None:

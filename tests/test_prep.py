@@ -111,6 +111,19 @@ class FakeGroww:
                              series="EQ" if sym != "NIFTY" else None, groww_symbol=f"NSE-{sym}", trading_symbol=sym))
         return pd.DataFrame(rows)
 
+    def get_option_chain(self, exchange, underlying, expiry_date):
+        spot = float(self.data[underlying]["close"].iloc[-1])
+        step = 50 if spot > 5000 else 10
+        atm = round(spot / step) * step
+        strikes = {}
+        for k in range(-3, 4):
+            st_ = atm + k * step
+            strikes[str(st_)] = {"CE": {"trading_symbol": f"{underlying}{st_}CE", "ltp": max(1, spot - st_ + step),
+                                        "open_interest": 1000 + 100 * k, "volume": 5, "greeks": {"iv": 15}},
+                                 "PE": {"trading_symbol": f"{underlying}{st_}PE", "ltp": max(1, st_ - spot + step),
+                                        "open_interest": 1500 - 100 * k, "volume": 5, "greeks": {"iv": 16}}}
+        return {"underlying_ltp": spot, "strikes": strikes}
+
     def get_ltp(self, segment, exchange_trading_symbols):
         return {s: float(self.data[s[4:]]["close"].iloc[-1]) for s in exchange_trading_symbols}
 
@@ -131,6 +144,8 @@ def test_prep_run_end_to_end(monkeypatch, tmp_path):
     assert st["state"] == "done", st
     d, b, fno, shares, track = store.latest_plan()
     assert set(fno["underlying"]) == {"NIFTY", "ABC"}
+    assert fno["pcr"].notna().all() and fno["call_oi_wall"].notna().all()       # OI fetched after hours
+    assert fno["oi_view"].str.contains("end-of-day").all()
     assert "PENNY" not in set(shares.get("symbol", []))          # price filter
     assert "NIFTY" not in set(shares.get("symbol", []))          # indices are not shares
     assert not track.empty

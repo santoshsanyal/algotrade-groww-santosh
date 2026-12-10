@@ -312,3 +312,12 @@ def test_commodities_best_effort():
     out = build_commodities(G(), inst, now, RateLimiter(10**6, 10**7))
     assert len(out) == 1 and out["commodity"].iloc[0] == "CRUDEOIL" and out["oi_buildup"].iloc[0] == "Long buildup"
     assert build_commodities(Refuse(), pd.concat([inst] * 1), now, RateLimiter(10**6, 10**7)).empty
+
+
+def test_etf_detection():
+    from algotrade.prep import is_etf
+    for s_ in ["NIFTYBEES", "PSUBNKBEES", "BANKBETA", "SILVERBETA", "ITBEES", "GOLDETF", "MON100", "SETFNIF50"]:
+        assert is_etf(s_), s_
+    for s_ in ["RELIANCE", "TCS", "HDFCBANK", "BEL", "TATASTEEL"]:
+        assert not is_etf(s_), s_
+    assert is_etf("XYZ", "Nippon India ETF Nifty")

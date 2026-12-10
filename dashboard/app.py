@@ -254,14 +254,24 @@ def render_top(fno, shares, track):
     for i, (_, r) in enumerate(f.head(5).iterrows()):
         ux.fno_card(r, cfg, key=f"top_f{i}")
     st.markdown("## 🏦 Shares")
-    sh = shares[shares["grade"].isin(["A", "B"])] if not shares.empty else shares
-    if sh.empty and not shares.empty:
-        st.caption("No strong share idea for tomorrow. Best available (weaker evidence, use a smaller size):")
-        sh = shares
     if shares.empty:
         explain_empty_shares()
-    for i, (_, r) in enumerate(sh.head(5).iterrows()):
+        return
+    stocks = shares[shares.get("type", "Stock") == "Stock"] if "type" in shares else shares
+    etfs = shares[shares["type"] == "ETF"] if "type" in shares else shares.iloc[0:0]
+    sh = stocks[stocks["grade"].isin(["A", "B"])]
+    if sh.empty and not stocks.empty:
+        st.caption("No strong share idea for tomorrow. Best available (weaker evidence, use a smaller size):")
+        sh = stocks
+    st.caption(f"Top {min(8, len(sh))} of {len(stocks)} ranked stocks. See **🏦 All share ideas** for the full list.")
+    for i, (_, r) in enumerate(sh.head(8).iterrows()):
         ux.share_card(r, cfg, key=f"top_s{i}")
+    if not etfs.empty:
+        st.markdown("## 🧺 ETFs (index / sector / gold & silver funds)")
+        st.caption("ETFs move slowly and smoothly, so they often score high; they're listed separately so they don't "
+                   "crowd out individual stocks.")
+        for i, (_, r) in enumerate(etfs[etfs["grade"].isin(["A", "B"])].head(3).iterrows()):
+            ux.share_card(r, cfg, key=f"top_e{i}")
 
 
 def render_fno(fno):
@@ -310,13 +320,19 @@ def render_shares(shares):
                 f"stop-loss costs at most **₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f}** and the buy "
                 f"fits your **₹{cfg['capital']:,.0f}**.")
     f1, f2, f3, f4 = st.columns(4)
-    grades = f1.multiselect("Strength", ["A", "B", "C", "-"], default=["A", "B", "C"], key="sh_g",
+    grades = f1.multiselect("Strength", ["A", "B", "C", "-"], default=["A", "B", "C", "-"], key="sh_g",
                             format_func=lambda g: ux.GRADE_TEXT[g][0])
     direction = f2.selectbox("Direction", ["Buy ideas", "Sell ideas (intraday)", "Both"], key="sh_dir")
     only_fit = f3.checkbox(f"Only ones that fit ₹{cfg['capital']:,.0f}", value=True)
     only_fno = f3.checkbox("F&O stocks only", value=False)
     q = f4.text_input("Search symbol", key="sh_q")
+    kind = f4.selectbox("Show", ["Stocks only", "ETFs only", "Stocks and ETFs"], key="sh_kind")
     v = shares[shares["grade"].isin(grades)]
+    if "type" in v:
+        if kind == "Stocks only":
+            v = v[v["type"] == "Stock"]
+        elif kind == "ETFs only":
+            v = v[v["type"] == "ETF"]
     if direction.startswith("Buy"):
         v = v[v["action"].str.replace("Watch: ", "").str.startswith("BUY")]
     elif direction.startswith("Sell"):
@@ -330,7 +346,7 @@ def render_shares(shares):
     if v.empty:
         st.info("Nothing matches these filters. Try including 'Moderate' or 'Weak', or untick 'Only ones that fit'.")
         return
-    n = st.slider("How many to show", 5, 50, 10, key="sh_n") if len(v) > 5 else len(v)
+    n = st.slider("How many to show", 5, 200, 20, key="sh_n") if len(v) > 5 else len(v)
     st.caption(f"Showing {min(n, len(v))} of {len(v)}")
     for i, (_, r) in enumerate(v.head(n).iterrows()):
         ux.share_card(r, cfg, key=f"sh{i}")

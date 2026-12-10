@@ -49,8 +49,21 @@ def share_universe(instruments: pd.DataFrame, exchange: str = "NSE") -> pd.DataF
     if df.empty:   # unknown format: fall back to every cash instrument
         df = full
     df = df[~df["trading_symbol"].isin(INDEX_NAMES)]
-    return df[["trading_symbol", "groww_symbol", "exchange_token"]].rename(columns={"trading_symbol": "symbol"}) \
-        .drop_duplicates("symbol").reset_index(drop=True)
+    names = df["name"].astype(str) if "name" in df.columns else pd.Series([""] * len(df), index=df.index)
+    df = df.assign(is_etf=[is_etf(sym, nm) for sym, nm in zip(df["trading_symbol"].astype(str), names)])
+    return df[["trading_symbol", "groww_symbol", "exchange_token", "is_etf"]] \
+        .rename(columns={"trading_symbol": "symbol"}).drop_duplicates("symbol").reset_index(drop=True)
+
+
+ETF_SUFFIXES = ("BEES", "ETF", "IETF", "BETA")
+
+
+def is_etf(symbol: str, name: str = "") -> bool:
+    """Exchange-traded funds look like shares but track an index or commodity (e.g. NIFTYBEES, GOLDBEES)."""
+    s, n = symbol.upper(), (name or "").upper()
+    if "ETF" in s or s.endswith(ETF_SUFFIXES) or s.startswith(("MON100", "MAFANG", "MASPTOP", "HNGSNGBEES")):
+        return True
+    return ("ETF" in n) or ("EXCHANGE TRADED" in n) or (" BEES" in n)
 
 
 # ---- sizing / F&O helpers -------------------------------------------------------
@@ -172,7 +185,7 @@ def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float
     }
 
 
-def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict) -> dict:
+def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict, etf: bool = False) -> dict:
     """Every analysed share gets a row. Setups below the threshold are marked 'Watch' with their levels."""
     side = "LONG" if a["score"] >= 0 else "SHORT"
     if side == "LONG":
@@ -198,7 +211,7 @@ def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict) -> dict:
         "rs_vs_nifty_20d": round(a["rs20"], 1) if a["rs20"] is not None else None,
         "turnover_cr": round(a["turnover_cr"], 1) if a["turnover_cr"] else None,
         "support": a["support"], "resistance": a["resistance"], "patterns": a["patterns"],
-        "in_fno": "yes" if in_fno else "no", "reasons": a["reasons"],
+        "in_fno": "yes" if in_fno else "no", "type": "ETF" if etf else "Stock", "reasons": a["reasons"],
     }
 
 
@@ -597,6 +610,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         skipped_analysis: list[str] = []
         low_turnover = 0
         fut_state = {"ok": True, "fails": 0}
+        etf_syms = set(shares.loc[shares["is_etf"], "symbol"]) if "is_etf" in shares else set()
         chain_state = {"ok": True, "fails": 0, "reason": None}
         for sym, df in daily.items():
             try:
@@ -644,7 +658,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                     if t is not None and not math.isnan(t) and t < cfg["shares"]["min_turnover_cr"]:
                         low_turnover += 1
                         continue
-                    share_rows.append(build_share_row(sym, a, sym in fno_syms, cfg))
+                    share_rows.append(build_share_row(sym, a, sym in fno_syms, cfg, sym in etf_syms))
             except Exception as e:  # one bad symbol must never stop the whole plan
                 skipped_analysis.append(sym)
                 log.warning("%s: skipped in analysis (%s: %s).", sym, type(e).__name__, e)
@@ -663,7 +677,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         if not cs.empty and (cs.underlying == "NIFTY").any():
             nifty_pcr = cs[cs.underlying == "NIFTY"]["pcr"].dropna().iloc[-1] if cs[cs.underlying == "NIFTY"]["pcr"].notna().any() else None
         mood = market_mood(daily.get("NIFTY"), vix if vix is not None and not vix.empty else None, nifty_pcr,
-                           {k: v for k, v in analysed.items() if k not in INDEX_NAMES})
+                           {k: v for k, v in analysed.items() if k not in INDEX_NAMES and k not in etf_syms})
         tl = tilt(mood["value"])
         log.info("Market mood: %s (%s).", mood["value"], mood["zone"])
         if tl:
@@ -674,7 +688,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                 r["reasons"] += note
 
         _status("running", "Measuring the setups' track record on past data ...", total, total)
-        liquid = sorted((s for s in analysed if s not in INDEX_NAMES),
+        liquid = sorted((s for s in analysed if s not in INDEX_NAMES and s not in etf_syms),
                         key=lambda s: -(analysed[s].get("turnover_cr") or 0))[: cfg["shares"]["backtest_symbols"]]
         trades = []
         for s in [x for x in ("NIFTY", "BANKNIFTY") if x in daily] + liquid:

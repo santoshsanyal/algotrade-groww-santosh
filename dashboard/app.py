@@ -182,7 +182,7 @@ def render_plan():
     if not pdate:
         return
     render_mood(store.latest_mood())
-    sub = st.tabs(["⭐ Top picks", "📊 F&O options", "🏦 Shares", "🧪 Track record", "🔍 Deep-dive"])
+    sub = st.tabs(["⭐ Top picks", "📊 F&O options", "🏦 Shares", "🛢️ Commodities", "🧪 Track record", "🔍 Deep-dive"])
     with sub[0]:
         render_top(fno, shares, track)
     with sub[1]:
@@ -190,8 +190,10 @@ def render_plan():
     with sub[2]:
         render_shares(shares)
     with sub[3]:
-        render_track(track)
+        render_commodities(store.plan_table("plan_commodities"))
     with sub[4]:
+        render_track(track)
+    with sub[5]:
         render_deep(fno, shares)
 
 
@@ -303,7 +305,9 @@ def render_fno(fno):
             f"- Support {r['support'] if pd.notna(r['support']) else '–'} · resistance {r['resistance'] if pd.notna(r['resistance']) else '–'}"
             f" · PCR {r['pcr'] if pd.notna(r['pcr']) else '–'} · max pain {r['max_pain'] if pd.notna(r['max_pain']) else '–'}\n"
             f"- Option activity today: {r['oi_view']}\n"
-            f"- Lot size {r['lot_size']}, 1 lot ≈ ₹{r['est_lot_cost'] if pd.notna(r['est_lot_cost']) else '?'} "
+            + (f"- Futures: {r['futures_buildup']}, premium {r['futures_premium_%']}%\n"
+               if 'futures_buildup' in r and pd.notna(r['futures_buildup']) else "")
+            + f"- Lot size {r['lot_size']}, 1 lot ≈ ₹{r['est_lot_cost'] if pd.notna(r['est_lot_cost']) else '?'} "
             f"(fits your capital: {r['fits_capital']}"
             + (f", {int(r['lots_with_your_capital'])} lot(s) possible" if pd.notna(r.get('lots_with_your_capital')) else "") + ")"
             + (f"; defined-risk alternative: **{r['spread']}**, max loss ₹{r['spread_max_loss']:,.0f}, "
@@ -353,6 +357,22 @@ def render_shares(shares):
         st.markdown(f"**{sym}**: {r['action']} **₹{r['entry']:,.2f}**, stop-loss ₹{r['stop_loss']:,.2f}, "
                     f"target ₹{r['target']:,.2f}, quantity {r['qty']}.")
         _reasons(r["reasons"])
+
+
+def render_commodities(c):
+    st.caption("MCX futures (crude oil, gold, silver, natural gas, copper, zinc, aluminium, nickel, minis …), nearest "
+               "contract, analysed on the daily chart with open-interest buildup. Groww's API documentation says MCX "
+               "trading isn't available through the API yet, so these are for guidance in the Groww app only.")
+    if c.empty:
+        st.info("No commodity data in this plan. Groww didn't return MCX data (see the 📜 Logs tab for the reason).")
+        return
+    st.dataframe(c.drop(columns=["reasons"]), width="stretch", hide_index=True)
+    sym = st.selectbox("Explain", list(c["commodity"]), key="cm_explain")
+    r = c[c["commodity"] == sym].iloc[0]
+    st.markdown(f"**{sym}** ({r['contract']}, expiry {r['expiry']}, lot {r['lot_size']}) closed at {r['close']:,.2f}. "
+                f"Bias: **{r['bias']}**. Buy above **{r['buy_above']:,.2f}** (exit below {r['buy_exit_below']:,.2f}); "
+                f"sell below **{r['sell_below']:,.2f}** (exit above {r['sell_exit_above']:,.2f}).")
+    _reasons(r["reasons"])
 
 
 def render_track(track):

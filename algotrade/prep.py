@@ -118,7 +118,7 @@ def spread_idea(rows: pd.DataFrame, side: str, spot: float, atr: float, lot_size
 
 # ---- building the plan ---------------------------------------------------------
 def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float | None,
-                  spreads: dict, cfg: dict) -> dict:
+                  spreads: dict, cfg: dict, fut: dict | None = None) -> dict:
     cap_limit = cfg["capital"] * cfg["risk"].get("max_premium_pct_of_capital", 80) / 100
     cost = atm_prem * lot if atm_prem and lot else None
     fits = None if cost is None else cost <= cap_limit
@@ -130,6 +130,13 @@ def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float
     elif ctx.get("oi_view", "").endswith("bearish)"):
         score -= 5
         reasons += "\n− " + ctx["oi_view"]
+    fut = fut or {}
+    if fut.get("buildup") in BUILDUP_SCORE:
+        pts, why = BUILDUP_SCORE[fut["buildup"]]
+        score += pts
+        reasons += ("\n+ " if pts > 0 else "\n− ") + why + (f" (OI {fut['oi_change_pct']:+.1f}%)" if fut.get("oi_change_pct") is not None else "")
+    if fut.get("basis_pct") is not None:
+        reasons += f"\n• futures at {fut['basis_pct']:+.2f}% {'premium' if fut['basis_pct'] >= 0 else 'discount'} to spot"
     if ctx.get("iv_pct") is not None and ctx["iv_pct"] >= 80:
         reasons += f"\n• options are expensive today (IV in top {100 - ctx['iv_pct']:.0f}% of recent days): prefer a spread"
     side_pref = {"LONG": "CE", "SHORT": "PE"}.get(a["setup"])
@@ -145,6 +152,8 @@ def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float
         "max_pain": ctx.get("max_pain"), "oi_view": ctx.get("oi_view"), "atm_iv": ctx.get("atm_iv"),
         "iv_percentile": ctx.get("iv_pct"), "lot_size": lot, "est_lot_cost": round(cost) if cost else None,
         "fits_capital": "yes" if fits else ("no" if fits is False else "unknown"),
+        "futures_buildup": fut.get("buildup"), "futures_oi_change_%": fut.get("oi_change_pct"),
+        "futures_premium_%": fut.get("basis_pct"),
         "spread": sp["text"] if sp else None, "spread_max_loss": sp["max_loss"] if sp else None,
         "spread_max_profit": sp["max_profit"] if sp else None,
         "patterns": a["patterns"], "reasons": reasons,
@@ -309,6 +318,56 @@ def commodity_universe(instruments: pd.DataFrame, today: date) -> pd.DataFrame:
                          "expiry": m["expiry_date"].astype(str),
                          "lot_size": pd.to_numeric(m["lot_size"], errors="coerce"),
                          "has_options": m["underlying_symbol"].isin(opt_names)}).reset_index(drop=True)
+
+
+def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter) -> pd.DataFrame:
+    """Nearest MCX futures per commodity, analysed like any other chart. Best effort: Groww's docs say
+    MCX trading isn't available via the API yet; if its data is refused we say so and skip."""
+    cu = commodity_universe(inst, now.date())
+    if cu.empty:
+        log.info("No MCX commodity contracts in Groww's instrument list; skipping commodities.")
+        return pd.DataFrame()
+    rows, fails = [], 0
+    for r in cu.itertuples(index=False):
+        try:
+            df = fetch_fno_daily(groww, r.groww_symbol or f"MCX-{r.contract}", "MCX", r.segment or "COMMODITY",
+                                 now, limiter, days=179)
+            fails = 0
+        except Exception as e:
+            fails += 1
+            if fails >= 3 and not rows:
+                log.warning("Groww didn't return MCX commodity data (%s). Commodities are skipped; Groww's API "
+                            "currently lists MCX as not available.", PLAIN[classify_error(e)])
+                return pd.DataFrame()
+            continue
+        try:
+            a = analyse(df)
+        except Exception as e:
+            log.warning("%s: skipped in analysis (%s).", r.commodity, e)
+            continue
+        if not a:
+            continue
+        fv = futures_view(df, None)
+        score, reasons = a["score"], a["reasons"]
+        if fv.get("buildup") in BUILDUP_SCORE:
+            pts, why = BUILDUP_SCORE[fv["buildup"]]
+            score += pts
+            reasons += ("\n+ " if pts > 0 else "\n− ") + why
+        rows.append({
+            "commodity": r.commodity, "contract": r.contract, "expiry": r.expiry, "lot_size": r.lot_size,
+            "grade": a["grade"], "score": round(score, 1),
+            "bias": {"LONG": "Bullish", "SHORT": "Bearish", "BOTH": "Squeeze (either way)", "NONE": "No clear edge"}[a["setup"]],
+            "close": a["close"], "buy_above": a["long_entry"], "buy_exit_below": a["long_stop"], "buy_target": a["long_target"],
+            "sell_below": a["short_entry"], "sell_exit_above": a["short_stop"], "sell_target": a["short_target"],
+            "trend": f"{a['trend_daily']} / wk {a['trend_weekly']}", "rsi": round(a["rsi"], 1),
+            "oi_buildup": fv.get("buildup"), "has_options": "yes" if r.has_options else "no",
+            "support": a["support"], "resistance": a["resistance"], "reasons": reasons,
+        })
+    log.info("Commodities analysed: %d of %d.", len(rows), len(cu))
+    out = pd.DataFrame(rows)
+    if not out.empty:
+        out = out.reindex(out["score"].abs().sort_values(ascending=False).index).reset_index(drop=True)
+    return out
 
 
 def _other_build_running() -> int | None:
@@ -498,6 +557,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         fno_rows, share_rows, analysed = [], [], {}
         skipped_analysis: list[str] = []
         low_turnover = 0
+        fut_state = {"ok": True, "fails": 0}
         for sym, df in daily.items():
             try:
                 a = analyse(df, bench if sym != "NIFTY" else None)
@@ -521,7 +581,20 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                             sp = spread_idea(last_rows, side, a["close"], a["atr"], lot)
                             if sp:
                                 spreads[side] = sp
-                    fno_rows.append(build_fno_row(sym, a, ctx, info[sym].get("lot_size"), atm_prem, spreads, cfg))
+                    fv = {}
+                    fgs = info[sym].get("fut_groww_symbol")
+                    if fgs and fut_state["ok"]:
+                        try:
+                            fv = futures_view(fetch_fno_daily(groww, fgs, info[sym].get("exchange", ex), "FNO", now, limiter),
+                                              a["close"])
+                            fut_state["fails"] = 0
+                        except Exception as e:
+                            fut_state["fails"] += 1
+                            if is_forbidden(e) or fut_state["fails"] >= 5:
+                                fut_state["ok"] = False
+                                log.warning("Futures data unavailable from Groww (%s); skipping futures analysis.",
+                                            PLAIN[classify_error(e)])
+                    fno_rows.append(build_fno_row(sym, a, ctx, info[sym].get("lot_size"), atm_prem, spreads, cfg, fv))
                 if sym not in INDEX_NAMES:
                     t = a.get("turnover_cr")
                     if t is not None and not math.isnan(t) and t < cfg["shares"]["min_turnover_cr"]:
@@ -534,6 +607,11 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         if skipped_analysis:
             log.warning("%d symbols skipped during analysis because of bad or missing data: %s",
                         len(skipped_analysis), ", ".join(skipped_analysis[:10]))
+
+        commodities = pd.DataFrame()
+        if cfg["universe"].get("commodities", True):
+            _status("running", "Analysing MCX commodities ...", total, total)
+            commodities = build_commodities(groww, inst, now, limiter)
 
         from .mood import advice, market_mood, tilt
 
@@ -569,7 +647,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         sh_df = pd.DataFrame(share_rows)
         if not sh_df.empty:
             sh_df = sh_df.reindex(sh_df["score"].abs().sort_values(ascending=False).index).reset_index(drop=True)
-        store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track,
+        store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track, extra={"plan_commodities": commodities},
                         mood={"value": mood["value"], "zone": mood["zone"], "advice": advice(mood["value"]),
                               "components": mood["components"],
                               "stats": {"shares_in_list": int(len(shares)), "downloaded": int(len(daily)),

@@ -252,3 +252,48 @@ def test_every_share_gets_a_row():
     a["setup"] = "NONE"
     row = build_share_row("FLAT", a, False, CFG)
     assert row["action"].startswith("Watch")
+
+
+def test_futures_view_buildups():
+    from algotrade.prep import futures_view
+
+    def f(c0, c1, oi0, oi1):
+        return pd.DataFrame({"time": [1, 2], "open": [c0, c1], "high": [c0, c1], "low": [c0, c1], "close": [c0, c1],
+                             "volume": [1, 1], "oi": [oi0, oi1]})
+    assert futures_view(f(100, 101, 10, 12), 100.5)["buildup"] == "Long buildup"
+    assert futures_view(f(100, 99, 10, 12), None)["buildup"] == "Short buildup"
+    assert futures_view(f(100, 101, 12, 10), None)["buildup"] == "Short covering"
+    assert futures_view(f(100, 99, 12, 10), None)["buildup"] == "Long unwinding"
+    assert futures_view(f(100, 101, 10, 12), 100.0)["basis_pct"] == 1.0
+
+
+def test_commodities_best_effort():
+    from algotrade.prep import build_commodities, commodity_universe
+
+    inst = pd.DataFrame([
+        dict(exchange="MCX", segment="COMMODITY", instrument_type="FUT", underlying_symbol="CRUDEOIL",
+             trading_symbol="CRUDEOIL26JANFUT", groww_symbol="MCX-CRUDEOIL-X", expiry_date="2099-01-19", lot_size="100"),
+        dict(exchange="MCX", segment="COMMODITY", instrument_type="FUT", underlying_symbol="CRUDEOIL",
+             trading_symbol="CRUDEOIL26FEBFUT", groww_symbol="MCX-CRUDEOIL-Y", expiry_date="2099-02-19", lot_size="100"),
+        dict(exchange="MCX", segment="COMMODITY", instrument_type="CE", underlying_symbol="CRUDEOIL",
+             trading_symbol="X", groww_symbol="X", expiry_date="2099-01-19", lot_size="100"),
+    ])
+    cu = commodity_universe(inst, datetime(2026, 12, 10).date())
+    assert list(cu["contract"]) == ["CRUDEOIL26JANFUT"] and cu["has_options"].iloc[0]
+
+    class G:
+        def get_historical_candles(self, **kw):
+            d = series(seed=4, drift=0.003, start=6000)
+            d["oi"] = np.arange(len(d)) + 1000
+            return {"candles": [list(r) for r in zip((d["time"].astype("int64") // 10**9), d.open, d.high, d.low,
+                                                     d.close, d.volume, d.oi)]}
+
+    class Refuse:
+        def get_historical_candles(self, **kw):
+            e = Exception("bad request")
+            e.code = "400"
+            raise e
+    now = datetime(2026, 12, 10, 16, 0, tzinfo=IST)
+    out = build_commodities(G(), inst, now, RateLimiter(10**6, 10**7))
+    assert len(out) == 1 and out["commodity"].iloc[0] == "CRUDEOIL" and out["oi_buildup"].iloc[0] == "Long buildup"
+    assert build_commodities(Refuse(), pd.concat([inst] * 1), now, RateLimiter(10**6, 10**7)).empty

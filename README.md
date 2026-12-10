@@ -52,6 +52,11 @@ on recent history: trigger rate, win rate, average R) · 🔍 Deep-dive chart fo
 - Volume: volume vs 20-day average, OBV, up/down-day volume (accumulation), Chaikin Money Flow(20),
   Money Flow Index(14), 20-day VWAP; for F&O: open interest, PCR, IV
 
+**Coverage:** all NSE index and stock options, BSE index options (SENSEX, BANKEX), futures analysis for each F&O
+underlying (OI buildup: long buildup / short buildup / short covering / long unwinding, and premium or discount to
+spot), and MCX commodity futures (crude oil, gold, silver, natural gas, metals and minis) when Groww returns their data.
+Groww's docs say MCX trading isn't available through the API yet, so commodities are best-effort guidance only.
+
 **Market mood** (0 Extreme Fear … 100 Extreme Greed): NIFTY vs its 50-day and long-term averages, NIFTY 20-day
 momentum, India VIX percentile, NIFTY PCR, advances vs declines, % of stocks above their 50-day and long-term
 averages, new highs vs new lows. Shown as a gauge on the Next-day plan tab; it tilts every setup's score by up to ±5.

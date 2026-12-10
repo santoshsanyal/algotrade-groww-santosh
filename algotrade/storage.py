@@ -100,7 +100,8 @@ class Store:
     PLAN_TABLES = ("plan_fno", "plan_shares", "plan_track")
 
     def save_plan(self, plan_date: str, built_at: str, fno: pd.DataFrame, shares: pd.DataFrame,
-                  track: pd.DataFrame | None = None, mood: dict | None = None) -> None:
+                  track: pd.DataFrame | None = None, mood: dict | None = None,
+                  extra: dict | None = None) -> None:
         import json
 
         with self.lock:
@@ -108,13 +109,21 @@ class Store:
             self.conn.execute("DELETE FROM plan_mood")
             if mood:
                 self.conn.execute("INSERT INTO plan_mood VALUES (?)", (json.dumps(mood),))
-            for name, df in zip(self.PLAN_TABLES, (fno, shares, track if track is not None else pd.DataFrame())):
+            tables = dict(zip(self.PLAN_TABLES, (fno, shares, track if track is not None else pd.DataFrame())))
+            tables.update(extra or {})
+            for name, df in tables.items():
                 self.conn.execute(f"DROP TABLE IF EXISTS {name}")
                 if not df.empty:
                     df.to_sql(name, self.conn, index=False)
             self.conn.execute("DELETE FROM plan_meta")
             self.conn.execute("INSERT INTO plan_meta VALUES (?,?)", (plan_date, built_at))
             self.conn.commit()
+
+    def plan_table(self, name: str) -> pd.DataFrame:
+        try:
+            return self.query(f"SELECT * FROM {name}")
+        except Exception:
+            return pd.DataFrame()
 
     def latest_mood(self) -> dict:
         import json

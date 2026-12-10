@@ -1,15 +1,13 @@
 # All money values in rupees. Edit these to match your account.
-capital: 10000             # your trading capital (can also be changed in the dashboard sidebar)
+capital: 100000            # your trading capital (change it any time in the dashboard's Settings)
 
 mode: signals_only         # the tool only GUIDES you; it never places orders
 
 risk:
-  # With ₹10k, 1% (₹100) is too small for even one lot, so defaults are 3% / 5%. Confirm or change.
-  risk_per_trade_pct: 3.0  # max loss on any one trade (₹300)
-  daily_max_loss_pct: 5.0  # stop signalling for the day after this loss (₹500)
+  risk_per_trade_pct: 1.0  # planned loss if a stop-loss is hit (₹1,000 on ₹1 lakh); sizes the quantity
+  daily_max_loss_pct: 3.0  # suggested daily stop (₹3,000 on ₹1 lakh)
   max_trades_per_day: 2
   max_open_positions: 1
-  max_premium_pct_of_capital: 80   # skip any trade where 1 lot costs more than this share of capital
   allowed_structures: [long_call, long_put, debit_spread]   # buying + defined-risk spreads only
   allow_naked_selling: false
 
@@ -31,7 +29,6 @@ universe:
 shares:                    # next-day plan for cash-market shares
   universe: all            # all = every NSE EQ share; fno = only F&O stocks
   min_price: 20            # skip penny stocks
-  max_price_pct_of_capital: null # null = no cap (analyse every share); e.g. 90 = only shares you can afford
   min_turnover_cr: 5       # average daily traded value (₹ crore) over 20 days; skips illiquid shares
   max_symbols: 2500
   backtest_symbols: 60     # most liquid symbols used for the setup track record

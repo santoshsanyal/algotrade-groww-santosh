@@ -2,7 +2,7 @@
 
 Covers the next-day plan build (every output table), failure modes (no plan access, no option-chain access,
 rate limits, no MCX), the live collector (feed -> candles -> breakout -> trade card), risk sizing from the
-saved settings, and every dashboard tab via Streamlit's AppTest.
+saved settings. The web dashboard is covered in test_web.py.
 """
 import json
 import re
@@ -89,7 +89,7 @@ def test_plan_build_full(home):
     assert set(typ[["NIFTYBEES", "GOLDBEES", "BANKBETA"]]) == {"ETF"}
     assert (typ == "Stock").sum() >= 10
     mrf = shares.set_index("symbol").loc["MRF"]
-    assert mrf["qty"] == 0 and mrf["fits_capital"] == "no" and "capital" in mrf["note"]
+    assert mrf["qty"] >= 1 and "fits_capital" not in shares.columns       # costly shares are sized, never hidden
 
     # commodities, mood, track record
     com = store.plan_table("plan_commodities")
@@ -103,31 +103,22 @@ def test_plan_build_full(home):
 
 
 def test_risk_sizing_follows_saved_settings(home):
-    for capital, risk in ((10000, 3.0), (50000, 1.0)):
+    totals = []
+    for capital, risk in ((10000, 3.0), (500000, 1.0)):
         cfg, store, _ = build(home, capital=capital, risk=risk)
         _, _, fno, shares, _ = store.latest_plan()
         budget = capital * risk / 100
-        take = shares[shares["qty"] > 0]
-        assert not take.empty
-        assert (take["risk_rupees"] <= budget + 1).all(), (capital, take[["symbol", "risk_rupees"]])
-        assert (take["capital_used"] <= capital).all()
-        # F&O: a lot "fits" only when its estimated cost is within the premium limit
-        lim = capital * cfg["risk"]["max_premium_pct_of_capital"] / 100
-        known = fno[fno["est_lot_cost"].notna()]
-        assert ((known["est_lot_cost"] <= lim) == (known["fits_capital"] == "yes")).all()
-    assert cfg["capital"] == 50000
+        assert (shares["qty"] >= 1).all()
+        # a stop-loss costs about the risk budget; only a single share may risk more
+        assert ((shares["risk_rupees"] <= budget + 1) | (shares["qty"] == 1)).all(), (capital, shares[["symbol", "risk_rupees"]])
+        assert "fits_capital" not in fno.columns and fno["est_lot_cost"].notna().any()
+        totals.append(shares["qty"].sum())
+    assert totals[1] > totals[0]
     # changing the settings later re-sizes the saved plan without a rebuild (what the dashboard shows)
     from algotrade.prep import resize_plan
     config.save_settings(10000, 3.0, 5.0)
-    small = config.load_config()
-    f2, s2 = resize_plan(fno, shares, small)
-    t2 = s2[s2["qty"] > 0]
-    assert (t2["risk_rupees"] <= 300 + 1).all() and (t2["capital_used"] <= 10000).all()
-    assert s2["qty"].sum() < shares["qty"].sum()
-    assert (s2.set_index("symbol").loc["MRF", "fits_capital"] == "no")
-    lim = 10000 * small["risk"]["max_premium_pct_of_capital"] / 100
-    k = f2[f2["est_lot_cost"].notna()]
-    assert ((k["est_lot_cost"] <= lim) == (k["fits_capital"] == "yes")).all()
+    f2, s2 = resize_plan(fno, shares, config.load_config())
+    assert ((s2["risk_rupees"] <= 301) | (s2["qty"] == 1)).all() and s2["qty"].sum() < shares["qty"].sum()
 
 
 def test_card_sizing_follows_settings(home):
@@ -299,130 +290,3 @@ def test_collector_polls_chain(collector):
     c.poll_chain("SENSEX", r["nearest_expiry"])
     cs = c.store.query("SELECT * FROM chain_summary")
     assert list(cs["underlying"]) == ["SENSEX"] and cs["pcr"].notna().all()
-
-
-# ---- dashboard -------------------------------------------------------------------
-def _app(home, monkeypatch):
-    from streamlit.testing.v1 import AppTest
-
-    monkeypatch.setenv("ALGOTRADE_NO_AUTOSTART", "1")
-    at = AppTest.from_file(str(REPO / "dashboard" / "app.py"), default_timeout=60)
-    return at
-
-
-def _texts(at):
-    out = []
-    for kind in ("markdown", "caption", "info", "success", "warning", "error", "subheader", "metric", "expander"):
-        for el in getattr(at, kind):
-            out.append(str(getattr(el, "value", "") or getattr(el, "label", "")))
-    return "\n".join(out)
-
-
-def test_dashboard_empty_project(home, monkeypatch):
-    at = _app(home, monkeypatch).run()
-    assert not at.exception, at.exception
-    t = _texts(at)
-    assert "No plan built yet" in t and "Waiting for the first option chain" in t
-
-
-def test_dashboard_every_tab_with_data(home, monkeypatch):
-    cfg, store, g = build(home)
-    # live data: a chain snapshot, candles and a signal from today
-    c_row = store.query("SELECT * FROM chain_summary")
-    if c_row.empty:
-        from algotrade.optionchain import chain_to_frame, summary, window
-        spot, df = chain_to_frame(g.get_option_chain("NSE", "NIFTY", g.expiry.isoformat()))
-        df = window(df, spot, 10)
-        store.chain(now_ist().isoformat(), "NIFTY", g.expiry.isoformat(), summary(df, spot), df)
-    from algotrade.breakout import Breakout, make_card
-    from algotrade.candles import Candle
-    from algotrade.optionchain import chain_to_frame
-    t0 = now_ist().replace(hour=10, minute=0, second=0, microsecond=0)
-    for i in range(5):
-        store.candle("NIFTY", Candle(t0 + timedelta(minutes=i), 24500, 24510, 24490, 24505 + i))
-    spot, ch = chain_to_frame(g.get_option_chain("NSE", "NIFTY", g.expiry.isoformat()))
-    card = make_card(Breakout(t0, "NIFTY", "UP", "ORB", spot - 20, spot, 15, spot - 40), ch, 65, cfg)
-    store.signal(card.as_dict())
-    backend_log = home / "data" / "collector.log"
-    backend_log.write_text("2026-12-10 10:00:00,000 INFO Live prices: 100 updates for 13 symbols in the last 5 minutes.\n"
-                           f"2026-12-10 10:05:00,000 WARNING SIGNAL: BUY CE {card.trading_symbol} near ₹1\n")
-
-    at = _app(home, monkeypatch).run()
-    assert not at.exception, at.exception
-    t = _texts(at)
-    for must in ("Plan for", "Market mood", "Why it's recommended", "Live trade alerts today",
-                 "Market scanner", "Option chain", "Track record", "OI"):
-        assert must in t, must
-    assert "ETFs (index" in t and "MCX commodity" in t and "CRUDEOIL" in t
-    assert "MRF: buy" not in t.split("## 🎯 Options")[1].split("## 🧺 ETFs")[0].split("## 🏦 Shares")[1]   # top picks only list affordable shares
-    # shares sub-tab: switch between stocks and ETFs; chart a symbol; live underlying selector
-    for r in at.radio:
-        for opt in r.options:
-            r.set_value(opt)
-            at.run()
-            assert not at.exception, (r.label, opt, at.exception)
-    for sb in at.selectbox:
-        if sb.options:
-            sb.set_value(sb.options[-1])
-            at.run()
-            assert not at.exception, (sb.label, at.exception)
-    for sl in at.slider:
-        sl.set_value(sl.max)
-        at.run()
-        assert not at.exception, (sl.label, at.exception)
-
-
-def test_dashboard_settings_save(home, monkeypatch):
-    build(home)
-    at = _app(home, monkeypatch).run()
-    assert not at.exception
-    nums = {n.label: n for n in at.number_input}
-    nums["Trading capital (₹)"].set_value(25000)
-    nums["Max risk per trade (% of capital)"].set_value(2.0)
-    next(b for b in at.button if b.label == "Save").click()
-    at.run()
-    assert not at.exception, at.exception
-    saved = json.loads((home / "data" / "settings.json").read_text())
-    assert saved["capital"] == 25000 and saved["risk_per_trade_pct"] == 2.0
-    cfg = config.load_config()
-    assert cfg["capital"] == 25000 and cfg["risk"]["risk_per_trade_pct"] == 2.0
-    assert "Capital ₹25,000" in _texts(at) and "risk per trade ₹500" in _texts(at)
-
-
-def test_dashboard_failed_and_running_build_states(home, monkeypatch):
-    import os
-    import time
-
-    (home / "data").mkdir(exist_ok=True)
-    sf = home / "data" / "prep_status.json"
-    sf.write_text(json.dumps({"state": "failed", "message": "boom"}))
-    at = _app(home, monkeypatch).run()
-    assert not at.exception and "Plan build failed: boom" in _texts(at)
-
-    # a build whose process died: say so instead of spinning forever
-    sf.write_text(json.dumps({"state": "running", "message": "x", "pid": 2 ** 22 + 12345, "updated": now_ist().isoformat()}))
-    at = _app(home, monkeypatch).run()
-    assert not at.exception and "stopped unexpectedly" in _texts(at)
-
-    # a live build: progress bar, then the page schedules a refresh (time.sleep -> rerun)
-    sf.write_text(json.dumps({"state": "running", "message": "Downloading daily data (5/20)", "done": 5, "total": 20,
-                              "pid": os.getpid(), "updated": now_ist().isoformat()}))
-
-    class Refresh(Exception):
-        pass
-
-    real_sleep = time.sleep
-
-    def no_sleep(s):
-        if s >= 5:            # the page's refresh wait; AppTest's own polling sleeps stay real
-            raise Refresh(s)
-        real_sleep(s)
-    monkeypatch.setattr(time, "sleep", no_sleep)
-    at = _app(home, monkeypatch).run()
-    assert at.exception and "10" in str(at.exception[0].value)          # it asked to refresh in 10 s
-    def walk(node):
-        yield node
-        for ch in getattr(node, "children", {}).values():
-            yield from walk(ch)
-    bars = [n for n in walk(at._tree[0]) if getattr(n, "type", "") == "progress"]
-    assert bars and "Downloading daily data (5/20)" in bars[0].proto.text

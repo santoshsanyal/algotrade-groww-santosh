@@ -10,7 +10,7 @@ from algotrade.config import load_config
 from algotrade.instruments import fno_universe
 from algotrade.optionchain import chain_to_frame, max_pain, pcr, summary, window
 from algotrade.ratelimit import RateLimiter
-from algotrade.risk import DailyRiskGuard, affordable, lots_for_risk
+from algotrade.risk import DailyRiskGuard, lots_for_risk
 from algotrade.timeutil import IST, is_market_open
 
 CHAIN = {
@@ -113,11 +113,6 @@ def test_fno_universe():
     u = fno_universe(inst, load_config(), today=date(2026, 12, 10))
     assert list(u["underlying"]) == ["NIFTY", "RELIANCE"]
     assert u.iloc[0]["nearest_expiry"] == date(2026, 12, 15) and u.iloc[0]["lot_size"] == 75
-
-
-def test_affordability_for_small_account():
-    assert affordable(10000, 80, 110, 65)          # ₹7,150 for one lot fits
-    assert not affordable(10000, 80, 40, 500)      # ₹20,000 for one stock-option lot does not
 
 
 def test_forbidden_gate_pauses_after_first_403():

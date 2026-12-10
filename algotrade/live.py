@@ -248,6 +248,27 @@ class Collector:
                     announced = True
             self.stop.wait(every)
 
+    def state(self) -> dict:
+        now = time.time()
+        fresh = [s for s, t in self.last_tick.items() if now - t < 60]
+        return {"updated": now_ist().isoformat(), "pid": __import__("os").getpid(), "feed_ok": self.feed_ok,
+                "symbols": int(len(self.universe)), "symbols_live": len(fresh), "polled_total": self.polled,
+                "last_price_age_s": round(now - max(self.last_tick.values()), 1) if self.last_tick else None,
+                "market_open": is_market_open(self.cfg), "chain_ok": self.gate.ok("option chain")}
+
+    def state_loop(self) -> None:
+        """Every 10 s write data/collector_state.json for the dashboard's status bar."""
+        import json
+
+        path = ROOT / "data" / "collector_state.json"
+        while not self.stop.is_set():
+            try:
+                path.parent.mkdir(parents=True, exist_ok=True)
+                path.write_text(json.dumps(self.state()))
+            except Exception:
+                pass
+            self.stop.wait(10)
+
     def plan_loop(self) -> None:
         """Independent of prices and option chains: builds tomorrow's plan once after the close."""
         while not self.stop.is_set():
@@ -333,7 +354,7 @@ class Collector:
             log.error("Next-day plan failed (attempt %d of 3): %s", n + 1, e)
 
     def run(self) -> None:
-        for target in (self.heartbeat, self.plan_loop, self.price_poll_loop):
+        for target in (self.heartbeat, self.plan_loop, self.price_poll_loop, self.state_loop):
             threading.Thread(target=target, daemon=True).start()
         self.start_feed()
         self.chain_loop()

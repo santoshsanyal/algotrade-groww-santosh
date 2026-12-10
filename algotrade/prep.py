@@ -68,36 +68,29 @@ def is_etf(symbol: str, name: str = "") -> bool:
 
 # ---- sizing / F&O helpers -------------------------------------------------------
 def share_qty(entry: float, stop: float, cfg: dict) -> int:
+    """Shares so that hitting the stop-loss costs about your per-trade risk (at least 1). No capital cap."""
     risk = abs(entry - stop)
     if risk <= 0 or entry <= 0:
         return 0
-    cap = cfg["capital"]
-    return int(min(cap * cfg["risk"]["risk_per_trade_pct"] / 100 // risk, cap // entry))
+    budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
+    return max(1, int(budget // risk))
 
 
 def share_sizing(entry: float, stop: float, cfg: dict) -> dict:
-    """Quantity and rupee figures for one share idea under the given capital / risk settings."""
+    """Quantity and rupee figures for one share idea under the given risk settings."""
     qty = share_qty(entry, stop, cfg)
-    risk_budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
-    return {
-        "qty": qty, "capital_used": round(qty * entry), "risk_rupees": round(qty * abs(entry - stop)),
-        "fits_capital": "yes" if qty >= 1 else "no",
-        "note": "" if qty >= 1 else (f"1 share costs ₹{entry:,.0f}, more than your capital" if entry > cfg["capital"]
-                                    else f"risk per share ₹{abs(entry - stop):,.0f} is above your ₹{risk_budget:,.0f} limit"),
-    }
+    return {"qty": qty, "capital_used": round(qty * entry), "risk_rupees": round(qty * abs(entry - stop))}
 
 
 def resize_plan(fno: pd.DataFrame, shares: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Re-apply the *current* capital / risk settings to a saved plan, so a change in the sidebar shows at once
-    without rebuilding the plan."""
+    """Re-apply the *current* risk settings to a saved plan, so a settings change shows at once without a rebuild."""
     if not shares.empty and {"entry", "stop_loss"} <= set(shares.columns):
         sized = pd.DataFrame([share_sizing(float(e), float(s), cfg) for e, s in zip(shares["entry"], shares["stop_loss"])],
                              index=shares.index)
         shares = shares.assign(**{c: sized[c] for c in sized.columns})
-    if not fno.empty and "est_lot_cost" in fno:
-        lim = cfg["capital"] * cfg["risk"].get("max_premium_pct_of_capital", 80) / 100
-        cost = pd.to_numeric(fno["est_lot_cost"], errors="coerce")
-        fno = fno.assign(fits_capital=[("unknown" if pd.isna(c) else "yes" if c <= lim else "no") for c in cost])
+        shares = shares.drop(columns=[c for c in ("fits_capital", "note") if c in shares.columns])
+    if not fno.empty:
+        fno = fno.drop(columns=[c for c in ("fits_capital",) if c in fno.columns])
     return fno, shares
 
 
@@ -167,9 +160,7 @@ def spread_idea(rows: pd.DataFrame, side: str, spot: float, atr: float, lot_size
 # ---- building the plan ---------------------------------------------------------
 def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float | None,
                   spreads: dict, cfg: dict, fut: dict | None = None) -> dict:
-    cap_limit = cfg["capital"] * cfg["risk"].get("max_premium_pct_of_capital", 80) / 100
     cost = atm_prem * lot if atm_prem and lot else None
-    fits = None if cost is None else cost <= cap_limit
     reasons = a["reasons"]
     score = a["score"]
     if ctx.get("oi_view", "").endswith("bullish)"):
@@ -202,7 +193,6 @@ def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float
         "call_oi": ctx.get("ce_oi_total"), "put_oi": ctx.get("pe_oi_total"),
         "call_oi_change": ctx.get("ce_oi_change"), "put_oi_change": ctx.get("pe_oi_change"),
         "iv_percentile": ctx.get("iv_pct"), "lot_size": lot, "est_lot_cost": round(cost) if cost else None,
-        "fits_capital": "yes" if fits else ("no" if fits is False else "unknown"),
         "futures_buildup": fut.get("buildup"), "futures_oi_change_%": fut.get("oi_change_pct"),
         "futures_premium_%": fut.get("basis_pct"),
         "spread": sp["text"] if sp else None, "spread_max_loss": sp["max_loss"] if sp else None,
@@ -392,7 +382,7 @@ def commodity_universe(instruments: pd.DataFrame, today: date) -> pd.DataFrame:
                          "has_options": m["underlying_symbol"].isin(opt_names)}).reset_index(drop=True)
 
 
-def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter) -> pd.DataFrame:
+def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter, store=None) -> pd.DataFrame:
     """Nearest MCX futures per commodity, analysed like any other chart. Best effort: Groww's docs say
     MCX trading isn't available via the API yet; if its data is refused we say so and skip."""
     cu = commodity_universe(inst, now.date())
@@ -405,6 +395,11 @@ def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter) -> pd.D
             df = fetch_fno_daily(groww, r.groww_symbol or f"MCX-{r.contract}", "MCX", r.segment or "COMMODITY",
                                  now, limiter, days=179)
             fails = 0
+            if store is not None:   # kept for the dashboard's chart
+                try:
+                    store.save_daily("MCX:" + r.commodity, df)
+                except Exception:
+                    pass
         except Exception as e:
             fails += 1
             if fails >= 3 and not rows:
@@ -490,8 +485,7 @@ def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep:
 
 def price_filter(groww, symbols: list[str], cfg: dict, limiter) -> set[str]:
     sc = cfg["shares"]
-    cap_pct = sc.get("max_price_pct_of_capital")
-    lo, hi = sc["min_price"], (cfg["capital"] * cap_pct / 100 if cap_pct else float("inf"))
+    lo, hi = sc["min_price"], float("inf")
     keep = set()
     for i in range(0, len(symbols), 50):
         batch = symbols[i:i + 50]
@@ -551,12 +545,10 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
             shares = shares[shares["symbol"].isin(fno_syms)]
         log.info("Universe: %d F&O underlyings, %d NSE shares before filters.", len(fno), len(shares))
 
-        _status("running", "Checking share prices (skipping penny and unaffordable shares) ...")
+        _status("running", "Checking share prices (skipping penny stocks under ₹20) ...")
         ok_price = price_filter(groww, [s for s in shares["symbol"] if s not in fno_syms], cfg, limiter)
         shares = shares[shares["symbol"].isin(ok_price | fno_syms)].head(cfg["shares"]["max_symbols"])
-        log.info("%d shares pass the price filter (₹%s and above%s).", len(shares), cfg["shares"]["min_price"],
-                 f", up to ₹{cfg['capital'] * cfg['shares']['max_price_pct_of_capital'] / 100:,.0f}"
-                 if cfg["shares"].get("max_price_pct_of_capital") else "")
+        log.info("%d shares pass the price filter (₹%s and above).", len(shares), cfg["shares"]["min_price"])
 
         targets = [(r.underlying, r.groww_symbol, True, getattr(r, "exchange", ex)) for r in fno.itertuples(index=False)]
         targets += [(r.symbol, r.groww_symbol, False, ex) for r in shares.itertuples(index=False) if r.symbol not in fno_syms]
@@ -689,7 +681,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         commodities = pd.DataFrame()
         if cfg["universe"].get("commodities", True):
             _status("running", "Analysing MCX commodities ...", total, total)
-            commodities = build_commodities(groww, inst, now, limiter)
+            commodities = build_commodities(groww, inst, now, limiter, store)
 
         from .mood import advice, market_mood, tilt
 

@@ -1,0 +1,88 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AlgoTrade · Signals for Indian markets</title>
+<link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%233b82f6'/><path d='M6 22l6-7 5 4 9-11' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
+<link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <svg viewBox="0 0 32 32" width="28" height="28"><rect width="32" height="32" rx="8" fill="#3b82f6"/><path d="M6 22l6-7 5 4 9-11" stroke="white" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
+    <div><b>AlgoTrade</b><small>Signals only · you place every trade</small></div>
+  </div>
+  <div class="pills">
+    <span id="clock" class="pill"></span>
+    <span id="pill-market" class="pill"></span>
+    <button id="pill-collector" class="pill clickable" title="Background collector"></button>
+    <span id="pill-plan" class="pill"></span>
+  </div>
+  <div class="actions">
+    <button class="btn ghost" data-open="glossary" title="What do these words mean?">? Help</button>
+    <button class="btn ghost" data-open="settings">⚙ Settings</button>
+  </div>
+</header>
+
+<nav class="tabs" id="tabs">
+  <button data-tab="live">⚡ Live market</button>
+  <button data-tab="plan">🗓 Tomorrow's plan</button>
+  <button data-tab="commodities">🛢 Commodities</button>
+  <button data-tab="track">🧪 Track record</button>
+  <button data-tab="logs">📜 Logs</button>
+  <button data-tab="health">🩺 Health check</button>
+</nav>
+
+<main>
+  <div id="intro" class="intro hidden">
+    <div>
+      <b>New here?</b> In the evening, open <b>Tomorrow's plan</b> and click any card to see exactly what to do, where to exit
+      if wrong, where to take profit, and <i>why</i>. Next day, act only if the price actually crosses the entry after 9:30 AM.
+      During market hours, <b>Live market</b> shows breakout alerts with the exact option to buy.
+    </div>
+    <button class="btn small" id="intro-close">Got it</button>
+  </div>
+
+  <section id="view-live" class="view"></section>
+  <section id="view-plan" class="view"></section>
+  <section id="view-commodities" class="view"></section>
+  <section id="view-track" class="view"></section>
+  <section id="view-logs" class="view"></section>
+  <section id="view-health" class="view"></section>
+</main>
+
+<footer>Data: Groww Trade API · Charts: <a href="https://www.tradingview.com/lightweight-charts/" target="_blank" rel="noopener">TradingView Lightweight Charts™</a> · No strategy guarantees profit. Always use the stop-loss.</footer>
+
+<aside id="drawer" class="drawer" aria-hidden="true">
+  <div class="drawer-head">
+    <div id="drawer-title"></div>
+    <button class="btn ghost" id="drawer-close">✕</button>
+  </div>
+  <div id="drawer-body" class="drawer-body"></div>
+</aside>
+<div id="scrim" class="scrim"></div>
+
+<dialog id="dlg-settings" class="modal">
+  <form method="dialog" id="settings-form">
+    <h3>Capital and risk</h3>
+    <label>Trading capital (₹)<input name="capital" type="number" min="1000" step="1000" required></label>
+    <label>Risk per trade (% of capital)<input name="risk_per_trade_pct" type="number" min="0.1" max="100" step="0.1" required></label>
+    <label>Suggested daily stop (% of capital)<input name="daily_max_loss_pct" type="number" min="0.1" max="100" step="0.1" required></label>
+    <p class="muted" id="settings-calc"></p>
+    <p class="muted small">Quantities are sized so a stop-loss costs about your risk per trade. Changes apply at once; the collector restarts by itself.</p>
+    <div class="row end"><button class="btn ghost" value="cancel" formnovalidate>Cancel</button><button class="btn primary" id="settings-save" value="save">Save</button></div>
+  </form>
+</dialog>
+
+<dialog id="dlg-glossary" class="modal wide">
+  <h3>What do these words mean?</h3>
+  <div id="glossary-body" class="glossary"></div>
+  <form method="dialog" class="row end"><button class="btn primary">Close</button></form>
+</dialog>
+
+<div id="toasts" class="toasts"></div>
+<script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+<script src="/static/app.js"></script>
+</body>
+</html>

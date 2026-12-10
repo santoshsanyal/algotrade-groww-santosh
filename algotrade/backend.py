@@ -9,7 +9,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-from .config import ROOT
+from .config import CODE, ROOT
 
 DATA = ROOT / "data"
 PID = DATA / "collector.pid"
@@ -48,7 +48,7 @@ def start() -> int:
         return pid
     DATA.mkdir(parents=True, exist_ok=True)
     log = open(LOG, "a", buffering=1)
-    p = subprocess.Popen([sys.executable, "-m", "algotrade.live"], cwd=str(ROOT), stdout=log,
+    p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.live"], cwd=str(CODE), stdout=log,
                          stderr=subprocess.STDOUT, start_new_session=True)
     PID.write_text(str(p.pid))
     atexit.register(stop)   # stop the collector when the dashboard server exits

@@ -7,7 +7,8 @@ from pathlib import Path
 
 import yaml
 
-ROOT = Path(__file__).resolve().parent.parent
+CODE = Path(__file__).resolve().parent.parent            # where the code lives
+ROOT = Path(os.environ.get("ALGOTRADE_HOME") or CODE)     # config.yaml, .env and data/ (normally the same folder)
 
 
 SETTINGS = "data/settings.json"   # dashboard overrides (capital, risk %), relative to ROOT

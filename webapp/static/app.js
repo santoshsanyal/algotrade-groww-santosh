@@ -1,0 +1,695 @@
+/* AlgoTrade dashboard (vanilla JS, no build step). Signals only: nothing here places orders. */
+"use strict";
+
+// ---------- helpers ----------
+const $ = (s, el = document) => el.querySelector(s);
+const $$ = (s, el = document) => [...el.querySelectorAll(s)];
+const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
+const isNum = (v) => v !== null && v !== undefined && v !== "" && !Number.isNaN(Number(v));
+const fmt = (v, d = 2) => (isNum(v) ? Number(v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–");
+const fmt0 = (v) => fmt(v, 0);
+const rupee = (v) => (isNum(v) ? "₹" + Number(v).toLocaleString("en-IN", { maximumFractionDigits: 0 }) : "–");
+const pct = (v, d = 1) => (isNum(v) ? (v > 0 ? "+" : "") + Number(v).toFixed(d) + "%" : "–");
+const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
+const timeIST = (iso) => (iso ? String(iso).slice(11, 16) : "");
+const ago = (iso) => {
+  if (!iso) return "";
+  const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
+};
+
+async function api(path, opts = {}) {
+  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  let body = null;
+  try { body = await r.json(); } catch (_) { /* empty */ }
+  if (!r.ok) throw new Error((body && body.detail) || r.statusText);
+  return body;
+}
+
+function toast(msg, kind = "") {
+  const t = document.createElement("div");
+  t.className = "toast " + kind;
+  t.innerHTML = msg;
+  $("#toasts").appendChild(t);
+  setTimeout(() => t.remove(), 4500);
+}
+
+const GRADE = { A: "Strong", B: "Good", C: "Moderate", "-": "Weak" };
+const gradeCls = (g) => (g === "A" || g === "B" || g === "C" ? g : "N");
+const gradeBadge = (g) => `<span class="grade ${gradeCls(g)}" title="${esc(GRADE[g] || "Weak")} evidence">${g && g !== "-" ? g + " · " : ""}${GRADE[g] || "Weak"}</span>`;
+
+// ---------- state ----------
+const S = {
+  tab: null, status: null, plan: null, live: null, logs: [], glossary: null, health: null,
+  f: { seg: "top", dir: "both", grades: new Set(["A", "B", "C"]), q: "", sort: "strength", view: "cards" },
+  shown: 24, sortCol: null, sortAsc: false, logF: { levels: new Set(["INFO", "WARNING", "ERROR", "SIGNAL"]), q: "", src: "all", pause: false },
+};
+
+// ---------- tabs ----------
+function switchTab(name) {
+  S.tab = name;
+  $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
+  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  ({ live: loadLive, plan: loadPlan, commodities: loadPlan, track: loadPlan, logs: loadLogs, health: renderHealth })[name]?.();
+}
+
+// ---------- top bar ----------
+function pill(el, cls, html) { el.className = "pill " + cls + (el.tagName === "BUTTON" ? " clickable" : ""); el.innerHTML = `<span class="dot"></span>${html}`; }
+
+function renderTop() {
+  const st = S.status;
+  if (!st) return;
+  $("#clock").textContent = "IST " + st.now.slice(11, 16);
+  pill($("#pill-market"), st.market_open ? "ok" : "", st.market_open ? "Market open" : "Market closed");
+  const c = st.collector || {};
+  let ctext = "Collector stopped · click to start", ccls = "bad";
+  if (c.running) {
+    ccls = "ok";
+    if (st.market_open) {
+      const live = c.symbols_live ?? 0;
+      ctext = c.updated ? `Watching ${live}/${c.symbols ?? "?"} live · ${c.feed_ok ? "feed" : "polling"}` : "Collector starting…";
+      if (c.updated && live === 0) ccls = "warn";
+    } else ctext = "Collector running";
+  }
+  pill($("#pill-collector"), ccls, ctext);
+  const p = st.plan || {};
+  if (p.running) pill($("#pill-plan"), "busy", `Building plan ${p.total ? Math.round((100 * (p.done || 0)) / p.total) + "%" : "…"}`);
+  else if (p.state === "failed" || p.state === "stopped") pill($("#pill-plan"), "bad", "Plan build failed");
+  else if (p.plan_date) pill($("#pill-plan"), "ok", `Plan for ${p.plan_date}`);
+  else pill($("#pill-plan"), "", "No plan yet");
+}
+
+async function pollStatus() {
+  try {
+    const prev = S.status;
+    S.status = await api("/api/status");
+    renderTop();
+    const p = S.status.plan || {}, pp = (prev && prev.plan) || {};
+    if (pp.running && !p.running) { toast(p.state === "done" ? "✅ " + esc(p.message) : "⚠️ " + esc(p.message), p.state === "done" ? "ok" : "err"); loadPlan(true); }
+    if (S.tab === "plan" && p.running) renderPlanHero();
+  } catch (e) { pill($("#pill-collector"), "bad", "Dashboard server not reachable"); }
+}
+
+// ---------- plan: items ----------
+function fnoItem(r) {
+  const bull = r.score >= 0;
+  const noEdge = r.bias === "No clear edge";
+  return {
+    kind: "fno", sym: r.underlying, type: r.is_index ? "Index" : "F&O stock", bull, grade: r.grade, score: r.score, close: r.close,
+    entry: bull ? r.buy_ce_above : r.buy_pe_below, stop: bull ? r.ce_exit_if_below : r.pe_exit_if_above, target: bull ? r.ce_spot_target : r.pe_spot_target,
+    head: noEdge ? `No clear edge · watch <b>${fmt(r.buy_ce_above)}</b> / <b>${fmt(r.buy_pe_below)}</b>` :
+      `Buy <b>${bull ? "CE (call)" : "PE (put)"}</b> if it ${bull ? "goes above" : "falls below"} <b>${fmt(bull ? r.buy_ce_above : r.buy_pe_below)}</b>`,
+    chips: [trendChip(r.trend), rsiChip(r.rsi), isNum(r.pcr) ? `<span class="chip b">PCR ${fmt(r.pcr)}</span>` : "",
+      r.futures_buildup ? `<span class="chip ${/Long buildup|Short covering/.test(r.futures_buildup) ? "g" : "r"}">${esc(r.futures_buildup)}</span>` : "",
+      isNum(r.est_lot_cost) ? `<span class="chip">1 lot ≈ ${rupee(r.est_lot_cost)}</span>` : ""],
+    reasons: r.reasons, spark: r.spark, watch: noEdge, raw: r,
+  };
+}
+
+function shareItem(r) {
+  const a = String(r.action || "");
+  const watch = a.startsWith("Watch");
+  const bull = a.replace("Watch: ", "").startsWith("BUY");
+  return {
+    kind: "share", sym: r.symbol, type: r.type || "Stock", bull, grade: r.grade, score: r.score, close: r.close,
+    entry: r.entry, stop: r.stop_loss, target: r.target,
+    head: `${watch ? "Watch: " : ""}<b>${bull ? "Buy" : "Sell (intraday)"}</b> ${bull ? "above" : "below"} <b>${fmt(r.entry)}</b> · ${fmt0(r.qty)} shares`,
+    chips: [trendChip(r.trend), rsiChip(r.rsi), r.type === "ETF" ? `<span class="chip p">ETF</span>` : "",
+      r.in_fno === "yes" ? `<span class="chip b">F&O</span>` : "", `<span class="chip">Risk ${rupee(r.risk_rupees)}</span>`],
+    reasons: r.reasons, spark: r.spark, watch, raw: r,
+  };
+}
+
+function comItem(r) {
+  const bull = r.score >= 0;
+  return {
+    kind: "com", sym: r.commodity, type: "MCX", bull, grade: r.grade, score: r.score, close: r.close,
+    entry: bull ? r.buy_above : r.sell_below, stop: bull ? r.buy_exit_below : r.sell_exit_above, target: bull ? r.buy_target : r.sell_target,
+    head: `${r.bias === "No clear edge" ? "Watch: " : ""}<b>${bull ? "Buy" : "Sell"}</b> ${esc(r.contract)} ${bull ? "above" : "below"} <b>${fmt(bull ? r.buy_above : r.sell_below)}</b>`,
+    chips: [trendChip(r.trend), rsiChip(r.rsi), r.oi_buildup ? `<span class="chip">${esc(r.oi_buildup)}</span>` : "", `<span class="chip">Lot ${esc(r.lot_size)}</span>`],
+    reasons: r.reasons, spark: [], watch: r.bias === "No clear edge", raw: r,
+  };
+}
+
+const trendChip = (t) => { if (!t) return ""; const d = String(t).split(" ")[0]; return `<span class="chip ${d === "UP" ? "g" : d === "DOWN" ? "r" : ""}">Trend ${esc(String(t).replace(" / wk ", " · wk "))}</span>`; };
+const rsiChip = (v) => (isNum(v) ? `<span class="chip ${v >= 70 ? "a" : v <= 30 ? "a" : ""}">RSI ${fmt0(v)}</span>` : "");
+
+function splitReasons(text, bull) {
+  const plus = [], minus = [], notes = [];
+  String(text || "").split("\n").forEach((l) => {
+    l = l.trim();
+    if (l.startsWith("+ ")) plus.push(cap(l.slice(2)));
+    else if (l.startsWith("− ")) minus.push(cap(l.slice(2)));
+    else if (l.startsWith("• ")) notes.push(cap(l.slice(2)));
+  });
+  return bull ? { why: plus, risk: minus, notes } : { why: minus, risk: plus, notes };
+}
+
+function sparkSVG(vals, w = 120, h = 34) {
+  if (!vals || vals.length < 2) return "";
+  const lo = Math.min(...vals), hi = Math.max(...vals), span = hi - lo || 1;
+  const pts = vals.map((v, i) => `${((i / (vals.length - 1)) * w).toFixed(1)},${(h - 2 - ((v - lo) / span) * (h - 4)).toFixed(1)}`).join(" ");
+  const col = vals[vals.length - 1] >= vals[0] ? "#22c55e" : "#f05252";
+  return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><polyline fill="none" stroke="${col}" stroke-width="1.6" points="${pts}"/></svg>`;
+}
+
+function ladder(it) {
+  const xs = [it.stop, it.entry, it.target, it.close].filter(isNum).map(Number);
+  if (xs.length < 3) return "";
+  const lo = Math.min(...xs), hi = Math.max(...xs), span = hi - lo || 1;
+  const pos = (v) => (((v - lo) / span) * 100).toFixed(1) + "%";
+  const grad = it.bull ? "" : "style=\"background:linear-gradient(90deg,var(--green),var(--panel2) 40%,var(--panel2) 60%,var(--red))\"";
+  return `<div class="ladder" title="stop · entry · target · last close">
+    <div class="track" ${grad}></div>
+    <div class="mk" style="left:${pos(it.stop)}"></div><div class="mk e" style="left:${pos(it.entry)}"></div>
+    <div class="mk" style="left:${pos(it.target)}"></div>${isNum(it.close) ? `<div class="mk c" style="left:${pos(it.close)}" title="last close ${fmt(it.close)}"></div>` : ""}</div>`;
+}
+
+function cardHTML(it) {
+  const r = splitReasons(it.reasons, it.bull);
+  const sc = Math.min(100, Math.abs(it.score || 0));
+  return `<div class="card ${it.watch ? "" : it.bull ? "bull" : "bear"}" data-sym="${esc(it.sym)}" data-kind="${it.kind}" tabindex="0">
+    <div class="card-head"><div><div class="sym">${esc(it.sym)}</div><div class="sub">${esc(it.type)} · closed ${fmt(it.close)}</div></div>
+      <div style="text-align:right">${gradeBadge(it.grade)}<div style="margin-top:6px">${sparkSVG(it.spark)}</div></div></div>
+    <div class="action">${it.bull ? "📈" : "📉"} ${it.head}</div>
+    <div class="levels"><div class="lv e"><div class="k">Entry</div><div class="v num">${fmt(it.entry)}</div></div>
+      <div class="lv s"><div class="k">Stop-loss</div><div class="v num">${fmt(it.stop)}</div></div>
+      <div class="lv t"><div class="k">Target</div><div class="v num">${fmt(it.target)}</div></div></div>
+    ${ladder(it)}
+    <div class="chips">${it.chips.filter(Boolean).join("")}</div>
+    ${r.why.length ? `<ul class="why">${r.why.slice(0, 2).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
+    <div class="card-foot"><div class="score">Score <div class="bar"><i style="width:${sc}%;background:${it.bull ? "var(--green)" : "var(--red)"}"></i></div> ${isNum(it.score) ? (it.score > 0 ? "+" : "") + fmt0(it.score) : ""}</div>
+      <span>Details →</span></div></div>`;
+}
+
+// ---------- plan view ----------
+async function loadPlan(force) {
+  if (!S.plan || force) {
+    if (!S.plan) $("#view-plan").innerHTML = `<div class="skeleton"></div>`;
+    try { S.plan = await api("/api/plan"); } catch (e) { $("#view-plan").innerHTML = `<div class="panel empty">Could not load the plan: ${esc(e.message)}</div>`; return; }
+  }
+  if (S.tab === "plan") renderPlan();
+  if (S.tab === "commodities") renderCommodities();
+  if (S.tab === "track") renderTrack();
+}
+
+function moodGauge(m) {
+  if (!m || !isNum(m.value)) return `<div class="muted">Market mood appears after the first plan build.</div>`;
+  const v = Number(m.value), ang = Math.PI * (1 - v / 100);
+  const x = 90 + 70 * Math.cos(ang), y = 90 - 70 * Math.sin(ang);
+  const col = v < 25 ? "#f05252" : v < 45 ? "#f5a524" : v <= 55 ? "#8b96b3" : v <= 75 ? "#4ade80" : "#22c55e";
+  const comps = (m.components || []).map((c) => `<div class="comp"><span title="${esc(c.detail)}">${esc(c.component)}</span>
+      <div class="bar"><i style="width:${Number(c.reading)}%;background:${Number(c.reading) >= 50 ? "var(--green)" : "var(--red)"}"></i></div><span class="num">${fmt0(c.reading)}</span></div>`).join("");
+  return `<div class="gauge"><svg width="180" height="104" viewBox="0 0 180 104">
+      <defs><linearGradient id="gg" x1="0" x2="1"><stop offset="0" stop-color="#f05252"/><stop offset=".5" stop-color="#8b96b3"/><stop offset="1" stop-color="#22c55e"/></linearGradient></defs>
+      <path d="M20 90 A70 70 0 0 1 160 90" stroke="url(#gg)" stroke-width="14" fill="none" stroke-linecap="round" opacity=".9"/>
+      <line x1="90" y1="90" x2="${x.toFixed(1)}" y2="${y.toFixed(1)}" stroke="white" stroke-width="3" stroke-linecap="round"/><circle cx="90" cy="90" r="5" fill="white"/>
+      <text x="20" y="104" fill="#8b96b3" font-size="10">Fear</text><text x="138" y="104" fill="#8b96b3" font-size="10">Greed</text></svg>
+    <div><div class="muted small">MARKET MOOD</div><div class="zone" style="color:${col}">${fmt0(v)} · ${esc(m.zone)}</div><div class="small" style="margin-top:4px">${esc(m.advice || "")}</div></div></div>
+    <div style="margin-top:10px">${comps}</div>`;
+}
+
+function trackHeadline(track) {
+  const t = (track || []).filter((x) => x.triggered > 0);
+  if (!t.length) return null;
+  const n = t.reduce((a, x) => a + x.triggered, 0);
+  return { n, win: t.reduce((a, x) => a + x["win_rate_%"] * x.triggered, 0) / n, r: t.reduce((a, x) => a + x.avg_R * x.triggered, 0) / n };
+}
+
+function renderPlanHero() {
+  const el = $("#plan-hero-right");
+  if (!el || !S.plan) return;
+  const P = S.plan, st = (S.status && S.status.plan) || {}, stats = (P.mood && P.mood.stats) || {};
+  const th = trackHeadline(P.track);
+  const setups = P.shares.filter((r) => !String(r.action).startsWith("Watch")).length;
+  el.innerHTML = `<div class="panel-title"><h3>${P.plan_date ? `Plan for <b>${esc(P.plan_date)}</b>` : "No plan built yet"}</h3>
+      <button class="btn primary" id="btn-build" ${st.running ? "disabled" : ""}>${st.running ? "Building…" : "↻ Build / refresh now"}</button></div>
+    ${st.running ? `<div class="small">${esc(st.message || "")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>` : ""}
+    ${!st.running && (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin-bottom:8px">⚠️ ${esc(st.message)}</div>` : ""}
+    <div class="stats" style="margin-top:10px">
+      <div class="stat"><div class="k">F&O underlyings</div><div class="v">${P.fno.length}</div></div>
+      <div class="stat"><div class="k">Shares ranked</div><div class="v">${P.shares.length}</div></div>
+      <div class="stat"><div class="k">With a setup</div><div class="v">${setups}</div></div>
+      <div class="stat"><div class="k">Risk per trade</div><div class="v">${rupee(P.settings.risk_per_trade)}</div></div>
+      ${th ? `<div class="stat" title="Same setups on the last ${P.backtest_days} trading days"><div class="k">Past win rate</div><div class="v">${fmt0(th.win)}%</div></div>
+      <div class="stat"><div class="k">Avg per trade</div><div class="v ${th.r >= 0 ? "up" : "down"}">${th.r >= 0 ? "+" : ""}${fmt(th.r)}R</div></div>` : ""}
+    </div>
+    <div class="muted small" style="margin-top:10px">${P.built_at ? "Built " + esc(String(P.built_at).slice(0, 16).replace("T", " ")) + " IST · " : ""}${stats.downloaded ? `${stats.downloaded} symbols downloaded, ${stats.analysed} analysed` : ""}${stats.failed_download ? `, ${stats.failed_download} failed` : ""}.
+      Levels are conditional: act only if price crosses the entry after 9:30 AM.</div>`;
+  $("#btn-build").onclick = buildPlan;
+}
+
+async function buildPlan() {
+  try {
+    const r = await api("/api/plan/build", { method: "POST" });
+    toast(r.started ? "Plan build started. This page updates by itself." : esc(r.message));
+    await pollStatus(); renderPlanHero();
+  } catch (e) { toast("Could not start: " + esc(e.message), "err"); }
+}
+
+function planItems() {
+  const P = S.plan, f = S.f;
+  const fno = P.fno.map(fnoItem), stocks = P.shares.filter((r) => r.type !== "ETF").map(shareItem), etfs = P.shares.filter((r) => r.type === "ETF").map(shareItem);
+  return { fno, stocks, etfs, all: f.seg === "fno" ? fno : f.seg === "stocks" ? stocks : f.seg === "etfs" ? etfs : [] };
+}
+
+function applyFilters(items) {
+  const f = S.f, q = f.q.trim().toUpperCase();
+  let v = items.filter((it) => f.grades.has(it.grade || "-"));
+  if (f.dir === "bull") v = v.filter((it) => it.bull && !it.watch);
+  if (f.dir === "bear") v = v.filter((it) => !it.bull && !it.watch);
+  if (q) v = v.filter((it) => it.sym.includes(q));
+  const key = { strength: (it) => -Math.abs(it.score || 0), score: (it) => -(it.score || 0), name: (it) => it.sym, rsi: (it) => -(it.raw.rsi || 0) }[f.sort];
+  return v.slice().sort((a, b) => { const x = key(a), y = key(b); return x < y ? -1 : x > y ? 1 : 0; });
+}
+
+function renderPlan() {
+  const el = $("#view-plan");
+  const P = S.plan;
+  if (!P) return;
+  if (!P.plan_date) {
+    el.innerHTML = `<div class="hero"><div class="panel">${moodGauge(null)}</div><div class="panel" id="plan-hero-right"></div></div>
+      <div class="panel empty"><div class="big">🗓</div><p>No plan yet. It builds by itself after 3:35 PM when the collector is running, or click <b>Build / refresh now</b>.</p>
+      <p class="small">The first build downloads data for every share and takes 10–20 minutes; later builds take a few minutes.</p></div>`;
+    renderPlanHero(); return;
+  }
+  const items = planItems(), f = S.f;
+  const segBtn = (k, label, n) => `<button data-seg="${k}" class="${f.seg === k ? "on" : ""}">${label}${n !== undefined ? `<span class="count">${n}</span>` : ""}</button>`;
+  el.innerHTML = `<div class="hero"><div class="panel">${moodGauge(P.mood)}</div><div class="panel" id="plan-hero-right"></div></div>
+    <div class="filters">
+      <div class="seg" id="seg">${segBtn("top", "⭐ Top picks")}${segBtn("fno", "Options (F&O)", items.fno.length)}${segBtn("stocks", "Stocks", items.stocks.length)}${segBtn("etfs", "ETFs", items.etfs.length)}</div>
+      <div class="seg" id="dir">${["both", "bull", "bear"].map((k) => `<button data-dir="${k}" class="${f.dir === k ? "on" : ""}">${{ both: "Both", bull: "📈 Bullish", bear: "📉 Bearish" }[k]}</button>`).join("")}</div>
+      <span id="grades">${["A", "B", "C", "-"].map((g) => `<span class="chip toggle ${f.grades.has(g) ? "" : "off"}" data-g="${g}">${g === "-" ? "Weak" : g + " " + GRADE[g]}</span>`).join(" ")}</span>
+      <input type="search" id="q" placeholder="Search symbol…" value="${esc(f.q)}">
+      <select id="sort"><option value="strength">Strongest first</option><option value="score">Most bullish first</option><option value="name">A → Z</option><option value="rsi">Highest RSI</option></select>
+      <div class="seg" id="viewmode"><button data-v="cards" class="${f.view === "cards" ? "on" : ""}">▦ Cards</button><button data-v="table" class="${f.view === "table" ? "on" : ""}">☰ Table</button></div>
+    </div><div id="plan-list"></div>`;
+  $("#sort").value = f.sort;
+  renderPlanHero();
+  $("#seg").onclick = (e) => { const b = e.target.closest("button"); if (b) { f.seg = b.dataset.seg; S.shown = 24; renderPlan(); } };
+  $("#dir").onclick = (e) => { const b = e.target.closest("button"); if (b) { f.dir = b.dataset.dir; renderPlan(); } };
+  $("#grades").onclick = (e) => { const c = e.target.closest(".chip"); if (c) { f.grades.has(c.dataset.g) ? f.grades.delete(c.dataset.g) : f.grades.add(c.dataset.g); renderPlan(); } };
+  $("#q").oninput = (e) => { f.q = e.target.value; renderPlanList(); };
+  $("#sort").onchange = (e) => { f.sort = e.target.value; renderPlanList(); };
+  $("#viewmode").onclick = (e) => { const b = e.target.closest("button"); if (b) { f.view = b.dataset.v; renderPlan(); } };
+  renderPlanList();
+}
+
+function renderPlanList() {
+  const el = $("#plan-list"), items = planItems(), f = S.f;
+  if (!el) return;
+  if (f.seg === "top") {
+    const pick = (arr, n) => { const v = applyFilters(arr).filter((it) => !it.watch); const s = v.filter((it) => it.grade === "A" || it.grade === "B"); return (s.length ? s : v).slice(0, n); };
+    const sec = (title, sub, arr) => (arr.length ? `<h3 style="margin:18px 0 4px">${title}</h3><div class="muted small" style="margin-bottom:10px">${sub}</div><div class="grid">${arr.map(cardHTML).join("")}</div>` : "");
+    const html = sec("🎯 Options (F&O)", "Strongest index and stock option ideas. Click a card for the full plan, chart, OI and reasons.", pick(items.fno, 6)) +
+      sec("🏦 Stocks", "Strongest share ideas, sized to your risk per trade.", pick(items.stocks, 9)) +
+      sec("🧺 ETFs", "Index, sector, gold and silver funds, listed separately so they don't crowd out stocks.", pick(items.etfs, 3));
+    el.innerHTML = html || `<div class="panel empty">Nothing matches these filters.</div>`;
+  } else {
+    const v = applyFilters(items.all);
+    if (!v.length) { el.innerHTML = `<div class="panel empty">Nothing matches these filters. Try including more grades.</div>`; return; }
+    if (f.view === "table") { el.innerHTML = planTable(v); bindTable(el, v); return; }
+    el.innerHTML = `<div class="muted small" style="margin-bottom:8px">Showing ${Math.min(S.shown, v.length)} of ${v.length}</div><div class="grid">${v.slice(0, S.shown).map(cardHTML).join("")}</div>
+      ${v.length > S.shown ? `<div class="more"><button class="btn" id="more">Show ${Math.min(48, v.length - S.shown)} more</button></div>` : ""}`;
+    const m = $("#more"); if (m) m.onclick = () => { S.shown += 48; renderPlanList(); };
+  }
+}
+
+const TABLE_COLS = [
+  ["sym", "Symbol"], ["type", "Type"], ["grade", "Grade"], ["score", "Score"], ["dir", "Direction"], ["entry", "Entry"], ["stop", "Stop-loss"],
+  ["target", "Target"], ["close", "Close"], ["rsi", "RSI"], ["trend", "Trend"], ["extra", "PCR / Qty"]];
+function rowVal(it, k) {
+  return { sym: it.sym, type: it.type, grade: it.grade, score: it.score, dir: it.watch ? "Watch" : it.bull ? "Bullish" : "Bearish", entry: it.entry, stop: it.stop,
+    target: it.target, close: it.close, rsi: it.raw.rsi, trend: it.raw.trend, extra: it.kind === "fno" ? it.raw.pcr : it.raw.qty }[k];
+}
+function planTable(v) {
+  if (S.sortCol) {
+    v = v.slice().sort((a, b) => { const x = rowVal(a, S.sortCol), y = rowVal(b, S.sortCol); const c = isNum(x) && isNum(y) ? x - y : String(x).localeCompare(String(y)); return S.sortAsc ? c : -c; });
+  }
+  return `<div class="table-wrap"><table><thead><tr>${TABLE_COLS.map(([k, l]) => `<th data-k="${k}" class="${S.sortCol === k ? "sorted" + (S.sortAsc ? " asc" : "") : ""}">${l}</th>`).join("")}</tr></thead>
+    <tbody>${v.map((it) => `<tr data-sym="${esc(it.sym)}" data-kind="${it.kind}">${TABLE_COLS.map(([k]) => { const x = rowVal(it, k);
+      if (k === "grade") return `<td>${gradeBadge(x)}</td>`;
+      if (k === "dir") return `<td class="${x === "Bullish" ? "up" : x === "Bearish" ? "down" : "muted"}">${x}</td>`;
+      if (k === "sym") return `<td><b>${esc(x)}</b></td>`;
+      return isNum(x) ? `<td class="n">${k === "score" || k === "rsi" ? fmt0(x) : k === "extra" && it.kind !== "fno" ? fmt0(x) : fmt(x)}</td>` : `<td>${esc(x ?? "–")}</td>`; }).join("")}</tr>`).join("")}</tbody></table></div>`;
+}
+function bindTable(el, v) {
+  $$("th", el).forEach((th) => (th.onclick = () => { S.sortAsc = S.sortCol === th.dataset.k ? !S.sortAsc : false; S.sortCol = th.dataset.k; el.innerHTML = planTable(v); bindTable(el, v); }));
+}
+
+// ---------- commodities ----------
+function renderCommodities() {
+  const el = $("#view-commodities"), P = S.plan;
+  if (!P) return;
+  const c = (P.commodities || []).map(comItem);
+  el.innerHTML = `<div class="panel" style="margin-bottom:14px"><b>MCX commodity futures</b> (crude oil, gold, silver, natural gas, metals). Guidance only:
+      Groww's API doesn't support MCX trading, so place these in the Groww app.</div>
+    ${c.length ? `<div class="grid">${c.map(cardHTML).join("")}</div>` : `<div class="panel empty"><div class="big">🛢</div>No commodity data in this plan. Groww didn't return MCX data; the 📜 Logs tab says why.</div>`}`;
+}
+
+// ---------- track record ----------
+function renderTrack() {
+  const el = $("#view-track"), P = S.plan;
+  if (!P) return;
+  const t = P.track || [], th = trackHeadline(t);
+  if (!t.length) { el.innerHTML = `<div class="panel empty"><div class="big">🧪</div>No track record yet. It's measured when the plan is built.</div>`; return; }
+  const rows = t.map((r) => `<tr><td><b>${esc(r.setup)}</b></td><td class="${r.side === "LONG" ? "up" : "down"}">${esc(r.side)}</td><td>${gradeBadge(r.grade)}</td>
+      <td class="n">${fmt0(r.signals)}</td><td class="n">${fmt0(r.triggered)}</td><td><div class="row"><div class="bar" style="width:110px"><i style="width:${r["win_rate_%"]}%;background:${r["win_rate_%"] >= 40 ? "var(--green)" : "var(--amber)"}"></i></div>${fmt0(r["win_rate_%"])}%</div></td>
+      <td class="n ${r.avg_R >= 0 ? "up" : "down"}">${r.avg_R >= 0 ? "+" : ""}${fmt(r.avg_R)}R</td><td class="n ${r.total_R >= 0 ? "up" : "down"}">${fmt(r.total_R, 1)}R</td></tr>`).join("");
+  el.innerHTML = `<div class="stats" style="margin-bottom:14px">
+      <div class="stat"><div class="k">Setups that triggered</div><div class="v">${th ? th.n : 0}</div></div>
+      <div class="stat"><div class="k">Win rate</div><div class="v">${th ? fmt0(th.win) + "%" : "–"}</div></div>
+      <div class="stat"><div class="k">Average per trade</div><div class="v ${th && th.r >= 0 ? "up" : "down"}">${th ? (th.r >= 0 ? "+" : "") + fmt(th.r) + "R" : "–"}</div></div>
+      <div class="stat"><div class="k">Window</div><div class="v">${P.backtest_days} days</div></div></div>
+    <div class="panel" style="margin-bottom:14px" class="small">How the same setups did on past data: for each past day with a setup, the next day is simulated (entry only if the level breaks;
+      stop assumed hit first if both are touched; otherwise exit at the close; ~0.1% costs). <b>R</b> = multiples of the planned risk. With a 2R target, a win rate above ~34% is profitable.
+      This is the share/index move, not option P&L. Past results don't guarantee future ones.</div>
+    <div class="table-wrap"><table><thead><tr><th>Setup</th><th>Side</th><th>Grade</th><th>Signals</th><th>Triggered</th><th>Win rate</th><th>Avg</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+}
+
+// ---------- live ----------
+async function loadLive() {
+  try { S.live = await api("/api/live"); } catch (e) { $("#view-live").innerHTML = `<div class="panel empty">Could not load live data: ${esc(e.message)}</div>`; return; }
+  renderLive();
+}
+
+function alertHTML(a) {
+  const isNew = Date.now() - new Date(a.time).getTime() < 15 * 60000;
+  const ce = String(a.action).includes("CE");
+  return `<div class="alert ${isNew ? "new" : ""}" data-sym="${esc(a.underlying)}">
+    <div class="row"><span class="chip ${ce ? "g" : "r"}">${esc(a.action)}</span><span class="muted small">${timeIST(a.time)} IST · ${ago(a.time)}</span>${isNew ? `<span class="chip g">NEW</span>` : ""}<span class="grow"></span>
+      <button class="btn small" data-copy="${esc(a.trading_symbol)}" title="Copy the option symbol to search it in Groww">⧉ Copy</button></div>
+    <div class="big" style="margin:8px 0 4px">${esc(a.trading_symbol)}</div>
+    <div class="levels"><div class="lv e"><div class="k">Buy near</div><div class="v num">₹${fmt(a.entry)}</div></div>
+      <div class="lv s"><div class="k">Stop-loss</div><div class="v num">₹${fmt(a.stop_loss)}</div></div>
+      <div class="lv t"><div class="k">Target</div><div class="v num">₹${fmt(a.target)}</div></div></div>
+    <div class="chips"><span class="chip">${fmt0(a.lots)} lot × ${fmt0(a.lot_size)}</span><span class="chip">Cost ≈ ${rupee(a.entry * a.lots * a.lot_size)}</span>
+      <span class="chip r">Max loss ≈ ${rupee(a.risk_rupees)}</span><span class="chip a">Exit by ${esc(a.exit_by)}</span></div>
+    <div class="small" style="color:#c9d1e6">${esc(a.reason)}</div></div>`;
+}
+
+function renderLive() {
+  const el = $("#view-live"), L = S.live, st = S.status || {}, c = st.collector || {};
+  if (!L) return;
+  const sigs = L.signals || [];
+  const prices = (L.prices || []).filter((p) => isNum(p.change_pct)).sort((a, b) => b.change_pct - a.change_pct);
+  const movers = prices.length ? [...prices.slice(0, 6), ...prices.slice(-6).reverse()].filter((p, i, arr) => arr.findIndex((q) => q.symbol === p.symbol) === i) : [];
+  const source = !c.running ? `<span class="down">Collector stopped</span> <button class="btn small" id="btn-start">Start</button>` :
+    !L.market_open ? "Waiting for the market to open (9:15 AM IST)" :
+    c.updated ? `${c.symbols_live ?? 0} of ${c.symbols ?? "?"} symbols have fresh prices · source: ${c.feed_ok ? "streaming feed" : "polling every 5 s"}${c.chain_ok === false ? " · <span class='down'>option chain blocked by your plan</span>" : ""}` : "Starting…";
+  el.innerHTML = `<div class="live-grid">
+    <div><div class="panel-title"><h3>🔔 Breakout alerts today</h3><span class="muted small">${sigs.length} alert${sigs.length === 1 ? "" : "s"}</span></div>
+      ${sigs.length ? sigs.map(alertHTML).join("") : `<div class="panel empty"><div class="big">🔕</div>${L.market_open ? "No breakout yet today. Alerts appear here automatically between 9:30 AM and 2:45 PM, with the exact option, premium, stop-loss and target." :
+        "The market is closed. Alerts appear here on trading days between 9:30 AM and 2:45 PM."}<div style="margin-top:12px"><button class="btn" data-goto="plan">See tomorrow's plan →</button></div></div>`}
+      <div class="panel small muted" style="margin-top:10px">How alerts work: when an index or F&O stock closes a 5-minute candle beyond its opening range (9:15–9:30), yesterday's high/low, or a tight 1-hour range,
+        you get the CE (up) or PE (down) to buy, with a premium stop-loss and a 2× target. Place the order yourself in Groww.</div></div>
+    <div><div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>Status</h3></div><div>${source}</div></div>
+      ${movers.length ? `<div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>Today's movers</h3><span class="muted small">from live prices</span></div>
+        ${movers.map((p) => `<span class="tick" data-sym="${esc(p.symbol)}"><b>${esc(p.symbol)}</b><span class="num">${fmt(p.close)}</span><span class="${p.change_pct >= 0 ? "up" : "down"} small">${pct(p.change_pct, 2)}</span></span>`).join("")}</div>` : ""}
+      <div class="panel"><div class="panel-title"><h3>Option-chain scanner</h3><input type="search" id="scan-q" placeholder="Filter…" style="min-width:140px"></div>
+        ${(L.scanner || []).length ? `<div class="table-wrap" style="max-height:520px"><table><thead><tr><th>Symbol</th><th>Spot</th><th>PCR</th><th>Max pain</th><th>Put OI wall</th><th>Call OI wall</th><th>Updated</th></tr></thead>
+          <tbody id="scan-body">${scannerRows(L.scanner, "")}</tbody></table></div>` : `<div class="empty">Option data appears here during market hours.</div>`}</div></div></div>`;
+  const sq = $("#scan-q"); if (sq) sq.oninput = (e) => ($("#scan-body").innerHTML = scannerRows(L.scanner, e.target.value));
+  const bs = $("#btn-start"); if (bs) bs.onclick = () => collectorAction("start");
+}
+
+function scannerRows(rows, q) {
+  q = (q || "").toUpperCase();
+  return rows.filter((r) => !q || r.underlying.includes(q)).sort((a, b) => a.underlying.localeCompare(b.underlying)).map((r) => `<tr data-sym="${esc(r.underlying)}">
+    <td><b>${esc(r.underlying)}</b></td><td class="n">${fmt(r.spot)}</td><td class="n ${r.pcr >= 1 ? "up" : "down"}">${fmt(r.pcr)}</td><td class="n">${fmt0(r.max_pain)}</td>
+    <td class="n">${fmt0(r.support)}</td><td class="n">${fmt0(r.resistance)}</td><td class="muted">${timeIST(r.ts)}</td></tr>`).join("");
+}
+
+// ---------- drawer (symbol drill-down) ----------
+let charts = [];
+function closeDrawer() { $("#drawer").classList.remove("on"); $("#scrim").classList.remove("on"); charts.forEach((c) => c.remove()); charts = []; }
+
+async function openSymbol(sym) {
+  $("#drawer").classList.add("on"); $("#scrim").classList.add("on");
+  $("#drawer-title").innerHTML = `<span class="sym">${esc(sym)}</span>`;
+  $("#drawer-body").innerHTML = `<div class="skeleton"></div>`;
+  let d;
+  try { d = await api("/api/symbol/" + encodeURIComponent(sym)); } catch (e) { $("#drawer-body").innerHTML = `<div class="empty">${esc(e.message)}</div>`; return; }
+  const a = d.analysis || {}, f = d.fno, s = d.share, cm = d.commodity;
+  const main = f || s || cm || {};
+  const bull = f ? f.score >= 0 : s ? String(s.action).replace("Watch: ", "").startsWith("BUY") : cm ? cm.score >= 0 : (a.score || 0) >= 0;
+  const last = d.daily.length ? d.daily[d.daily.length - 1] : null, prev = d.daily.length > 1 ? d.daily[d.daily.length - 2] : null;
+  const chg = last && prev ? (last.close / prev.close - 1) * 100 : null;
+  $("#drawer-title").innerHTML = `<div class="row"><span class="sym">${esc(sym)}</span>${gradeBadge(main.grade || a.grade)}
+    ${last ? `<span class="num" style="font-size:16px">${fmt(last.close)}</span><span class="${chg >= 0 ? "up" : "down"}">${pct(chg, 2)}</span>` : ""}
+    ${s && s.type ? `<span class="chip ${s.type === "ETF" ? "p" : ""}">${esc(s.type)}</span>` : ""}${f ? `<span class="chip b">F&O</span>` : ""}</div>`;
+  const reasonsText = (f && f.reasons) || (s && s.reasons) || (cm && cm.reasons) || a.reasons;
+  const R = splitReasons(reasonsText, bull);
+  const html = [];
+  if (f) html.push(fnoPlanBox(f));
+  if (s) html.push(sharePlanBox(s));
+  if (cm) html.push(comPlanBox(cm));
+  if (d.signals && d.signals.length) html.push(`<section><h4>🔔 Alerts for ${esc(sym)}</h4>${d.signals.slice(0, 3).map(alertHTML).join("")}</section>`);
+  html.push(`<section><div class="row"><h4 class="grow" style="margin:0">📈 Chart</h4><div class="seg" id="tf"><button data-tf="d" class="on">Daily</button>${d.intraday.length ? `<button data-tf="i">Today (1 min)</button>` : ""}</div></div>
+    <div class="legend"><span><i style="background:#f5a524"></i>EMA 20</span><span><i style="background:#a78bfa"></i>EMA 50</span><span><i style="background:#93b7ff"></i>Entry</span><span><i style="background:#f05252"></i>Stop-loss</span><span><i style="background:#22c55e"></i>Target</span><span><i style="background:#64748b"></i>Support / resistance</span></div>
+    <div class="chart" id="chart-main"></div></section>`);
+  html.push(`<section class="two"><div class="panel"><h4>✅ Why it's recommended</h4><ul class="why">${(R.why.length ? R.why : ["Few supporting signals"]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+    <div class="panel"><h4>⚠️ What could go wrong</h4><ul class="why">${(R.risk.length || R.notes.length ? [...R.risk, ...R.notes] : ["No major warning signs"]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div></section>`);
+  if (f || d.chain.length || d.chain_summary) html.push(oiSection(f, d));
+  if (d.daily.length) html.push(indicatorSection(a));
+  $("#drawer-body").innerHTML = html.join("");
+  const lv = levelsFor(f, s, cm, a, bull);
+  drawDaily($("#chart-main"), d.daily, lv);
+  const tf = $("#tf");
+  if (tf) tf.onclick = (e) => { const b = e.target.closest("button"); if (!b) return; $$("button", tf).forEach((x) => x.classList.toggle("on", x === b)); charts.forEach((c) => c.remove()); charts = [];
+    b.dataset.tf === "d" ? drawDaily($("#chart-main"), d.daily, lv) : drawIntraday($("#chart-main"), d.intraday, lv); };
+}
+
+function levelsFor(f, s, cm, a, bull) {
+  const L = [];
+  const add = (price, color, title, dashed = true) => isNum(price) && L.push({ price: Number(price), color, title, dashed });
+  if (f) { add(bull ? f.buy_ce_above : f.buy_pe_below, "#93b7ff", "Entry"); add(bull ? f.ce_exit_if_below : f.pe_exit_if_above, "#f05252", "Stop"); add(bull ? f.ce_spot_target : f.pe_spot_target, "#22c55e", "Target"); }
+  else if (s) { add(s.entry, "#93b7ff", "Entry"); add(s.stop_loss, "#f05252", "Stop"); add(s.target, "#22c55e", "Target"); }
+  else if (cm) { add(bull ? cm.buy_above : cm.sell_below, "#93b7ff", "Entry"); add(bull ? cm.buy_exit_below : cm.sell_exit_above, "#f05252", "Stop"); add(bull ? cm.buy_target : cm.sell_target, "#22c55e", "Target"); }
+  add(a.support, "#64748b", "Support"); add(a.resistance, "#64748b", "Resistance");
+  return L;
+}
+
+function chartBase(el) {
+  const C = LightweightCharts.createChart(el, {
+    autoSize: true, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
+    grid: { vertLines: { color: "#161f36" }, horzLines: { color: "#161f36" } }, rightPriceScale: { borderColor: "#22304f" },
+    timeScale: { borderColor: "#22304f" }, crosshair: { mode: 0 }, localization: { priceFormatter: (p) => fmt(p) },
+  });
+  charts.push(C);
+  return C;
+}
+function addLevels(series, levels) {
+  levels.forEach((l) => series.createPriceLine({ price: l.price, color: l.color, lineWidth: 1, lineStyle: l.dashed ? 2 : 0, axisLabelVisible: true, title: l.title }));
+}
+function drawDaily(el, rows, levels) {
+  if (!rows.length) { el.innerHTML = `<div class="empty">No daily data yet.</div>`; return; }
+  el.innerHTML = "";
+  const C = chartBase(el);
+  const cs = C.addCandlestickSeries({ upColor: "#22c55e", downColor: "#f05252", wickUpColor: "#22c55e", wickDownColor: "#f05252", borderVisible: false });
+  cs.setData(rows.map((r) => ({ time: r.time, open: r.open, high: r.high, low: r.low, close: r.close })));
+  const vol = C.addHistogramSeries({ priceFormat: { type: "volume" }, priceScaleId: "vol", color: "#2a3a60" });
+  C.priceScale("vol").applyOptions({ scaleMargins: { top: 0.82, bottom: 0 } });
+  vol.setData(rows.filter((r) => isNum(r.volume)).map((r) => ({ time: r.time, value: r.volume, color: r.close >= r.open ? "rgba(34,197,94,.35)" : "rgba(240,82,82,.35)" })));
+  C.addLineSeries({ color: "#f5a524", lineWidth: 1, priceLineVisible: false, lastValueVisible: false }).setData(rows.filter((r) => isNum(r.ema20)).map((r) => ({ time: r.time, value: r.ema20 })));
+  C.addLineSeries({ color: "#a78bfa", lineWidth: 1, priceLineVisible: false, lastValueVisible: false }).setData(rows.filter((r) => isNum(r.ema50)).map((r) => ({ time: r.time, value: r.ema50 })));
+  addLevels(cs, levels);
+  C.timeScale().setVisibleLogicalRange({ from: Math.max(0, rows.length - 120), to: rows.length + 3 });
+}
+function drawIntraday(el, rows, levels) {
+  el.innerHTML = "";
+  const C = chartBase(el);
+  C.applyOptions({ timeScale: { timeVisible: true, secondsVisible: false } });
+  const cs = C.addCandlestickSeries({ upColor: "#22c55e", downColor: "#f05252", wickUpColor: "#22c55e", wickDownColor: "#f05252", borderVisible: false });
+  // shift to IST so the axis shows Indian market time
+  cs.setData(rows.map((r) => ({ time: Math.floor(new Date(r.start).getTime() / 1000) + 19800, open: r.open, high: r.high, low: r.low, close: r.close })));
+  addLevels(cs, levels.filter((l) => l.title !== "Support" && l.title !== "Resistance"));
+  C.timeScale().fitContent();
+}
+
+function steps(list) { return `<ol class="steps">${list.map((x) => `<li>${x}</li>`).join("")}</ol>`; }
+
+function fnoPlanBox(f) {
+  const bull = f.score >= 0, side = bull ? "CE (call)" : "PE (put)";
+  const e = bull ? f.buy_ce_above : f.buy_pe_below, st = bull ? f.ce_exit_if_below : f.pe_exit_if_above, t = bull ? f.ce_spot_target : f.pe_spot_target;
+  const none = f.bias === "No clear edge";
+  return `<section class="plan-box"><h4 style="margin:0 0 6px">🎯 Options plan for the next session ${none ? `<span class="chip">No clear edge: watch only</span>` : ""}</h4>
+    ${steps([`Wait until <b>9:30 AM</b> (let the opening noise settle).`,
+      `If <b>${esc(f.underlying)}</b> trades <b>${bull ? "above" : "below"} ${fmt(e)}</b>, buy the at-the-money <b>${side}</b>${f.lot_size ? ` (1 lot = ${fmt0(f.lot_size)} units${isNum(f.est_lot_cost) ? `, about ${rupee(f.est_lot_cost)}` : ""})` : ""}.`,
+      `<b>Exit</b> if ${esc(f.underlying)} goes ${bull ? "back below" : "back above"} <b>${fmt(st)}</b>: the idea is wrong.`,
+      `<b>Take profit</b> near <b>${fmt(t)}</b> (2× the risk), or exit by 3:10 PM.`,
+      `No cross, no trade. Skipping is also a decision.`])}
+    ${f.spread ? `<div class="chip b" style="white-space:normal;margin-top:6px">Lower-cost alternative: ${esc(f.spread)} · max loss ${rupee(f.spread_max_loss)} · max profit ${rupee(f.spread_max_profit)}</div>` : ""}
+    <div class="levels" style="margin-top:10px"><div class="lv e"><div class="k">Entry (${esc(f.underlying)} crosses)</div><div class="v">${fmt(e)}</div></div>
+      <div class="lv s"><div class="k">Stop-loss</div><div class="v">${fmt(st)}</div></div><div class="lv t"><div class="k">Target</div><div class="v">${fmt(t)}</div></div></div></section>`;
+}
+function sharePlanBox(s) {
+  const a = String(s.action), watch = a.startsWith("Watch"), bull = a.replace("Watch: ", "").startsWith("BUY");
+  return `<section class="plan-box" style="margin-top:12px"><h4 style="margin:0 0 6px">🏦 Share plan ${watch ? `<span class="chip">Watch: weaker evidence</span>` : ""}</h4>
+    ${steps([`After <b>9:30 AM</b>, ${bull ? "buy" : "sell (intraday only, square off the same day)"} <b>${fmt0(s.qty)} shares</b> if the price ${bull ? "goes above" : "falls below"} <b>${fmt(s.entry)}</b>.`,
+      `Stop-loss at <b>${fmt(s.stop_loss)}</b>: if hit, you lose about <b>${rupee(s.risk_rupees)}</b> (your risk per trade).`,
+      `Target <b>${fmt(s.target)}</b>: about <b>${rupee(Math.abs(s.target - s.entry) * s.qty)}</b> profit (2× the risk).`])}
+    <div class="kv" style="margin-top:10px"><div><span>Quantity</span><b>${fmt0(s.qty)}</b></div><div><span>Money needed</span><b>${rupee(s.capital_used)}</b></div>
+      <div><span>Risk per share</span><b>₹${fmt(s.risk_per_share)}</b></div><div><span>Avg daily value</span><b>${isNum(s.turnover_cr) ? "₹" + fmt(s.turnover_cr, 1) + " cr" : "–"}</b></div>
+      <div><span>vs NIFTY (20 d)</span><b>${pct(s.rs_vs_nifty_20d)}</b></div><div><span>Patterns</span><b>${esc(s.patterns || "none")}</b></div></div></section>`;
+}
+function comPlanBox(c) {
+  const bull = c.score >= 0;
+  return `<section class="plan-box"><h4 style="margin:0 0 6px">🛢 ${esc(c.contract)} (expiry ${esc(c.expiry)}, lot ${esc(c.lot_size)})</h4>
+    ${steps([`${bull ? "Buy" : "Sell"} if it ${bull ? "goes above" : "falls below"} <b>${fmt(bull ? c.buy_above : c.sell_below)}</b>.`,
+      `Exit if it goes ${bull ? "back below" : "back above"} <b>${fmt(bull ? c.buy_exit_below : c.sell_exit_above)}</b>.`,
+      `Target <b>${fmt(bull ? c.buy_target : c.sell_target)}</b>. Place the order in the Groww app (MCX isn't available in the API).`])}</section>`;
+}
+
+function oiSection(f, d) {
+  const kv = [];
+  const k = (label, v, cls = "") => kv.push(`<div><span>${label}</span><b class="${cls}">${v}</b></div>`);
+  if (f) {
+    k("Put-call ratio", fmt(f.pcr), f.pcr >= 1 ? "up" : isNum(f.pcr) ? "down" : ""); k("PCR change", isNum(f.pcr_change) ? (f.pcr_change > 0 ? "+" : "") + fmt(f.pcr_change) : "–");
+    k("Max pain", fmt0(f.max_pain)); k("Call OI wall (resistance)", fmt0(f.call_oi_wall), "down"); k("Put OI wall (support)", fmt0(f.put_oi_wall), "up");
+    k("ATM IV", isNum(f.atm_iv) ? fmt(f.atm_iv, 1) + "%" : "–"); k("IV percentile", isNum(f.iv_percentile) ? fmt0(f.iv_percentile) : "–");
+    k("Futures", esc(f.futures_buildup || "–")); k("Futures OI change", pct(f["futures_oi_change_%"])); k("Futures premium", pct(f["futures_premium_%"], 2));
+  }
+  const cs = d.chain_summary;
+  if (cs) { k("Live spot", fmt(cs.spot)); k("Live PCR", fmt(cs.pcr)); k("Live max pain", fmt0(cs.max_pain)); }
+  let bars = "";
+  if (d.chain.length) {
+    const by = {};
+    d.chain.forEach((r) => { (by[r.strike] = by[r.strike] || {})[r.side] = r; });
+    const strikes = Object.keys(by).map(Number).sort((a, b) => b - a);
+    const spot = cs ? cs.spot : f ? f.close : null;
+    const atm = isNum(spot) ? strikes.reduce((a, b) => (Math.abs(b - spot) < Math.abs(a - spot) ? b : a), strikes[0]) : null;
+    const mx = Math.max(1, ...d.chain.map((r) => r.oi || 0));
+    bars = `<div class="row small muted" style="justify-content:space-between;margin:10px 0 4px"><span>◀ Call OI (sellers' resistance)</span><span>Strike</span><span>Put OI (sellers' support) ▶</span></div>
+      <div class="oi-bars">${strikes.map((s) => { const c = by[s].CE || {}, p = by[s].PE || {};
+        return `<div class="c" style="width:${((c.oi || 0) / mx) * 100}%" title="CE ${fmt0(c.oi)} OI · ₹${fmt(c.ltp)}"></div><div class="k ${s === atm ? "atm" : ""}">${fmt0(s)}</div><div class="p" style="width:${((p.oi || 0) / mx) * 100}%" title="PE ${fmt0(p.oi)} OI · ₹${fmt(p.ltp)}"></div>`; }).join("")}</div>
+      <div class="muted small" style="margin-top:6px">Option chain snapshot ${esc(String(d.chain[0].ts).slice(0, 16).replace("T", " "))} · expiry ${esc(d.chain[0].expiry)}. Hover a bar for OI and premium.</div>`;
+  }
+  return `<section class="panel"><h4>📊 Options & open interest</h4>${f && f.oi_view ? `<div class="small" style="margin-bottom:8px">${esc(cap(f.oi_view))}</div>` : ""}<div class="kv">${kv.join("")}</div>${bars}</section>`;
+}
+
+function indicatorSection(a) {
+  if (!a || !isNum(a.close)) return "";
+  const it = [
+    ["Trend (daily / weekly)", `${esc(a.trend_daily)} / ${esc(a.trend_weekly)}`], ["Supertrend", esc(a.supertrend)], ["ADX (trend strength)", fmt0(a.adx)],
+    ["RSI (momentum)", fmt0(a.rsi)], ["MACD histogram", fmt(a.macd_hist)], ["Stochastic %K", fmt0(a.stoch_k)], ["Money flow (MFI)", fmt0(a.mfi)],
+    ["Chaikin money flow", fmt(a.cmf)], ["ATR (daily range)", fmt(a.atr_pct, 1) + "%"], ["Bollinger width", fmt(a.bb_width_pct, 1) + "%"],
+    ["Volume vs average", isNum(a.vol_ratio) ? fmt(a.vol_ratio, 1) + "×" : "–"], ["vs NIFTY 20 d / 60 d", `${pct(a.rs20)} / ${pct(a.rs60)}`],
+    ["EMA 20 / 50", `${fmt(a.ema20)} / ${fmt(a.ema50)}`], ["20-day VWAP", fmt(a.vwap20)], ["52-week high", fmt(a.high_52w)], ["52-week low", fmt(a.low_52w)],
+    ["Support", fmt(a.support)], ["Resistance", fmt(a.resistance)], ["Candle patterns", esc(a.patterns || "none")], ["Score", (a.score > 0 ? "+" : "") + fmt0(a.score) + " / 100"]];
+  return `<section class="panel"><h4>🔬 All indicators</h4><div class="kv">${it.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join("")}</div></section>`;
+}
+
+// ---------- logs ----------
+async function loadLogs() {
+  if (S.logF.pause && S.logs.length) return renderLogs();
+  try { S.logs = (await api("/api/logs?limit=1500")).rows; } catch (e) { S.logs = []; }
+  renderLogs();
+}
+function renderLogs() {
+  const el = $("#view-logs"), F = S.logF;
+  const q = F.q.toLowerCase();
+  const v = S.logs.filter((r) => F.levels.has(r.level) && (F.src === "all" || r.source === F.src) && (!q || r.message.toLowerCase().includes(q)));
+  const n = (lvl) => S.logs.filter((r) => r.level === lvl).length;
+  const lastErr = S.logs.find((r) => r.level === "ERROR");
+  const keepQ = document.activeElement && document.activeElement.id === "log-q";
+  el.innerHTML = `<div class="filters">
+      <span id="lv">${[["INFO", "🔵 Info"], ["WARNING", "🟠 Warnings"], ["ERROR", "🔴 Errors"], ["SIGNAL", "📣 Signals"]].map(([k, l]) => `<span class="chip toggle ${F.levels.has(k) ? "" : "off"}" data-l="${k}">${l} ${n(k)}</span>`).join(" ")}</span>
+      <select id="log-src"><option value="all">All sources</option><option>Collector</option><option>Plan builder</option></select>
+      <input type="search" id="log-q" placeholder="Search e.g. NIFTY, failed, plan" value="${esc(F.q)}">
+      <button class="btn small" id="log-pause">${F.pause ? "▶ Resume" : "⏸ Pause"}</button><span class="muted small">Newest first · refreshes every 5 s</span></div>
+    ${lastErr ? `<div class="panel" style="border-color:var(--red);margin-bottom:12px"><b>Latest error</b> <span class="muted small">${esc(lastErr.time)} · ${esc(lastErr.source)}</span><div class="log m" style="margin-top:6px;white-space:pre-wrap">${esc(lastErr.message)}</div></div>` : ""}
+    <div class="panel log" style="padding:0">${v.slice(0, 600).map((r) => `<div class="r ${r.level}"><span class="muted">${esc(r.time)}</span><span class="muted">${esc(r.source)}</span><span>${{ INFO: "Info", WARNING: "Warning", ERROR: "Error", SIGNAL: "📣 Signal" }[r.level]}</span><span class="m">${esc(r.message)}</span></div>`).join("") || `<div class="empty">No log lines yet.</div>`}</div>`;
+  $("#log-src").value = F.src;
+  $("#lv").onclick = (e) => { const c = e.target.closest(".chip"); if (c) { F.levels.has(c.dataset.l) ? F.levels.delete(c.dataset.l) : F.levels.add(c.dataset.l); renderLogs(); } };
+  $("#log-src").onchange = (e) => { F.src = e.target.value; renderLogs(); };
+  $("#log-q").oninput = (e) => { F.q = e.target.value; renderLogs(); };
+  $("#log-pause").onclick = () => { F.pause = !F.pause; renderLogs(); };
+  if (keepQ) { const i = $("#log-q"); i.focus(); i.setSelectionRange(i.value.length, i.value.length); }
+}
+
+// ---------- health ----------
+async function renderHealth(poll) {
+  const el = $("#view-health");
+  if (!poll) { try { S.health = await api("/api/health"); } catch (e) { S.health = { results: [] }; } }
+  const H = S.health || { results: [] };
+  const ic = { ok: "✅", warn: "🟡", fail: "❌" };
+  el.innerHTML = `<div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>🩺 Health check</h3>
+      <button class="btn primary" id="hc-run" ${H.running ? "disabled" : ""}>${H.running ? "Checking… (about 15 s)" : "Run health check"}</button></div>
+      <div class="muted">Tests every Groww feature this tool needs on <b>your</b> account (login, instrument list, live prices, daily candles, option chain,
+      streaming feed, background collector) and tells you in plain words what to fix. Nothing is traded.</div>
+      ${H.finished ? `<div class="muted small" style="margin-top:6px">Last run ${esc(String(H.finished).slice(0, 16).replace("T", " "))} IST</div>` : ""}</div>
+    ${(H.results || []).length ? `<div class="panel" style="padding:0">${H.results.map((r) => `<div class="hc"><div class="ic">${ic[r.status] || "•"}</div><div><b>${esc(r.name)}</b><div class="muted">${esc(r.detail)}</div>${r.fix && r.status !== "ok" ? `<div class="fix">→ ${esc(r.fix)}</div>` : ""}</div></div>`).join("")}</div>` : H.running ? `<div class="skeleton"></div>` : ""}`;
+  $("#hc-run").onclick = async () => { S.health = await api("/api/health", { method: "POST" }); renderHealth(true); waitHealth(); };
+  if (H.running) waitHealth();
+}
+let hcTimer = null;
+function waitHealth() {
+  clearTimeout(hcTimer);
+  hcTimer = setTimeout(async () => { S.health = await api("/api/health"); if (S.tab === "health") renderHealth(true); if (S.health.running) waitHealth(); }, 1500);
+}
+
+// ---------- settings, glossary, collector ----------
+function openSettings() {
+  const s = (S.status && S.status.settings) || {}, F = $("#settings-form");
+  F.capital.value = s.capital; F.risk_per_trade_pct.value = s.risk_per_trade_pct; F.daily_max_loss_pct.value = s.daily_max_loss_pct;
+  const calc = () => ($("#settings-calc").innerHTML = `= <b>${rupee((F.capital.value * F.risk_per_trade_pct.value) / 100)}</b> risk per trade · <b>${rupee((F.capital.value * F.daily_max_loss_pct.value) / 100)}</b> daily stop`);
+  F.oninput = calc; calc();
+  $("#dlg-settings").showModal();
+}
+async function saveSettings(e) {
+  const F = $("#settings-form");
+  if (e.submitter && e.submitter.value === "cancel") return;
+  e.preventDefault();
+  try {
+    const r = await api("/api/settings", { method: "POST", body: JSON.stringify({ capital: +F.capital.value, risk_per_trade_pct: +F.risk_per_trade_pct.value, daily_max_loss_pct: +F.daily_max_loss_pct.value }) });
+    $("#dlg-settings").close();
+    toast(`✅ Saved: ${rupee(r.settings.capital)} capital, ${rupee(r.settings.risk_per_trade)} risk per trade. Quantities updated${r.restarted ? "; collector restarted" : ""}.`, "ok");
+    await pollStatus(); loadPlan(true);
+  } catch (err) { toast("Could not save: " + esc(err.message), "err"); }
+}
+async function openGlossary() {
+  if (!S.glossary) S.glossary = await api("/api/glossary");
+  $("#glossary-body").innerHTML = Object.entries(S.glossary.glossary).map(([k, v]) => `<div><b>${esc(k)}</b><br><span class="muted">${esc(v)}</span></div>`).join("") +
+    Object.entries(S.glossary.grades).map(([g, [n, d]]) => `<div>${gradeBadge(g)}<br><span class="muted">${esc(d)}</span></div>`).join("");
+  $("#dlg-glossary").showModal();
+}
+async function collectorAction(action) {
+  try { await api("/api/collector/" + action, { method: "POST" }); toast(`Collector ${action === "stop" ? "stopped" : "started"}.`, "ok"); setTimeout(pollStatus, 800); }
+  catch (e) { toast(esc(e.message), "err"); }
+}
+
+// ---------- wiring ----------
+document.addEventListener("click", (e) => {
+  const cp = e.target.closest("[data-copy]");
+  if (cp) { e.stopPropagation(); navigator.clipboard?.writeText(cp.dataset.copy).then(() => toast("Copied " + esc(cp.dataset.copy))); return; }
+  const go = e.target.closest("[data-goto]"); if (go) { switchTab(go.dataset.goto); return; }
+  const t = e.target.closest("#tabs button"); if (t) { switchTab(t.dataset.tab); return; }
+  const op = e.target.closest("[data-open]"); if (op) { op.dataset.open === "settings" ? openSettings() : openGlossary(); return; }
+  const card = e.target.closest("[data-sym]");
+  if (card && !e.target.closest("#drawer-body .alert")) { openSymbol(card.dataset.sym); }
+});
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") closeDrawer();
+  if (e.key === "Enter" && e.target.classList && e.target.classList.contains("card")) openSymbol(e.target.dataset.sym);
+});
+$("#drawer-close").onclick = closeDrawer;
+$("#scrim").onclick = closeDrawer;
+$("#settings-form").addEventListener("submit", saveSettings);
+$("#pill-collector").onclick = () => {
+  const running = S.status && S.status.collector && S.status.collector.running;
+  if (!running) return collectorAction("start");
+  if (confirm("Restart the background collector?")) collectorAction("restart");
+};
+if (!localStorage.getItem("introSeen")) $("#intro").classList.remove("hidden");
+$("#intro-close").onclick = () => { localStorage.setItem("introSeen", "1"); $("#intro").classList.add("hidden"); };
+
+(async function init() {
+  await pollStatus();
+  const want = location.hash.slice(1);
+  switchTab(["live", "plan", "commodities", "track", "logs", "health"].includes(want) ? want : S.status && S.status.market_open ? "live" : "plan");
+  setInterval(pollStatus, 5000);
+  setInterval(() => { if (document.hidden) return; if (S.tab === "live") loadLive(); if (S.tab === "logs") loadLogs(); }, 5000);
+  setInterval(() => { if (!document.hidden && S.tab === "plan" && S.status && S.status.market_open === false) loadPlan(true); }, 120000);
+})();

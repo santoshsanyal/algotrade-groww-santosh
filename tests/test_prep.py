@@ -71,11 +71,12 @@ def test_backtest_and_summary():
     assert not s.empty and {"win_rate_%", "avg_R", "signals"} <= set(s.columns)
 
 
-def test_share_sizing_10k():
-    assert share_qty(505, 497, CFG) == int(min(300 // 8, 10000 // 505))
+def test_share_sizing_from_risk_only():
+    budget = CFG["capital"] * CFG["risk"]["risk_per_trade_pct"] / 100
+    assert share_qty(505, 497, CFG) == int(budget // 8)          # no capital cap
     a = analyse(series(drift=0.004, seed=2))
     row = build_share_row("ABC", a, False, CFG)
-    assert row["capital_used"] <= CFG["capital"] and row["risk_rupees"] <= 300 + 1
+    assert row["risk_rupees"] <= budget + 1 and row["qty"] >= 1
 
 
 def test_fno_context_and_spread():
@@ -167,10 +168,10 @@ def test_share_universe_filters_eq():
     assert set(u["symbol"]) == {"ABC", "XYZ", "PENNY"}
 
 
-def test_expensive_share_still_listed_with_note():
-    a = analyse(series(drift=0.004, seed=2, start=20000))
+def test_expensive_share_is_sized_not_hidden():
+    a = analyse(series(drift=0.004, seed=2, start=200000))
     row = build_share_row("BIG", a, True, CFG)
-    assert row["qty"] == 0 and row["fits_capital"] == "no" and "capital" in row["note"]
+    assert row["qty"] >= 1 and "fits_capital" not in row and "note" not in row
 
 
 def test_settings_override(monkeypatch, tmp_path):

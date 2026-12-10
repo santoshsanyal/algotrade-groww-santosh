@@ -14,11 +14,6 @@ def lots_for_risk(capital: float, risk_pct: float, entry: float, stop: float, lo
     return int(budget // (per_unit * lot_size))
 
 
-def affordable(capital: float, max_pct: float, premium: float, lot_size: int) -> bool:
-    """True if buying one lot (premium x lot size) fits within max_pct% of capital."""
-    return premium * lot_size <= capital * max_pct / 100
-
-
 @dataclass
 class DailyRiskGuard:
     capital: float

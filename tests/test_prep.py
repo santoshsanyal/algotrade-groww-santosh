@@ -212,3 +212,26 @@ def test_prep_run_recovers_from_rate_limits(monkeypatch, tmp_path):
     run(Flaky(), store, cfg, RateLimiter(10**6, 10**7))
     st = json.loads((tmp_path / "data" / "prep_status.json").read_text())
     assert st["state"] == "done" and "had no data" not in st["message"]
+
+
+def test_short_history_with_benchmark_does_not_crash():
+    a = analyse(series(n=60, seed=3), series(n=260, seed=5))
+    assert a is not None and a["rs60"] is None
+
+
+def test_one_bad_symbol_does_not_stop_the_plan(monkeypatch, tmp_path):
+    import algotrade.config as c
+    import algotrade.prep as prep
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    real = prep.analyse
+
+    def boom(df, bench=None):
+        if abs(float(df["close"].iloc[-1]) - float(FakeGroww().data["XYZ"]["close"].iloc[-1])) < 1e-6:
+            raise TypeError("unsupported operand type(s) for -: 'NoneType' and 'float'")
+        return real(df, bench)
+    monkeypatch.setattr(prep, "analyse", boom)
+    store = Store(tmp_path / "m.db")
+    cfg = {**CFG, "shares": {**CFG["shares"], "min_turnover_cr": 0, "backtest_days": 10}}
+    run(FakeGroww(), store, cfg, RateLimiter(10**6, 10**7))
+    assert json.loads((tmp_path / "data" / "prep_status.json").read_text())["state"] == "done"
+    assert "XYZ" not in set(store.latest_plan()[3].get("symbol", []))

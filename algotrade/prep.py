@@ -412,44 +412,55 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         ivh = store.query("SELECT * FROM iv_history")
         info = fno.set_index("underlying").to_dict("index")
         fno_rows, share_rows, analysed = [], [], {}
+        skipped_analysis: list[str] = []
         for sym, df in daily.items():
-            a = analyse(df, bench if sym != "NIFTY" else None)
-            if not a:
-                continue
-            analysed[sym] = a
-            if sym in fno_syms:
-                s_cs, s_cr = cs[cs.underlying == sym], cr[cr.underlying == sym]
-                hist = ivh[ivh.underlying == sym]["atm_iv"] if not ivh.empty else None
-                ctx = fno_context(s_cs, s_cr, hist)
-                if ctx.get("atm_iv"):
-                    store.save_iv(sym, today, ctx["atm_iv"])
-                last_rows = s_cr[s_cr["ts"] == s_cr["ts"].max()] if not s_cr.empty else s_cr
-                atm_prem, spreads = None, {}
-                if not last_rows.empty and not s_cs.empty:
-                    atm = s_cs.iloc[-1]["atm"]
-                    ce = last_rows[(last_rows.side == "CE") & (last_rows.strike == atm)]["ltp"]
-                    atm_prem = float(ce.iloc[0]) if not ce.empty and pd.notna(ce.iloc[0]) else None
-                    lot = info[sym].get("lot_size")
-                    for side in ("CE", "PE"):
-                        sp = spread_idea(last_rows, side, a["close"], a["atr"], lot)
-                        if sp:
-                            spreads[side] = sp
-                fno_rows.append(build_fno_row(sym, a, ctx, info[sym].get("lot_size"), atm_prem, spreads, cfg))
-            if sym not in INDEX_NAMES:
-                t = a.get("turnover_cr")
-                if t is not None and not math.isnan(t) and t < cfg["shares"]["min_turnover_cr"]:
+            try:
+                a = analyse(df, bench if sym != "NIFTY" else None)
+                if not a:
                     continue
-                row = build_share_row(sym, a, sym in fno_syms, cfg)
-                if row:
-                    share_rows.append(row)
+                analysed[sym] = a
+                if sym in fno_syms:
+                    s_cs, s_cr = cs[cs.underlying == sym], cr[cr.underlying == sym]
+                    hist = ivh[ivh.underlying == sym]["atm_iv"] if not ivh.empty else None
+                    ctx = fno_context(s_cs, s_cr, hist)
+                    if ctx.get("atm_iv"):
+                        store.save_iv(sym, today, ctx["atm_iv"])
+                    last_rows = s_cr[s_cr["ts"] == s_cr["ts"].max()] if not s_cr.empty else s_cr
+                    atm_prem, spreads = None, {}
+                    if not last_rows.empty and not s_cs.empty:
+                        atm = s_cs.iloc[-1]["atm"]
+                        ce = last_rows[(last_rows.side == "CE") & (last_rows.strike == atm)]["ltp"]
+                        atm_prem = float(ce.iloc[0]) if not ce.empty and pd.notna(ce.iloc[0]) else None
+                        lot = info[sym].get("lot_size")
+                        for side in ("CE", "PE"):
+                            sp = spread_idea(last_rows, side, a["close"], a["atr"], lot)
+                            if sp:
+                                spreads[side] = sp
+                    fno_rows.append(build_fno_row(sym, a, ctx, info[sym].get("lot_size"), atm_prem, spreads, cfg))
+                if sym not in INDEX_NAMES:
+                    t = a.get("turnover_cr")
+                    if t is not None and not math.isnan(t) and t < cfg["shares"]["min_turnover_cr"]:
+                        continue
+                    row = build_share_row(sym, a, sym in fno_syms, cfg)
+                    if row:
+                        share_rows.append(row)
+            except Exception as e:  # one bad symbol must never stop the whole plan
+                skipped_analysis.append(sym)
+                log.warning("%s: skipped in analysis (%s: %s).", sym, type(e).__name__, e)
+        if skipped_analysis:
+            log.warning("%d symbols skipped during analysis because of bad or missing data: %s",
+                        len(skipped_analysis), ", ".join(skipped_analysis[:10]))
 
         _status("running", "Measuring the setups' track record on past data ...", total, total)
         liquid = sorted((s for s in analysed if s not in INDEX_NAMES),
                         key=lambda s: -(analysed[s].get("turnover_cr") or 0))[: cfg["shares"]["backtest_symbols"]]
         trades = []
         for s in [x for x in ("NIFTY", "BANKNIFTY") if x in daily] + liquid:
-            for t in backtest_symbol(daily[s], bench if s != "NIFTY" else None, cfg["shares"]["backtest_days"]):
-                trades.append({**t, "symbol": s})
+            try:
+                for t in backtest_symbol(daily[s], bench if s != "NIFTY" else None, cfg["shares"]["backtest_days"]):
+                    trades.append({**t, "symbol": s})
+            except Exception as e:
+                log.warning("%s: skipped in track record (%s: %s).", s, type(e).__name__, e)
         track = summarise(pd.DataFrame(trades))
 
         fno_df = pd.DataFrame(fno_rows)

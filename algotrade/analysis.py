@@ -162,8 +162,9 @@ def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
     rs20 = rs60 = None
     if bench is not None and len(bench) > 61:
         b = bench["close"].astype(float)
-        rs20 = ret(20) - float(b.iloc[-1] / b.iloc[-21] - 1) * 100
-        rs60 = ret(60) - float(b.iloc[-1] / b.iloc[-61] - 1) * 100
+        r20, r60 = ret(20), ret(60)
+        rs20 = r20 - float(b.iloc[-1] / b.iloc[-21] - 1) * 100 if r20 is not None else None
+        rs60 = r60 - float(b.iloc[-1] / b.iloc[-61] - 1) * 100 if r60 is not None else None
 
     sr = support_resistance(df, a)
     pats = candle_patterns(df)

@@ -62,6 +62,9 @@ def historical_to_frame(resp: dict) -> pd.DataFrame:
     df = pd.DataFrame(rows, columns=cols)
     if df.empty:
         return df
+    for c in cols[1:]:
+        df[c] = pd.to_numeric(df[c], errors="coerce")
+    df = df.dropna(subset=["time"])
     t = df["time"]
     if pd.api.types.is_numeric_dtype(t):
         unit = "ms" if t.max() > 1e11 else "s"

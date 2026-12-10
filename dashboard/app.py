@@ -29,6 +29,10 @@ st.caption(f"Signals only. This tool never places orders. Capital ₹{cfg['capit
 # ---- backend (collector) control -------------------------------------------
 @st.cache_resource
 def _autostart():
+    import os
+
+    if os.environ.get("ALGOTRADE_NO_AUTOSTART"):   # used by automated tests
+        return None
     return backend.start()
 
 
@@ -79,7 +83,15 @@ with st.sidebar:
             from algotrade.config import save_settings
 
             save_settings(cap, rpt, dml)
-            st.success("Saved. Click Restart above, and rebuild the plan, to use the new values.")
+            if pid:   # the collector reads the settings at start, so restart it to size live alerts with them
+                backend.stop()
+                backend.start()
+            st.session_state["saved_msg"] = (f"Saved: capital ₹{cap:,.0f}, risk ₹{cap * rpt / 100:,.0f} per trade. "
+                                             "Plan quantities are updated"
+                                             + (" and the collector was restarted." if pid else "."))
+            st.rerun()
+        if st.session_state.get("saved_msg"):
+            st.success(st.session_state.pop("saved_msg"))
     _last = logview.load({"Collector": backend.LOG}, max_lines=50)
     if not _last.empty:
         r0 = _last.iloc[0]
@@ -152,6 +164,9 @@ def render_plan():
     st.caption("Built after the market closes (from 3:35 PM IST) from daily candles and today's option-chain data. "
                "Levels are conditional: act only if price actually breaks them tomorrow.")
     pdate, built, fno, shares, track = store.latest_plan()
+    from algotrade.prep import resize_plan
+
+    fno, shares = resize_plan(fno, shares, cfg)   # sizes always follow the current sidebar settings
     status = prep_status()
     building = prep_running(status)
     c1, c2 = st.columns([3, 1])
@@ -259,11 +274,14 @@ def render_top(fno, shares, track):
         return
     stocks = shares[shares.get("type", "Stock") == "Stock"] if "type" in shares else shares
     etfs = shares[shares["type"] == "ETF"] if "type" in shares else shares.iloc[0:0]
+    if "fits_capital" in stocks and (stocks["fits_capital"] == "yes").any():
+        stocks = stocks[stocks["fits_capital"] == "yes"]   # top picks: only shares you can actually buy
     sh = stocks[stocks["grade"].isin(["A", "B"])]
     if sh.empty and not stocks.empty:
         st.caption("No strong share idea for tomorrow. Best available (weaker evidence, use a smaller size):")
         sh = stocks
-    st.caption(f"Top {min(8, len(sh))} of {len(stocks)} ranked stocks. See **🏦 All share ideas** for the full list.")
+    st.caption(f"Top {min(8, len(sh))} of {len(stocks)} ranked stocks that fit your ₹{cfg['capital']:,.0f}. "
+               "See **🏦 All share ideas** for the full list (untick 'Only ones that fit' to see costlier shares).")
     for i, (_, r) in enumerate(sh.head(8).iterrows()):
         ux.share_card(r, cfg, key=f"top_s{i}")
     if not etfs.empty:

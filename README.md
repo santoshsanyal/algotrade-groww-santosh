@@ -91,7 +91,7 @@ python -m algotrade.check_access   # shows which Groww features your plan allows
 python -m algotrade.check_login    # verifies login, NIFTY LTP, F&O universe size
 python -m algotrade.live           # starts the collector (runs during market hours, 09:15–15:30 IST)
 streamlit run dashboard/app.py     # dashboard at http://localhost:8501
-pytest -q                          # unit tests
+python -m pytest -q                # 57 tests, incl. end-to-end runs against a fake Groww (tests/mockgroww.py)
 ```
 
 ## Layout

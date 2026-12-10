@@ -150,6 +150,12 @@ def candle_patterns(df: pd.DataFrame) -> list[str]:
 
 
 # ---- main analysis ---------------------------------------------------------
+def grade_for(score: float) -> str:
+    """A (strong) / B / C / - (no edge), from the size of the signed score."""
+    s = abs(score or 0)
+    return "A" if s >= 60 else "B" if s >= 45 else "C" if s >= 35 else "-"
+
+
 def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
     """Full analysis of one symbol. Returns None if there is too little history."""
     df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
@@ -321,7 +327,7 @@ def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
         setup = "SHORT"
     elif squeeze and abs(score) < 35:
         setup = "BOTH"
-    grade = "A" if abs(score) >= 60 else "B" if abs(score) >= 45 else "C" if abs(score) >= 35 else "-"
+    grade = grade_for(score)
 
     return {
         "close": c, "change_pct": (c / float(prev["close"]) - 1) * 100, "atr": a, "atr_pct": a / c * 100,

@@ -20,7 +20,7 @@ from datetime import date, datetime, time, timedelta
 
 import pandas as pd
 
-from .analysis import analyse
+from .analysis import analyse, grade_for
 
 log = logging.getLogger("algotrade.prep")
 INDEX_NAMES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"}
@@ -73,6 +73,32 @@ def share_qty(entry: float, stop: float, cfg: dict) -> int:
         return 0
     cap = cfg["capital"]
     return int(min(cap * cfg["risk"]["risk_per_trade_pct"] / 100 // risk, cap // entry))
+
+
+def share_sizing(entry: float, stop: float, cfg: dict) -> dict:
+    """Quantity and rupee figures for one share idea under the given capital / risk settings."""
+    qty = share_qty(entry, stop, cfg)
+    risk_budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
+    return {
+        "qty": qty, "capital_used": round(qty * entry), "risk_rupees": round(qty * abs(entry - stop)),
+        "fits_capital": "yes" if qty >= 1 else "no",
+        "note": "" if qty >= 1 else (f"1 share costs ₹{entry:,.0f}, more than your capital" if entry > cfg["capital"]
+                                    else f"risk per share ₹{abs(entry - stop):,.0f} is above your ₹{risk_budget:,.0f} limit"),
+    }
+
+
+def resize_plan(fno: pd.DataFrame, shares: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Re-apply the *current* capital / risk settings to a saved plan, so a change in the sidebar shows at once
+    without rebuilding the plan."""
+    if not shares.empty and {"entry", "stop_loss"} <= set(shares.columns):
+        sized = pd.DataFrame([share_sizing(float(e), float(s), cfg) for e, s in zip(shares["entry"], shares["stop_loss"])],
+                             index=shares.index)
+        shares = shares.assign(**{c: sized[c] for c in sized.columns})
+    if not fno.empty and "est_lot_cost" in fno:
+        lim = cfg["capital"] * cfg["risk"].get("max_premium_pct_of_capital", 80) / 100
+        cost = pd.to_numeric(fno["est_lot_cost"], errors="coerce")
+        fno = fno.assign(fits_capital=[("unknown" if pd.isna(c) else "yes" if c <= lim else "no") for c in cost])
+    return fno, shares
 
 
 def fno_context(chain_summary: pd.DataFrame, chain_rows: pd.DataFrame, iv_hist: pd.Series | None) -> dict:
@@ -166,7 +192,7 @@ def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float
     bias = {"LONG": "Bullish: BUY CE", "SHORT": "Bearish: BUY PE", "BOTH": "Squeeze: CE or PE on breakout",
             "NONE": "No clear edge"}[a["setup"]]
     return {
-        "underlying": sym, "grade": a["grade"], "score": round(score, 1), "bias": bias, "close": a["close"],
+        "underlying": sym, "grade": grade_for(score), "score": round(score, 1), "bias": bias, "close": a["close"],
         "buy_ce_above": a["long_entry"], "ce_exit_if_below": a["long_stop"], "ce_spot_target": a["long_target"],
         "buy_pe_below": a["short_entry"], "pe_exit_if_above": a["short_stop"], "pe_spot_target": a["short_target"],
         "support": a["support"], "resistance": a["resistance"], "trend": f"{a['trend_daily']} / wk {a['trend_weekly']}",
@@ -196,17 +222,11 @@ def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict, etf: bool = Fals
         action = "SELL below (intraday only)"
     if a["setup"] == "NONE":
         action = "Watch: " + action
-    qty = share_qty(entry, stop, cfg)
-    risk_budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
     return {
         "symbol": sym, "grade": a["grade"], "score": a["score"], "action": action, "close": a["close"],
-        "entry": entry, "stop_loss": stop, "target": target, "qty": qty,
-        "capital_used": round(qty * entry), "risk_rupees": round(qty * abs(entry - stop)),
-        "fits_capital": "yes" if qty >= 1 else "no",
+        "entry": entry, "stop_loss": stop, "target": target, **share_sizing(entry, stop, cfg),
         "capital_for_1_share": round(entry, 2),
         "risk_per_share": round(abs(entry - stop), 2),
-        "note": "" if qty >= 1 else (f"1 share costs ₹{entry:,.0f}, more than your capital" if entry > cfg["capital"]
-                                    else f"risk per share ₹{abs(entry - stop):,.0f} is above your ₹{risk_budget:,.0f} limit"),
         "trend": f"{a['trend_daily']} / wk {a['trend_weekly']}", "rsi": round(a["rsi"], 1),
         "rs_vs_nifty_20d": round(a["rs20"], 1) if a["rs20"] is not None else None,
         "turnover_cr": round(a["turnover_cr"], 1) if a["turnover_cr"] else None,
@@ -407,7 +427,7 @@ def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter) -> pd.D
             reasons += ("\n+ " if pts > 0 else "\n− ") + why
         rows.append({
             "commodity": r.commodity, "contract": r.contract, "expiry": r.expiry, "lot_size": r.lot_size,
-            "grade": a["grade"], "score": round(score, 1),
+            "grade": grade_for(score), "score": round(score, 1),
             "bias": {"LONG": "Bullish", "SHORT": "Bearish", "BOTH": "Squeeze (either way)", "NONE": "No clear edge"}[a["setup"]],
             "close": a["close"], "buy_above": a["long_entry"], "buy_exit_below": a["long_stop"], "buy_target": a["long_target"],
             "sell_below": a["short_entry"], "sell_exit_above": a["short_stop"], "sell_target": a["short_target"],
@@ -673,9 +693,8 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
 
         from .mood import advice, market_mood, tilt
 
-        nifty_pcr = None
-        if not cs.empty and (cs.underlying == "NIFTY").any():
-            nifty_pcr = cs[cs.underlying == "NIFTY"]["pcr"].dropna().iloc[-1] if cs[cs.underlying == "NIFTY"]["pcr"].notna().any() else None
+        # NIFTY PCR from the plan row (covers chains fetched on demand after hours, not just the live collector's)
+        nifty_pcr = next((r.get("pcr") for r in fno_rows if r["underlying"] == "NIFTY"), None)
         mood = market_mood(daily.get("NIFTY"), vix if vix is not None and not vix.empty else None, nifty_pcr,
                            {k: v for k, v in analysed.items() if k not in INDEX_NAMES and k not in etf_syms})
         tl = tilt(mood["value"])
@@ -685,6 +704,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
             note = f"\n{'+' if tl > 0 else '−'} market mood is {mood['zone']} ({mood['value']:.0f}/100)"
             for r in fno_rows + share_rows:
                 r["score"] = round(r["score"] + tl, 1)
+                r["grade"] = grade_for(r["score"])   # keep the grade in step with the score shown
                 r["reasons"] += note
 
         _status("running", "Measuring the setups' track record on past data ...", total, total)

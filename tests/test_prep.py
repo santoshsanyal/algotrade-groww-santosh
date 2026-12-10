@@ -58,3 +58,67 @@ def test_plan_storage_roundtrip(tmp_path):
     s.save_plan("2026-12-11", "2026-12-10T17:00", pd.DataFrame([{"underlying": "NIFTY", "score": 2}]), pd.DataFrame())
     d, b, o, e = s.latest_plan()
     assert d == "2026-12-11" and b.endswith("17:00") and list(o["score"]) == [2] and e.empty
+
+
+class FakeGroww:
+    def __init__(self, fail=None):
+        self.fail = fail
+
+    def get_all_instruments(self):
+        rows = []
+        for sym, tok in [("NIFTY", "26000"), ("ABC", "111")]:
+            rows.append(dict(exchange="NSE", segment="FNO", instrument_type="CE", underlying_symbol=sym, strike_price="100",
+                             lot_size="65", expiry_date="2099-12-31", underlying_exchange_token=tok,
+                             exchange_token="9" + tok, groww_symbol=f"NSE-{sym}-X", trading_symbol=f"{sym}X"))
+            rows.append(dict(exchange="NSE", segment="CASH", instrument_type="EQ", underlying_symbol=None, strike_price=None,
+                             lot_size="1", expiry_date=None, underlying_exchange_token=None, exchange_token=tok,
+                             groww_symbol=f"NSE-{sym}", trading_symbol=sym))
+        return pd.DataFrame(rows)
+
+    def get_historical_candles(self, **kw):
+        if self.fail:
+            raise Exception(self.fail)
+        assert kw["groww_symbol"] in ("NSE-NIFTY", "NSE-ABC")
+        d = daily(trend=0.5, last_range=2)
+        return {"candles": [[int(t.timestamp()), o, h, l, c, v] for t, o, h, l, c, v in d.itertuples(index=False)]}
+
+
+CFG = load_config()
+
+
+def _patch(monkeypatch, tmp_path):
+    import algotrade.config as c
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+
+
+def test_prep_run_writes_status_and_plan(monkeypatch, tmp_path):
+    import json
+
+    from algotrade.prep import run
+    from algotrade.ratelimit import RateLimiter
+    from algotrade.storage import Store
+
+    _patch(monkeypatch, tmp_path)
+    store = Store(tmp_path / "m.db")
+    run(FakeGroww(), store, CFG, RateLimiter(1000, 100000))
+    st = json.loads((tmp_path / "data" / "prep_status.json").read_text())
+    assert st["state"] == "done" and "ready" in st["message"]
+    d, b, o, e = store.latest_plan()
+    assert set(o["underlying"]) == {"NIFTY", "ABC"}
+
+
+def test_prep_run_forbidden_shows_plain_message(monkeypatch, tmp_path):
+    import json
+
+    import pytest
+
+    from algotrade.prep import run
+    from algotrade.ratelimit import RateLimiter
+    from algotrade.storage import Store
+
+    _patch(monkeypatch, tmp_path)
+    with pytest.raises(RuntimeError):
+        run(FakeGroww(fail="Access Forbidden. Your API token does not have the required roles"),
+            Store(tmp_path / "m.db"), CFG, RateLimiter(1000, 100000))
+    st = json.loads((tmp_path / "data" / "prep_status.json").read_text())
+    assert st["state"] == "failed" and "Free Trial" in st["message"]

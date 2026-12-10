@@ -12,12 +12,18 @@ from .timeutil import now_ist
 def main() -> None:
     g = get_client()
     now = now_ist()
+    try:
+        inst = g.get_all_instruments()
+        m = inst[(inst["exchange"] == "NSE") & (inst["segment"] == "CASH") & (inst["trading_symbol"] == "NIFTY")]
+        nifty_gs = m["groww_symbol"].iloc[0] if not m.empty else "NSE-NIFTY"
+    except Exception:
+        nifty_gs = "NSE-NIFTY"
     checks = {
         "Login / profile": lambda: g.get_user_profile(),
         "Margin (account data)": lambda: g.get_available_margin_details(),
         "Live price (LTP)": lambda: g.get_ltp(segment=g.SEGMENT_CASH, exchange_trading_symbols=("NSE_NIFTY",)),
         "Historical candles": lambda: g.get_historical_candles(
-            exchange="NSE", segment="CASH", groww_symbol="NSE-NIFTY",
+            exchange="NSE", segment="CASH", groww_symbol=nifty_gs,
             start_time=(now - timedelta(days=5)).strftime("%Y-%m-%d %H:%M:%S"),
             end_time=now.strftime("%Y-%m-%d %H:%M:%S"), candle_interval="1day"),
         "Expiries (backtesting)": lambda: g.get_expiries(exchange="NSE", underlying_symbol="NIFTY"),

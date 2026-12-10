@@ -47,6 +47,14 @@ def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None
     out = pd.DataFrame(rows)
     if out.empty:
         return out
+    # groww_symbol of the underlying itself (needed for historical candles), from the CASH row with its token
+    cash = instruments[(instruments["exchange"] == u["exchange"]) & (instruments["segment"] == "CASH")]
+    if "groww_symbol" in cash.columns and "exchange_token" in cash.columns:
+        tok2gs = dict(zip(cash["exchange_token"].astype(str), cash["groww_symbol"]))
+        out["groww_symbol"] = [tok2gs.get(str(t)) or f"{u['exchange']}-{s}"
+                               for t, s in zip(out["underlying_exchange_token"], out["underlying"])]
+    else:
+        out["groww_symbol"] = u["exchange"] + "-" + out["underlying"]
     return out.sort_values(["is_index", "underlying"], ascending=[False, True]).reset_index(drop=True)
 
 

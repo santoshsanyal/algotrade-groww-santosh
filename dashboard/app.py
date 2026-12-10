@@ -1,5 +1,6 @@
 """Dashboard. Run:  ./start.sh   (or: streamlit run dashboard/app.py)
 Starting the dashboard also starts the live collector in the background."""
+import json
 import subprocess
 import sys
 import time
@@ -31,6 +32,14 @@ def _autostart():
 
 _autostart()
 PREP_LOG = backend.DATA / "prep.log"
+PREP_STATUS = backend.DATA / "prep_status.json"
+
+
+def prep_status() -> dict:
+    try:
+        return json.loads(PREP_STATUS.read_text())
+    except Exception:
+        return {}
 with st.sidebar:
     st.header("Backend")
     pid = backend.running_pid()
@@ -45,7 +54,7 @@ with st.sidebar:
         st.rerun()
     auto = st.checkbox("Auto-refresh every 15 s", value=is_market_open(cfg))
     with st.expander("Collector log", expanded=not pid):
-        st.code(backend.tail() or "(no log yet)", language=None)
+        st.code(backend.tail(25) or "(no log yet)", language=None, wrap_lines=True)
 
 db = ROOT / cfg["storage"]["sqlite_path"]
 store = Store(db)
@@ -111,16 +120,33 @@ def render_plan():
     st.caption("Built after the market closes (from 3:35 PM IST) from daily candles and today's option-chain data. "
                "Levels are conditional: act only if price actually breaks them tomorrow.")
     pdate, built, opts, eq = store.latest_plan()
+    status = prep_status()
+    building = status.get("state") == "running" and backend._alive(int(status.get("pid") or 0))
     c1, c2 = st.columns([3, 1])
     c1.write(f"**Plan for {pdate}** (built {str(built)[:16].replace('T', ' ')})" if pdate else "No plan built yet.")
-    if c2.button("Build / refresh plan now"):
+    if c2.button("Build / refresh plan now", disabled=building):
         PREP_LOG.parent.mkdir(parents=True, exist_ok=True)
-        subprocess.Popen([sys.executable, "-m", "algotrade.prep"], cwd=str(ROOT),
-                         stdout=open(PREP_LOG, "a"), stderr=subprocess.STDOUT, start_new_session=True)
-        st.info("Building in the background (about 1–2 minutes). Refresh the page after that.")
-    if PREP_LOG.exists():
-        with st.expander("Plan builder log"):
-            st.code("\n".join(PREP_LOG.read_text(errors="ignore").splitlines()[-15:]), language=None)
+        PREP_STATUS.write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": 0}))
+        p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.prep"], cwd=str(ROOT),
+                             stdout=open(PREP_LOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
+        PREP_STATUS.write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": p.pid}))
+        time.sleep(2)
+        st.rerun()
+    if building:
+        total, done = status.get("total") or 0, status.get("done") or 0
+        st.progress(done / total if total else 0.02, text=f"Building the plan: {status.get('message', '')}")
+        st.caption("This page refreshes by itself until the plan is ready (about 1–2 minutes).")
+    elif status.get("state") == "running":
+        st.error("The plan builder stopped unexpectedly. See the log below, then click the button to try again.")
+    elif status.get("state") == "failed":
+        st.error(f"Plan build failed: {status.get('message')}")
+    elif status.get("state") == "done":
+        st.success(status.get("message"))
+    if PREP_LOG.exists() and PREP_LOG.stat().st_size:
+        with st.expander("Plan builder log", expanded=status.get("state") in ("failed", "running") and not building):
+            lines = [l for l in PREP_LOG.read_text(errors="ignore").splitlines()
+                     if "NotOpenSSLWarning" not in l and "warnings.warn" not in l]
+            st.code("\n".join(lines[-20:]), language=None, wrap_lines=True)
     if not pdate:
         return
 
@@ -165,9 +191,16 @@ def render_plan():
 
 for name, tab in tabs.items():
     with tab:
-        render_live() if name.startswith("📈") else render_plan()
+        if name.startswith("📈"):
+            render_live()
+        else:
+            render_plan()
 
 st.caption("Data source: Groww Trade API. Signals only; place trades yourself in Groww.")
+_st = prep_status()
+if _st.get("state") == "running" and backend._alive(int(_st.get("pid") or 0)) and not auto:
+    time.sleep(3)
+    st.rerun()
 if auto:
     time.sleep(15)
     st.rerun()

@@ -156,9 +156,22 @@ def build_plan(daily: dict[str, pd.DataFrame], universe: pd.DataFrame, chain_lat
 
 
 # ---- runner -------------------------------------------------------------------
+def _status(state: str, message: str, done: int = 0, total: int = 0) -> None:
+    """Write progress for the dashboard (data/prep_status.json)."""
+    import json
+    import os
+
+    from .config import ROOT
+    from .timeutil import now_ist
+
+    path = ROOT / "data" / "prep_status.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"state": state, "message": message, "done": done, "total": total,
+                                "pid": os.getpid(), "updated": now_ist().isoformat()}))
+
+
 def run(groww=None, store=None, cfg=None, limiter=None) -> date:
-    from .access import is_forbidden
-    from .auth import get_client
+    from .access import PLAN_HELP, is_forbidden
     from .candles import historical_to_frame
     from .config import ROOT, load_config
     from .instruments import fno_universe
@@ -166,45 +179,70 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
     from .storage import Store
     from .timeutil import now_ist
 
-    cfg = cfg or load_config()
-    groww = groww or get_client()
-    store = store or Store(ROOT / cfg["storage"]["sqlite_path"])
-    rl = cfg["rate_limits"]
-    limiter = limiter or RateLimiter(rl["live_data_per_sec"], rl["live_data_per_min"])
-    now = now_ist()
-    pdate = plan_date_for(now)
-    universe = fno_universe(groww.get_all_instruments(), cfg)
-    daily, failed = {}, 0
-    for sym in universe["underlying"]:
-        limiter.acquire()
-        try:
-            resp = groww.get_historical_candles(
-                exchange=cfg["universe"]["exchange"], segment="CASH", groww_symbol=f"NSE-{sym}",
-                start_time=(now - timedelta(days=150)).strftime("%Y-%m-%d %H:%M:%S"),
-                end_time=now.strftime("%Y-%m-%d %H:%M:%S"), candle_interval="1day")
-            daily[sym] = historical_to_frame(resp)
-        except Exception as e:
-            if is_forbidden(e):
-                from .access import PLAN_HELP
-                raise RuntimeError(PLAN_HELP) from e
-            failed += 1
-    log.info("Daily data: %d ok, %d failed", len(daily), failed)
-    chain_latest = store.query(
-        "SELECT * FROM chain_summary WHERE rowid IN (SELECT MAX(rowid) FROM chain_summary GROUP BY underlying)")
-    atm = store.query(
-        """SELECT r.underlying, r.ltp FROM chain_rows r JOIN chain_summary s
-           ON r.underlying=s.underlying AND r.ts=s.ts AND r.strike=s.atm
-           WHERE r.side='CE' AND s.rowid IN (SELECT MAX(rowid) FROM chain_summary GROUP BY underlying)""")
-    atm_prem = dict(zip(atm["underlying"], atm["ltp"])) if not atm.empty else {}
-    o, e = build_plan(daily, universe, chain_latest, atm_prem, cfg)
-    store.save_plan(pdate.isoformat(), now.isoformat(), o, e)
-    log.info("Plan for %s saved: %d option setups, %d equity ideas", pdate, len(o), len(e))
-    return pdate
+    try:
+        cfg = cfg or load_config()
+        _status("running", "Logging in to Groww ...")
+        if groww is None:
+            from .auth import get_client
+
+            groww = get_client()
+        store = store or Store(ROOT / cfg["storage"]["sqlite_path"])
+        rl = cfg["rate_limits"]
+        limiter = limiter or RateLimiter(rl["live_data_per_sec"], rl["live_data_per_min"])
+        now = now_ist()
+        pdate = plan_date_for(now)
+        _status("running", "Loading the F&O list ...")
+        universe = fno_universe(groww.get_all_instruments(), cfg)
+        total = len(universe)
+        log.info("Building plan for %s: fetching daily candles for %d symbols", pdate, total)
+        daily, errors = {}, []
+        for i, r in enumerate(universe.itertuples(index=False), 1):
+            limiter.acquire()
+            try:
+                resp = groww.get_historical_candles(
+                    exchange=cfg["universe"]["exchange"], segment="CASH",
+                    groww_symbol=getattr(r, "groww_symbol", None) or f"NSE-{r.underlying}",
+                    start_time=(now - timedelta(days=150)).strftime("%Y-%m-%d %H:%M:%S"),
+                    end_time=now.strftime("%Y-%m-%d %H:%M:%S"), candle_interval="1day")
+                daily[r.underlying] = historical_to_frame(resp)
+            except Exception as e:
+                if is_forbidden(e):
+                    raise RuntimeError(PLAN_HELP) from e
+                errors.append(f"{r.underlying}: {e}")
+            if i == 15 and not daily:
+                raise RuntimeError("Groww returned no daily data for the first 15 symbols. First error: "
+                                   + (errors[0] if errors else "unknown"))
+            if i % 10 == 0 or i == total:
+                _status("running", f"Downloading daily data ({i}/{total})", i, total)
+                log.info("Daily data %d/%d (failed %d)", i, total, len(errors))
+        _status("running", "Calculating levels ...", total, total)
+        chain_latest = store.query(
+            "SELECT * FROM chain_summary WHERE rowid IN (SELECT MAX(rowid) FROM chain_summary GROUP BY underlying)")
+        atm = store.query(
+            """SELECT r.underlying, r.ltp FROM chain_rows r JOIN chain_summary s
+               ON r.underlying=s.underlying AND r.ts=s.ts AND r.strike=s.atm
+               WHERE r.side='CE' AND s.rowid IN (SELECT MAX(rowid) FROM chain_summary GROUP BY underlying)""")
+        atm_prem = dict(zip(atm["underlying"], atm["ltp"])) if not atm.empty else {}
+        o, e = build_plan(daily, universe, chain_latest, atm_prem, cfg)
+        store.save_plan(pdate.isoformat(), now.isoformat(), o, e)
+        msg = f"Plan for {pdate} ready: {len(o)} option setups, {len(e)} equity ideas"
+        if errors:
+            msg += f" ({len(errors)} symbols had no data)"
+        log.info(msg)
+        _status("done", msg, total, total)
+        return pdate
+    except Exception as e:
+        log.error("Plan build failed: %s", e)
+        _status("failed", str(e))
+        raise
 
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    run()
+    try:
+        run()
+    except Exception:
+        raise SystemExit(1)
 
 
 if __name__ == "__main__":

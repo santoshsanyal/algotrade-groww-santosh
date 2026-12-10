@@ -71,7 +71,7 @@ class Collector:
 
         self.limiter.acquire()
         resp = self.groww.get_historical_candles(
-            exchange=self.cfg["universe"]["exchange"], segment="CASH", groww_symbol=f"NSE-{symbol}",
+            exchange=self.cfg["universe"]["exchange"], segment="CASH", groww_symbol=self.info.get(symbol, {}).get("groww_symbol") or f"NSE-{symbol}",
             start_time=start.strftime("%Y-%m-%d %H:%M:%S"), end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
             candle_interval=interval)
         return historical_to_frame(resp)

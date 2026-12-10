@@ -17,6 +17,19 @@ trade yourself in the Groww app. This tool never places orders**, in any phase.
 Trade types: buying CE/PE and defined-risk debit spreads only (no naked selling).
 Sized for a ₹10k account: trades whose one-lot cost or stop-loss risk doesn't fit are skipped.
 
+## Breakout signals (live now)
+On every closed 5-minute candle of each F&O underlying, the collector checks for a breakout of:
+- **ORB**: the 09:15–09:30 opening range high/low
+- **PDH / PDL**: previous day's high/low
+- **RANGE**: a tight 1-hour consolidation
+
+Up breakout -> **BUY CE**, down breakout -> **BUY PE** (ATM / delta 0.40–0.65 strike, nearest expiry).
+Each signal shows entry premium, stop-loss (from the breakout-failure level via delta), a 1:2 target,
+lots sized to your risk per trade, and square-off time. Signals only fire 09:30–14:45 IST, once per level per day.
+They appear on the dashboard and in the collector's console. Trades that don't fit ₹10k are shown as SKIP.
+
+**Not yet backtested.** Treat them as paper trades until the step-2 backtest results are in.
+
 ## Setup (Windows/macOS/Linux)
 Use **Python 3.11 or 3.12** (the `growwapi` package's dependency `clint` fails to build on 3.13).
 
@@ -46,6 +59,7 @@ pytest -q                          # unit tests
 | `algotrade/optionchain.py` | Option chain normalisation, ATM, PCR, max pain, OI walls |
 | `algotrade/live.py` | Feed subscriptions + rate-limited option-chain polling into SQLite |
 | `algotrade/candles.py`, `indicators.py` | Candle builder, EMA/RSI/ATR/VWAP/Supertrend/opening range |
+| `algotrade/breakout.py` | Breakout detector (ORB, PDH/PDL, range) and trade-card builder |
 | `algotrade/risk.py` | Lot sizing from stop distance, daily loss / trade-count guard |
 | `dashboard/app.py` | Streamlit scanner, chart, option chain and OI view |
 

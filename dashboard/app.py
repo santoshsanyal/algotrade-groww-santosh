@@ -15,7 +15,7 @@ from algotrade.storage import Store
 cfg = load_config()
 st.set_page_config(page_title="AlgoTrade (read-only)", layout="wide")
 st.title("AlgoTrade · live market view")
-st.caption("Phase 1: read-only. No signals or orders yet.")
+st.caption("Signals only. This tool never places orders.")
 
 db = ROOT / cfg["storage"]["sqlite_path"]
 if not db.exists():
@@ -29,6 +29,19 @@ latest = store.query(
 if latest.empty:
     st.info("Waiting for the first option chain snapshot (market hours only).")
     st.stop()
+
+st.subheader("Breakout signals today")
+st.caption("Guidance only. Place trades yourself in Groww. Rows marked SKIP don't fit your capital or risk limit.")
+sig = store.query("SELECT * FROM signals WHERE substr(time,1,10)=date('now','+330 minutes') ORDER BY time DESC")
+if sig.empty:
+    st.write("No breakout yet today.")
+else:
+    take = sig[sig["status"] == "TAKE"]
+    if not take.empty:
+        top = take.iloc[0]
+        st.success(f"**{top['action']} {top['trading_symbol']}** near ₹{top['entry']:.2f} · SL ₹{top['stop_loss']:.2f} · "
+                   f"Target ₹{top['target']:.2f} · {top['lots']} lot(s) · exit by {top['exit_by']}  \n{top['reason']}")
+    st.dataframe(sig.drop(columns=["reason"]), use_container_width=True, hide_index=True)
 
 st.subheader("F&O scanner (latest snapshot per underlying)")
 st.dataframe(latest.sort_values("underlying"), use_container_width=True, hide_index=True)

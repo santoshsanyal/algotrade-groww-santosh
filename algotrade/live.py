@@ -12,7 +12,12 @@ import logging
 import threading
 import time
 
+from datetime import timedelta
+
+import pandas as pd
+
 from .auth import get_client
+from .breakout import BreakoutDetector, make_card
 from .candles import CandleBuilder, ts_from_millis
 from .config import ROOT, load_config
 from .instruments import fno_universe
@@ -37,6 +42,9 @@ class Collector:
         log.info("F&O universe: %d underlyings (%d indices)", len(self.universe), int(self.universe["is_index"].sum()))
         self.token_to_symbol = dict(zip(self.universe["underlying_exchange_token"].astype(str), self.universe["underlying"]))
         self.builders: dict[str, CandleBuilder] = {}
+        self.builders5: dict[str, CandleBuilder] = {}
+        self.detectors: dict[str, BreakoutDetector] = {}
+        self.info = self.universe.set_index("underlying").to_dict("index")
         self.stop = threading.Event()
 
     # ---- streaming prices -------------------------------------------------
@@ -48,6 +56,60 @@ class Collector:
         closed = b.add(ts, float(price))
         if closed:
             self.store.candle(symbol, closed)
+        b5 = self.builders5.get(symbol)
+        if b5 is None:
+            b5 = self.builders5[symbol] = CandleBuilder(5)
+            self._backfill(symbol, b5)
+        if b5.add(ts, float(price)):
+            threading.Thread(target=self._check_breakout, args=(symbol,), daemon=True).start()
+
+    # ---- breakout signals (guidance only) --------------------------------
+    def _hist(self, symbol: str, start, end, interval: str) -> pd.DataFrame:
+        from .candles import historical_to_frame
+
+        self.limiter.acquire()
+        resp = self.groww.get_historical_candles(
+            exchange=self.cfg["universe"]["exchange"], segment="CASH", groww_symbol=f"NSE-{symbol}",
+            start_time=start.strftime("%Y-%m-%d %H:%M:%S"), end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
+            candle_interval=interval)
+        return historical_to_frame(resp)
+
+    def _backfill(self, symbol: str, b5: CandleBuilder) -> None:
+        """Load previous-day high/low and today's earlier 5-min candles (for ORB after a restart)."""
+        from .candles import Candle
+
+        det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
+        now = now_ist()
+        try:
+            daily = self._hist(symbol, now - timedelta(days=10), now, "1day")
+            daily = daily[daily["time"].dt.date < now.date()]
+            if not daily.empty:
+                det.prev_day_high, det.prev_day_low = float(daily["high"].iloc[-1]), float(daily["low"].iloc[-1])
+            intraday = self._hist(symbol, now.replace(hour=9, minute=15, second=0, microsecond=0), now, "5minute")
+            for r in intraday.itertuples():
+                if r.time.to_pydatetime() + timedelta(minutes=5) <= now:
+                    b5.done.append(Candle(r.time.to_pydatetime(), r.open, r.high, r.low, r.close))
+        except Exception as e:
+            log.warning("backfill %s failed: %s", symbol, e)
+
+    def _check_breakout(self, symbol: str) -> None:
+        det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
+        candles = pd.DataFrame([c.__dict__ for c in self.builders5[symbol].done]).rename(columns={"start": "time"})
+        for b in det.check(candles):
+            try:
+                info = self.info[symbol]
+                self.limiter.acquire()
+                resp = self.groww.get_option_chain(exchange=self.cfg["universe"]["exchange"], underlying=symbol,
+                                                   expiry_date=info["nearest_expiry"].isoformat())
+                spot, chain = chain_to_frame(resp)
+                card = make_card(b, chain, int(info["lot_size"]), self.cfg)
+                if card:
+                    self.store.signal(card.as_dict())
+                    log.warning("SIGNAL %s %s %s entry %.2f SL %.2f target %.2f lots %d [%s] %s",
+                                card.underlying, card.action, card.trading_symbol, card.entry, card.stop_loss,
+                                card.target, card.lots, card.status, card.reason)
+            except Exception as e:
+                log.warning("breakout card %s failed: %s", symbol, e)
 
     def _walk(self, data: dict, value_key: str) -> None:
         for _exch, segs in (data or {}).items():

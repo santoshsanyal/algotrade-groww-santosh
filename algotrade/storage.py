@@ -18,6 +18,9 @@ CREATE INDEX IF NOT EXISTS ix_cs ON chain_summary(underlying, ts);
 CREATE TABLE IF NOT EXISTS chain_rows (ts TEXT, underlying TEXT, expiry TEXT, strike REAL, side TEXT,
   trading_symbol TEXT, ltp REAL, oi REAL, volume REAL, delta REAL, gamma REAL, theta REAL, vega REAL, rho REAL, iv REAL);
 CREATE INDEX IF NOT EXISTS ix_cr ON chain_rows(underlying, ts);
+CREATE TABLE IF NOT EXISTS signals (time TEXT, underlying TEXT, action TEXT, trading_symbol TEXT, strike REAL,
+  entry REAL, stop_loss REAL, target REAL, exit_by TEXT, lots INT, lot_size INT, risk_rupees REAL, reason TEXT,
+  status TEXT);
 """
 
 
@@ -54,6 +57,13 @@ class Store:
                      "delta", "gamma", "theta", "vega", "rho", "iv"]]
                 self.conn.executemany("INSERT INTO chain_rows VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                                       r.itertuples(index=False, name=None))
+            self.conn.commit()
+
+    def signal(self, card: dict) -> None:
+        cols = ["time", "underlying", "action", "trading_symbol", "strike", "entry", "stop_loss", "target",
+                "exit_by", "lots", "lot_size", "risk_rupees", "reason", "status"]
+        with self.lock:
+            self.conn.execute(f"INSERT INTO signals VALUES ({','.join('?' * len(cols))})", [card[c] for c in cols])
             self.conn.commit()
 
     def query(self, sql: str, params: tuple = ()) -> pd.DataFrame:

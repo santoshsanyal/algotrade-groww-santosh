@@ -17,6 +17,7 @@ session:                   # IST
   market_open: "09:15"
   market_close: "15:30"
   no_new_trades_after: "14:45"
+  square_off_by: "15:10"      # exit any open position by this time
 
 universe:
   exchange: NSE

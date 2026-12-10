@@ -34,13 +34,17 @@ FEED_LIMIT = 1000
 class Collector:
     def __init__(self, cfg: dict):
         self.cfg = cfg
+        log.info("Starting the collector. Logging in to Groww ...")
         self.groww = get_client()
+        log.info("Logged in to Groww.")
         self.store = Store(ROOT / cfg["storage"]["sqlite_path"])
         rl = cfg["rate_limits"]
         self.limiter = RateLimiter(rl["live_data_per_sec"], rl["live_data_per_min"])
+        log.info("Downloading Groww's instrument list ...")
         instruments = self.groww.get_all_instruments()
         self.universe = fno_universe(instruments, cfg)
-        log.info("F&O universe: %d underlyings (%d indices)", len(self.universe), int(self.universe["is_index"].sum()))
+        log.info("Loaded the F&O list: %d symbols with options (%d indices, %d stocks).", len(self.universe),
+                 int(self.universe["is_index"].sum()), int((~self.universe["is_index"]).sum()))
         self.token_to_symbol = dict(zip(self.universe["underlying_exchange_token"].astype(str), self.universe["underlying"]))
         self.builders: dict[str, CandleBuilder] = {}
         self.builders5: dict[str, CandleBuilder] = {}
@@ -48,12 +52,16 @@ class Collector:
         self.info = self.universe.set_index("underlying").to_dict("index")
         self.stop = threading.Event()
         self.gate = ForbiddenGate()
+        self.ticks = 0
+        self.tick_symbols: set[str] = set()
 
     # ---- streaming prices -------------------------------------------------
     def _on_price(self, symbol: str, ts_ms, price) -> None:
         if price is None:
             return
         ts = ts_from_millis(ts_ms) if ts_ms else now_ist()
+        self.ticks += 1
+        self.tick_symbols.add(symbol)
         b = self.builders.setdefault(symbol, CandleBuilder(1))
         closed = b.add(ts, float(price))
         if closed:
@@ -97,13 +105,22 @@ class Collector:
             if not self.gate.hit("historical", e):
                 log.warning("backfill %s failed: %s", symbol, e)
 
+    def heartbeat(self) -> None:
+        """Every 5 minutes, say in plain words what is happening."""
+        while not self.stop.wait(300):
+            if is_market_open(self.cfg):
+                log.info("Live prices: %d updates for %d symbols in the last 5 minutes.", self.ticks, len(self.tick_symbols))
+                if self.ticks == 0:
+                    log.warning("No live price updates in 5 minutes. If this continues, click Restart.")
+            self.ticks, self.tick_symbols = 0, set()
+
     def _check_breakout(self, symbol: str) -> None:
         det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
         candles = pd.DataFrame([c.__dict__ for c in self.builders5[symbol].done]).rename(columns={"start": "time"})
         if not self.gate.ok("option chain"):
             for b in det.check(candles):   # still tell the user about the breakout itself
-                log.warning("BREAKOUT %s %s %s at %.2f (level %.2f). Option details unavailable: no option-chain access.",
-                            b.underlying, b.direction, b.kind, b.close, b.level)
+                log.warning("BREAKOUT: %s broke %s the %s level %.2f (now %.2f). Option details unavailable: no option-chain access.",
+                            b.underlying, "above" if b.direction == "UP" else "below", b.kind, b.level, b.close)
             return
         for b in det.check(candles):
             try:
@@ -115,9 +132,10 @@ class Collector:
                 card = make_card(b, chain, int(info["lot_size"]), self.cfg)
                 if card:
                     self.store.signal(card.as_dict())
-                    log.warning("SIGNAL %s %s %s entry %.2f SL %.2f target %.2f lots %d [%s] %s",
-                                card.underlying, card.action, card.trading_symbol, card.entry, card.stop_loss,
-                                card.target, card.lots, card.status, card.reason)
+                    log.warning("SIGNAL: %s %s near ₹%.2f, stop-loss ₹%.2f, target ₹%.2f, %d lot(s), exit by %s. %s %s",
+                                card.action, card.trading_symbol, card.entry, card.stop_loss, card.target,
+                                card.lots, card.exit_by, "" if card.status == "TAKE" else f"[{card.status}]",
+                                card.reason)
             except Exception as e:
                 if not self.gate.hit("option chain", e):
                     log.warning("breakout card %s failed: %s", symbol, e)
@@ -144,7 +162,7 @@ class Collector:
         if stk_list:
             feed.subscribe_ltp(stk_list, on_data_received=lambda meta: self._walk(feed.get_ltp(), "ltp"))
         threading.Thread(target=feed.consume, daemon=True).start()
-        log.info("Feed subscribed: %d indices, %d stocks", len(idx_list), len(stk_list))
+        log.info("Live price feed connected: %d indices and %d stocks.", len(idx_list), len(stk_list))
 
     # ---- option chains ----------------------------------------------------
     def poll_chain(self, underlying: str, expiry) -> None:
@@ -157,22 +175,36 @@ class Collector:
 
     def chain_loop(self) -> None:
         rows = list(self.universe[["underlying", "nearest_expiry", "is_index"]].itertuples(index=False))
+        was_open = None
+        cycle = 0
         while not self.stop.is_set():
-            if not is_market_open(self.cfg):
+            is_open = is_market_open(self.cfg)
+            if is_open != was_open:
+                log.info("Market is open. Watching prices and option chains." if is_open else
+                         "Market is closed (opens 09:15 IST on weekdays). Waiting; the next-day plan is built after 15:35.")
+                was_open = is_open
+            if not is_open:
                 self.maybe_build_plan()
                 time.sleep(30)
                 continue
             if not self.gate.ok("option chain"):
                 time.sleep(60)   # no access: don't hammer the API; restart after fixing the plan
                 continue
+            cycle += 1
+            t0, ok, failed = time.time(), 0, 0
             for r in rows:
                 if self.stop.is_set() or not self.gate.ok("option chain"):
                     break
                 try:
                     self.poll_chain(r.underlying, r.nearest_expiry)
+                    ok += 1
                 except Exception as e:  # keep going on single failures
+                    failed += 1
                     if not self.gate.hit("option chain", e):
-                        log.warning("chain %s failed: %s", r.underlying, e)
+                        log.warning("Option chain for %s failed: %s", r.underlying, e)
+            if ok:
+                log.info("Option chains refreshed (round %d): %d symbols in %.0f s%s.", cycle, ok, time.time() - t0,
+                         f", {failed} failed" if failed else "")
 
     def maybe_build_plan(self) -> None:
         """After the close (from 15:35 IST, or any time on a non-trading day), build tomorrow's plan once."""
@@ -190,13 +222,14 @@ class Collector:
         have = self.store.query("SELECT 1 FROM plan_meta WHERE plan_date=?", (pdate,))
         if not have.empty:
             return
-        log.info("Building next-day plan for %s ...", pdate)
+        log.info("Market closed: building the next-day plan for %s (takes 1-2 minutes) ...", pdate)
         try:
             build(self.groww, self.store, self.cfg, self.limiter)
         except Exception as e:
             log.error("Next-day plan failed: %s", e)
 
     def run(self) -> None:
+        threading.Thread(target=self.heartbeat, daemon=True).start()
         self.start_feed()
         self.chain_loop()
 

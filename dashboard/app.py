@@ -12,7 +12,7 @@ import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
-from algotrade import backend
+from algotrade import backend, logview
 from algotrade.config import ROOT, load_config
 from algotrade.storage import Store
 from algotrade.timeutil import is_market_open
@@ -53,14 +53,19 @@ with st.sidebar:
         backend.stop()
         st.rerun()
     auto = st.checkbox("Auto-refresh every 15 s", value=is_market_open(cfg))
-    with st.expander("Collector log", expanded=not pid):
-        st.code(backend.tail(25) or "(no log yet)", language=None, wrap_lines=True)
+    _last = logview.load({"Collector": backend.LOG}, max_lines=50)
+    if not _last.empty:
+        r0 = _last.iloc[0]
+        icon = {"ERROR": "🔴", "WARNING": "🟠", "SIGNAL": "📣"}.get(r0["level"], "🔵")
+        st.caption(f"Latest ({r0['time'][11:16]}): {icon} {r0['message'].splitlines()[0][:160]}")
+    st.caption("Full details in the 📜 Logs tab.")
 
 db = ROOT / cfg["storage"]["sqlite_path"]
 store = Store(db)
 market_open = is_market_open(cfg)
 names = ["📈 Live market", "🗓️ Next-day plan"]
-tabs = dict(zip(names if market_open else names[::-1], st.tabs(names if market_open else names[::-1])))
+names = (names if market_open else names[::-1]) + ["📜 Logs"]
+tabs = dict(zip(names, st.tabs(names)))
 
 
 # ---- live tab ---------------------------------------------------------------
@@ -189,12 +194,56 @@ def render_plan():
         st.dataframe(eq, width="stretch", hide_index=True)
 
 
+# ---- logs tab -----------------------------------------------------------------
+LEVEL_STYLE = {"ERROR": "background-color: rgba(220,38,38,0.25)", "WARNING": "background-color: rgba(234,179,8,0.20)",
+               "SIGNAL": "background-color: rgba(34,197,94,0.25)", "INFO": ""}
+LEVEL_ICON = {"ERROR": "🔴 Error", "WARNING": "🟠 Warning", "SIGNAL": "📣 Signal", "INFO": "🔵 Info"}
+
+
+def render_logs():
+    df = logview.load({"Collector": backend.LOG, "Plan builder": PREP_LOG})
+    if df.empty:
+        st.info("No log entries yet. They appear here as soon as the collector starts.")
+        return
+    st.caption("What the tool is doing, newest first. Times are IST. Errors are red, warnings yellow, trade signals green.")
+    c = st.columns(4)
+    c[0].metric("Entries", len(df))
+    c[1].metric("Signals", int((df["level"] == "SIGNAL").sum()))
+    c[2].metric("Warnings", int((df["level"] == "WARNING").sum()))
+    c[3].metric("Errors", int((df["level"] == "ERROR").sum()))
+    f1, f2, f3, f4 = st.columns([2, 2, 3, 1])
+    src = f1.multiselect("Source", sorted(df["source"].unique()), default=sorted(df["source"].unique()))
+    lv = f2.multiselect("Level", list(LEVEL_ICON), default=list(LEVEL_ICON),
+                        format_func=lambda x: LEVEL_ICON[x])
+    q = f3.text_input("Search", placeholder="e.g. NIFTY, failed, plan")
+    n = f4.selectbox("Show", [100, 300, 1000], index=1)
+    v = df[df["source"].isin(src) & df["level"].isin(lv)]
+    if q:
+        v = v[v["message"].str.contains(q, case=False, regex=False)]
+    v = v.head(n)
+    errs = v[v["level"] == "ERROR"]
+    if not errs.empty:
+        e = errs.iloc[0]
+        st.error(f"Latest error ({e['time']}, {e['source']}):")
+        st.code(e["message"], language=None, wrap_lines=True)
+    show = v.assign(level=v["level"].map(LEVEL_ICON), message=v["message"].str.replace("\n", "  ⏎ ", regex=False))
+    styles = [LEVEL_STYLE.get(x, "") for x in v["level"]]
+    styled = show.style.apply(lambda col: styles, axis=0, subset=["level", "message"])
+    st.dataframe(styled, width="stretch", hide_index=True, height=560,
+                 column_config={"time": st.column_config.TextColumn("Time", width="small"),
+                                "source": st.column_config.TextColumn("Source", width="small"),
+                                "level": st.column_config.TextColumn("Level", width="small"),
+                                "message": st.column_config.TextColumn("What happened", width="large")})
+
+
 for name, tab in tabs.items():
     with tab:
         if name.startswith("📈"):
             render_live()
-        else:
+        elif name.startswith("🗓️"):
             render_plan()
+        else:
+            render_logs()
 
 st.caption("Data source: Groww Trade API. Signals only; place trades yourself in Groww.")
 _st = prep_status()

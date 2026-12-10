@@ -180,7 +180,13 @@ class Collector:
 
 def main() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    Collector(load_config()).run()
+    from .config import SecretError
+
+    try:
+        Collector(load_config()).run()
+    except SecretError as e:
+        log.error("Setup problem in .env: %s", e)
+        raise SystemExit(2)
 
 
 if __name__ == "__main__":

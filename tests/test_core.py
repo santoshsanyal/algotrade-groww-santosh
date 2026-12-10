@@ -129,3 +129,14 @@ def test_forbidden_gate_pauses_after_first_403():
     assert g.ok("option chain")
     assert g.hit("option chain", e) and not g.ok("option chain")
     assert not g.hit("historical", Exception("timeout")) and g.ok("historical")
+
+
+def test_totp_secret_cleanup():
+    from algotrade.config import SecretError, clean_totp_secret
+
+    assert clean_totp_secret(' "jbsw y3dp-ehpk 3pxp" ') == "JBSWY3DPEHPK3PXP"
+    assert clean_totp_secret("otpauth://totp/Groww:me?secret=JBSWY3DPEHPK3PXP&issuer=Groww") == "JBSWY3DPEHPK3PXP"
+    for bad in ["123456", "eyJraWQiOiJaTUtjVXciLCJhbGciOiJFUzI1NiJ9.abc", "SHORT"]:
+        with pytest.raises(SecretError) as ei:
+            clean_totp_secret(bad)
+        assert bad not in str(ei.value)          # never echo the secret back

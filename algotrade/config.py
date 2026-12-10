@@ -29,6 +29,44 @@ class Secrets:
         )
 
 
+_B32 = set("ABCDEFGHIJKLMNOPQRSTUVWXYZ234567")
+
+
+class SecretError(RuntimeError):
+    """A value in .env is missing or in the wrong format (message is safe to show; no secret values)."""
+
+
+def _clean(v: str | None) -> str:
+    return (v or "").strip().strip('"').strip("'").strip()
+
+
+def clean_totp_secret(raw: str) -> str:
+    """Normalise a TOTP secret: accept an otpauth:// URI, drop spaces/dashes/quotes, uppercase, re-pad.
+    Raises SecretError with a plain explanation if it still isn't a valid base32 secret."""
+    s = _clean(raw)
+    if s.lower().startswith("otpauth://"):
+        from urllib.parse import parse_qs, urlparse
+
+        s = (parse_qs(urlparse(s).query).get("secret") or [""])[0]
+    s = s.replace(" ", "").replace("-", "").replace("=", "").upper()
+    if not s:
+        raise SecretError("GROWW_TOTP_SECRET in .env is empty.")
+    if s.isdigit() and len(s) in (6, 8):
+        raise SecretError(
+            "GROWW_TOTP_SECRET looks like a 6-digit code from an authenticator app. That code changes every "
+            "30 seconds and won't work here. Paste the TOTP *secret* instead: the long string of letters "
+            "A-Z and digits 2-7 shown under the QR code on the Groww Cloud API Keys page.")
+    bad = sorted(set(s) - _B32)
+    if bad or len(s) < 16:
+        raise SecretError(
+            "GROWW_TOTP_SECRET in .env is not a valid TOTP secret (it should be only letters A-Z and digits 2-7, "
+            f"usually 16-32 characters; yours has {len(s)} characters"
+            + (" and includes characters that are not allowed" if bad else "") + "). "
+            "Common mix-ups: pasting the long 'TOTP token' (that one goes in GROWW_API_KEY) or the 6-digit code. "
+            "On Groww Cloud > API Keys, generate a TOTP key and copy the *secret* shown with the QR code.")
+    return s + "=" * (-len(s) % 8)
+
+
 def load_secrets() -> Secrets:
     try:
         from dotenv import load_dotenv
@@ -36,13 +74,12 @@ def load_secrets() -> Secrets:
         load_dotenv(ROOT / ".env")
     except ImportError:
         pass
-    key = os.getenv("GROWW_API_KEY", "").strip()
+    key = _clean(os.getenv("GROWW_API_KEY"))
     if not key:
-        raise RuntimeError(
-            "GROWW_API_KEY is not set. Copy .env.example to .env and fill in your own keys."
-        )
-    totp = os.getenv("GROWW_TOTP_SECRET", "").strip() or None
-    secret = os.getenv("GROWW_API_SECRET", "").strip() or None
+        raise SecretError("GROWW_API_KEY is not set. Copy .env.example to .env and fill in your own keys.")
+    totp_raw = _clean(os.getenv("GROWW_TOTP_SECRET"))
+    totp = clean_totp_secret(totp_raw) if totp_raw else None
+    secret = _clean(os.getenv("GROWW_API_SECRET")) or None
     if not totp and not secret:
-        raise RuntimeError("Set GROWW_TOTP_SECRET (recommended) or GROWW_API_SECRET in .env.")
+        raise SecretError("Set GROWW_TOTP_SECRET (recommended) or GROWW_API_SECRET in .env.")
     return Secrets(api_key=key, totp_secret=totp, api_secret=secret)

@@ -1,25 +1,54 @@
-"""Read-only dashboard. Run:  streamlit run dashboard/app.py
-Reads the SQLite file written by `python -m algotrade.live`."""
+"""Dashboard. Run:  streamlit run dashboard/app.py   (or ./start.sh)
+Starting the dashboard also starts the live collector in the background."""
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+import time
+
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
 
+from algotrade import backend
 from algotrade.config import ROOT, load_config
 from algotrade.storage import Store
 
 cfg = load_config()
-st.set_page_config(page_title="AlgoTrade (read-only)", layout="wide")
+st.set_page_config(page_title="AlgoTrade", layout="wide")
 st.title("AlgoTrade · live market view")
 st.caption("Signals only. This tool never places orders.")
 
+# ---- backend (collector) control -------------------------------------------
+@st.cache_resource
+def _autostart():
+    return backend.start()
+
+
+_autostart()
+with st.sidebar:
+    st.header("Backend")
+    pid = backend.running_pid()
+    st.write("🟢 Collector running" if pid else "🔴 Collector stopped")
+    c1, c2 = st.columns(2)
+    if c1.button("Start" if not pid else "Restart"):
+        backend.stop()
+        backend.start()
+        st.rerun()
+    if c2.button("Stop", disabled=not pid):
+        backend.stop()
+        st.rerun()
+    auto = st.checkbox("Auto-refresh every 15 s", value=True)
+    with st.expander("Collector log", expanded=not pid):
+        st.code(backend.tail() or "(no log yet)", language=None)
+
 db = ROOT / cfg["storage"]["sqlite_path"]
 if not db.exists():
-    st.warning("No data yet. Start the collector: `python -m algotrade.live`")
+    st.info("Starting up. Data will appear here once the collector has fetched it (market hours 09:15–15:30 IST).")
+    if auto:
+        time.sleep(15)
+        st.rerun()
     st.stop()
 store = Store(db)
 
@@ -27,7 +56,10 @@ latest = store.query(
     "SELECT * FROM chain_summary WHERE rowid IN (SELECT MAX(rowid) FROM chain_summary GROUP BY underlying)"
 )
 if latest.empty:
-    st.info("Waiting for the first option chain snapshot (market hours only).")
+    st.info("Waiting for the first option chain snapshot (market hours only). Check the collector log on the left.")
+    if auto:
+        time.sleep(15)
+        st.rerun()
     st.stop()
 
 st.subheader("Breakout signals today")
@@ -77,4 +109,7 @@ if not chain.empty:
     oi.update_layout(barmode="group", height=320, margin=dict(l=10, r=10, t=30, b=10))
     st.plotly_chart(oi, use_container_width=True)
 
-st.caption("Refresh the page to update. Data source: Groww Trade API.")
+st.caption("Data source: Groww Trade API. Signals only; place trades yourself in Groww.")
+if auto:
+    time.sleep(15)
+    st.rerun()

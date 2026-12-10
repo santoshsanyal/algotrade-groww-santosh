@@ -31,7 +31,7 @@ They appear on the dashboard and in the collector's console. Trades that don't f
 **Not yet backtested.** Treat them as paper trades until the step-2 backtest results are in.
 
 ## Setup (Windows/macOS/Linux)
-Use **Python 3.11 or 3.12** (the `growwapi` package's dependency `clint` fails to build on 3.13).
+Works with **Python 3.9 to 3.12** (the Mac's built-in Python 3.9 is fine). Avoid 3.13: a `growwapi` dependency fails to build there.
 
 ```bash
 python -m venv .venv
@@ -45,6 +45,13 @@ live data, option chain or historical data, and those calls fail with "Access Fo
 Groww Cloud > API Keys and put the API key and TOTP secret in `.env`.
 
 ## Run
+Easiest: one command starts the dashboard **and** the live collector in the background:
+```bash
+./start.sh                         # opens http://localhost:8501 ; Ctrl+C stops both
+```
+The sidebar shows whether the collector is running, has Start/Restart/Stop buttons, and shows its log.
+
+Individual commands, if you prefer:
 ```bash
 python -m algotrade.check_access   # shows which Groww features your plan allows (OK / BLOCKED)
 python -m algotrade.check_login    # verifies login, NIFTY LTP, F&O universe size

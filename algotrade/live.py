@@ -16,6 +16,7 @@ from datetime import timedelta
 
 import pandas as pd
 
+from .access import ForbiddenGate
 from .auth import get_client
 from .breakout import BreakoutDetector, make_card
 from .candles import CandleBuilder, ts_from_millis
@@ -46,6 +47,7 @@ class Collector:
         self.detectors: dict[str, BreakoutDetector] = {}
         self.info = self.universe.set_index("underlying").to_dict("index")
         self.stop = threading.Event()
+        self.gate = ForbiddenGate()
 
     # ---- streaming prices -------------------------------------------------
     def _on_price(self, symbol: str, ts_ms, price) -> None:
@@ -80,6 +82,8 @@ class Collector:
 
         det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
         now = now_ist()
+        if not self.gate.ok("historical"):
+            return
         try:
             daily = self._hist(symbol, now - timedelta(days=10), now, "1day")
             daily = daily[daily["time"].dt.date < now.date()]
@@ -90,11 +94,17 @@ class Collector:
                 if r.time.to_pydatetime() + timedelta(minutes=5) <= now:
                     b5.done.append(Candle(r.time.to_pydatetime(), r.open, r.high, r.low, r.close))
         except Exception as e:
-            log.warning("backfill %s failed: %s", symbol, e)
+            if not self.gate.hit("historical", e):
+                log.warning("backfill %s failed: %s", symbol, e)
 
     def _check_breakout(self, symbol: str) -> None:
         det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
         candles = pd.DataFrame([c.__dict__ for c in self.builders5[symbol].done]).rename(columns={"start": "time"})
+        if not self.gate.ok("option chain"):
+            for b in det.check(candles):   # still tell the user about the breakout itself
+                log.warning("BREAKOUT %s %s %s at %.2f (level %.2f). Option details unavailable: no option-chain access.",
+                            b.underlying, b.direction, b.kind, b.close, b.level)
+            return
         for b in det.check(candles):
             try:
                 info = self.info[symbol]
@@ -109,7 +119,8 @@ class Collector:
                                 card.underlying, card.action, card.trading_symbol, card.entry, card.stop_loss,
                                 card.target, card.lots, card.status, card.reason)
             except Exception as e:
-                log.warning("breakout card %s failed: %s", symbol, e)
+                if not self.gate.hit("option chain", e):
+                    log.warning("breakout card %s failed: %s", symbol, e)
 
     def _walk(self, data: dict, value_key: str) -> None:
         for _exch, segs in (data or {}).items():
@@ -150,13 +161,17 @@ class Collector:
             if not is_market_open(self.cfg):
                 time.sleep(30)
                 continue
+            if not self.gate.ok("option chain"):
+                time.sleep(60)   # no access: don't hammer the API; restart after fixing the plan
+                continue
             for r in rows:
-                if self.stop.is_set():
+                if self.stop.is_set() or not self.gate.ok("option chain"):
                     break
                 try:
                     self.poll_chain(r.underlying, r.nearest_expiry)
                 except Exception as e:  # keep going on single failures
-                    log.warning("chain %s failed: %s", r.underlying, e)
+                    if not self.gate.hit("option chain", e):
+                        log.warning("chain %s failed: %s", r.underlying, e)
 
     def run(self) -> None:
         self.start_feed()

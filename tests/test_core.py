@@ -118,3 +118,14 @@ def test_fno_universe():
 def test_affordability_for_small_account():
     assert affordable(10000, 80, 110, 65)          # ₹7,150 for one lot fits
     assert not affordable(10000, 80, 40, 500)      # ₹20,000 for one stock-option lot does not
+
+
+def test_forbidden_gate_pauses_after_first_403():
+    from algotrade.access import ForbiddenGate, is_forbidden
+
+    e = Exception("Access Forbidden. Your API token does not have the required roles or is invalid.")
+    assert is_forbidden(e) and not is_forbidden(Exception("timeout"))
+    g = ForbiddenGate()
+    assert g.ok("option chain")
+    assert g.hit("option chain", e) and not g.ok("option chain")
+    assert not g.hit("historical", Exception("timeout")) and g.ok("historical")

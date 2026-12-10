@@ -40,11 +40,13 @@ pip install -r requirements.txt
 cp .env.example .env      # then open .env and paste YOUR keys (never share or commit this file)
 ```
 
-Keys: Groww > Trading APIs subscription must be active. Create an API key with TOTP at
+Keys: you need a **paid** Groww Trade API plan (Monthly or Yearly). The Free Trial does not include
+live data, option chain or historical data, and those calls fail with "Access Forbidden". Create an API key with TOTP at
 Groww Cloud > API Keys and put the API key and TOTP secret in `.env`.
 
 ## Run
 ```bash
+python -m algotrade.check_access   # shows which Groww features your plan allows (OK / BLOCKED)
 python -m algotrade.check_login    # verifies login, NIFTY LTP, F&O universe size
 python -m algotrade.live           # starts the collector (runs during market hours, 09:15–15:30 IST)
 streamlit run dashboard/app.py     # dashboard at http://localhost:8501

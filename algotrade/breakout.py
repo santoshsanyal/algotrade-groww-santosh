@@ -140,7 +140,7 @@ def pick_strike(chain: pd.DataFrame, side: str, spot: float, delta_lo: float = 0
 
 def make_card(b: Breakout, chain: pd.DataFrame, lot_size: int, cfg: dict, rr: float = 2.0) -> TradeCard | None:
     """Turn a breakout into a BUY CE / BUY PE card with premium stop/target and lot sizing."""
-    from .risk import affordable, lots_for_risk
+    from .risk import lots_for_risk
 
     side = "CE" if b.direction == "UP" else "PE"
     opt = pick_strike(chain, side, b.close)
@@ -153,19 +153,18 @@ def make_card(b: Breakout, chain: pd.DataFrame, lot_size: int, cfg: dict, rr: fl
     target = round(entry + rr * (entry - sl), 2)
     capital = cfg["capital"]
     r = cfg["risk"]
-    lots = lots_for_risk(capital, r["risk_per_trade_pct"], entry, sl, lot_size)
+    budget = capital * r["risk_per_trade_pct"] / 100
+    lots = max(1, lots_for_risk(capital, r["risk_per_trade_pct"], entry, sl, lot_size))
     status = "TAKE"
-    if not affordable(capital, r.get("max_premium_pct_of_capital", 80), entry, lot_size):
-        status = f"SKIP: 1 lot costs ₹{entry * lot_size:,.0f}, more than your limit"
-        lots = 0
-    elif lots == 0:
-        status = f"SKIP: stop-loss risk ₹{(entry - sl) * lot_size:,.0f} per lot is above ₹{capital * r['risk_per_trade_pct'] / 100:,.0f}"
+    risk_1 = (entry - sl) * lot_size
+    size_note = ("" if risk_1 <= budget else
+                 f" Note: 1 lot risks ₹{risk_1:,.0f}, more than your ₹{budget:,.0f} per-trade risk setting.")
     lvl = {"ORB": "opening range", "PDH": "previous day high", "PDL": "previous day low", "RANGE": "1-hour range"}[b.kind]
     reason = (f"{b.underlying} closed {b.close:,.2f} {'above' if b.direction == 'UP' else 'below'} the {lvl} "
-              f"{b.level:,.2f} on the 5-min chart. Breakout fails if it goes back to {b.stop_underlying:,.2f}.")
+              f"{b.level:,.2f} on the 5-min chart. Breakout fails if it goes back to {b.stop_underlying:,.2f}." + size_note)
     return TradeCard(
         time=b.time, underlying=b.underlying, action=f"BUY {side}", trading_symbol=str(opt["trading_symbol"]),
         strike=float(opt["strike"]), entry=entry, stop_loss=sl, target=target,
         exit_by=cfg["session"].get("square_off_by", "15:10"), lots=lots, lot_size=lot_size,
-        risk_rupees=round((entry - sl) * lot_size * max(lots, 1), 2), reason=reason, status=status,
+        risk_rupees=round((entry - sl) * lot_size * lots, 2), reason=reason, status=status,
     )

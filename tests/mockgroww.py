@@ -212,8 +212,11 @@ class MockGroww:
 class FakeFeed:
     """Stand-in for growwapi.GrowwFeed: tests push ticks with push_index()/push_ltp()."""
     last = None
+    fail = False
 
     def __init__(self, groww):
+        if FakeFeed.fail:
+            raise ConnectionError("feed server unreachable")
         self.subs = {"index": [], "ltp": []}
         self.cb = {}
         self.data = {"index": {}, "ltp": {}}
@@ -234,8 +237,10 @@ class FakeFeed:
         return self.data["ltp"]
 
     def _push(self, kind, exchange, token, ts_ms, value, key):
-        self.data[kind] = {exchange: {"CASH": {str(token): {"tsInMillis": ts_ms, key: value}}}}
-        self.cb[kind]({})
+        inner = {exchange: {"CASH": {str(token): {"tsInMillis": ts_ms, key: value}}}}
+        # shapes as documented by Groww: get_ltp() is wrapped in {"ltp": ...}, get_index_value() is not
+        self.data[kind] = {"ltp": inner} if kind == "ltp" else inner
+        self.cb[kind]({"exchange": exchange, "segment": "CASH", "feed_key": str(token)})
 
     def push_index(self, exchange, token, ts_ms, value):
         self._push("index", exchange, token, ts_ms, value, "value")

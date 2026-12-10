@@ -64,7 +64,8 @@ def test_card_sizing_for_10k():
     assert card.action == "BUY CE" and card.stop_loss < card.entry < card.target
     assert card.target - card.entry == round(2 * (card.entry - card.stop_loss), 2) or abs(
         (card.target - card.entry) - 2 * (card.entry - card.stop_loss)) < 0.02
-    if card.status == "TAKE":
-        assert (card.entry - card.stop_loss) * 65 * card.lots <= cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100 + 1e-6
-    big = make_card(s, ch, lot_size=500, cfg=cfg)
-    assert big.status.startswith("SKIP") and big.lots == 0
+    budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
+    if card.lots > 1:
+        assert (card.entry - card.stop_loss) * 65 * card.lots <= budget + 1e-6
+    big = make_card(s, ch, lot_size=500, cfg=cfg)      # never skipped: 1 lot, with a note about the risk
+    assert big.status == "TAKE" and big.lots == 1 and "per-trade risk setting" in big.reason

@@ -139,8 +139,8 @@ def test_card_sizing_follows_settings(home):
     config.save_settings(100000, 2.0, 5.0)
     big = make_card(b, chain, 65, config.load_config())
     # premium stop = 100 - 0.5*60 = 70 -> risk 30*65 = 1950 per lot
-    assert small.status.startswith("SKIP") and small.lots == 0          # 1 lot = 6500 is within 80% of 10k, but risk 1950 > 300
-    assert big.status == "TAKE" and big.lots == 1                       # risk budget 2000 -> 1 lot
+    assert small.status == "TAKE" and small.lots == 1 and "per-trade risk setting" in small.reason   # 1950 > 300
+    assert big.status == "TAKE" and big.lots == 1 and "Note" not in big.reason                       # budget 2000
     assert big.risk_rupees <= 100000 * 0.02
 
 
@@ -194,7 +194,8 @@ def collector(home, monkeypatch):
 
     from algotrade import live
 
-    def make(**kw):
+    def make(feed_fails=False, **kw):
+        FakeFeed.fail = feed_fails
         g = MockGroww(**kw)
         monkeypatch.setattr(live, "get_client", lambda: g)
         monkeypatch.setattr(live, "threading", types.SimpleNamespace(Thread=SyncThread, Event=threading.Event))
@@ -205,7 +206,7 @@ def collector(home, monkeypatch):
     return make
 
 
-def _ticks(feed, start, prices, exchange="NSE", token="26000", index=True):
+def _ticks(feed, start, prices, exchange="NSE", token="NIFTY", index=True):
     for i, p in enumerate(prices):
         ts = int((start + timedelta(minutes=i)).timestamp() * 1000)
         (feed.push_index if index else feed.push_ltp)(exchange, token, ts, p)
@@ -221,7 +222,8 @@ def test_collector_feed_to_breakout_card(collector):
     c, g = collector()
     feed = FakeFeed.last
     assert len(feed.subs["index"]) == len(INDICES) and len(feed.subs["ltp"]) == sum(v[2] for v in STOCKS.values())
-    assert {"exchange": "BSE", "segment": "CASH", "exchange_token": "1"} in feed.subs["index"]
+    assert {"exchange": "BSE", "segment": "CASH", "exchange_token": "1"} in feed.subs["index"]       # SENSEX
+    assert {"exchange": "NSE", "segment": "CASH", "exchange_token": "NIFTY"} in feed.subs["index"]   # per Groww docs
     spot = float(g.series["NIFTY"]["close"].iloc[-1])
     start = now_ist().replace(hour=9, minute=15, second=0, microsecond=0)
     _ticks(feed, start, _orb_path(spot))
@@ -234,8 +236,8 @@ def test_collector_feed_to_breakout_card(collector):
     assert s["underlying"] == "NIFTY" and s["action"] == "BUY CE" and s["trading_symbol"].endswith("CE")
     assert s["stop_loss"] < s["entry"] < s["target"]
     cfg = config.load_config()
-    if s["status"] == "TAKE":
-        assert s["risk_rupees"] <= cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100 + 1
+    budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
+    assert s["lots"] >= 1 and (s["risk_rupees"] <= budget + 1 or "per-trade risk setting" in s["reason"])
 
 
 def test_collector_stock_ticks_and_bse(collector):
@@ -258,6 +260,37 @@ def test_collector_without_chain_access_still_reports_breakout(collector, caplog
         _ticks(FakeFeed.last, start, _orb_path(spot))
     assert any("BREAKOUT: NIFTY broke above" in m for m in caplog.messages)
     assert c.store.query("SELECT * FROM signals").empty
+
+
+def test_collector_polls_prices_when_feed_is_down(collector, caplog):
+    with caplog.at_level("WARNING"):
+        c, g = collector(feed_fails=True)
+    FakeFeed.fail = False
+    assert not c.feed_ok and any("polling" in m for m in caplog.messages)
+    n = c.poll_prices_once()
+    assert n == len(c.universe)                                   # every index and F&O stock got a price
+    assert {"NIFTY", "SENSEX", "RELIANCE"} <= set(c.last_tick)
+    assert c.poll_prices_once() == 0                              # fresh prices are not polled again
+
+
+def test_collector_builds_plan_after_close(collector, monkeypatch):
+    from algotrade import live
+    c, g = collector()
+    after = now_ist().replace(hour=15, minute=40)
+    while after.weekday() >= 5:
+        after -= timedelta(days=1)
+    monkeypatch.setattr(live, "now_ist", lambda: after)
+    c.maybe_build_plan()
+    pd_, built, fno, shares, _ = c.store.latest_plan()
+    assert pd_ and not fno.empty and not shares.empty
+    calls = g.calls["hist"]
+    c.maybe_build_plan()                                          # already built: no second build
+    assert g.calls["hist"] == calls
+    during = after.replace(hour=11)
+    monkeypatch.setattr(live, "now_ist", lambda: during)
+    c.store.conn.execute("DELETE FROM plan_meta")
+    c.maybe_build_plan()                                          # never during market hours
+    assert g.calls["hist"] == calls
 
 
 def test_collector_polls_chain(collector):

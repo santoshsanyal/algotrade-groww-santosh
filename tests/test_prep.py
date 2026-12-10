@@ -167,3 +167,48 @@ def test_settings_override(monkeypatch, tmp_path):
     c.save_settings(50000, 2.0, 4.0)
     cfg = c.load_config()
     assert cfg["capital"] == 50000 and cfg["risk"]["risk_per_trade_pct"] == 2.0
+
+
+def test_classify_and_retry():
+    from algotrade.prep import classify_error, with_retry
+
+    class RL(Exception):
+        code = "429"
+    assert classify_error(RL("x")) == "rate_limit"
+    assert classify_error(Exception("The request to the Groww API timed out")) == "timeout"
+    assert classify_error(type("E", (Exception,), {"code": "404"})("nf")) == "no_data"
+    calls, slept = [], []
+
+    def flaky():
+        calls.append(1)
+        if len(calls) < 3:
+            raise RL("too many")
+        return "ok"
+    assert with_retry(flaky, sleep=slept.append) == "ok" and len(slept) == 2 and slept[1] > slept[0]
+    with pytest.raises(Exception):
+        with_retry(lambda: (_ for _ in ()).throw(type("E", (Exception,), {"code": "404"})("nf")), sleep=slept.append)
+
+
+def test_prep_run_recovers_from_rate_limits(monkeypatch, tmp_path):
+    import algotrade.config as c
+    import algotrade.prep as prep
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    monkeypatch.setattr(prep, "RETRY_BASE_SLEEP", 0.0)
+    monkeypatch.setattr(prep, "RETRY_PAUSE", 0.0)
+
+    class Flaky(FakeGroww):
+        n = 0
+
+        def get_historical_candles(self, **kw):
+            Flaky.n += 1
+            if Flaky.n % 2 == 0:
+                e = Exception("rate limit exceeded")
+                e.code = "429"
+                raise e
+            return super().get_historical_candles(**kw)
+
+    store = Store(tmp_path / "m.db")
+    cfg = {**CFG, "shares": {**CFG["shares"], "min_turnover_cr": 0, "backtest_days": 10}}
+    run(Flaky(), store, cfg, RateLimiter(10**6, 10**7))
+    st = json.loads((tmp_path / "data" / "prep_status.json").read_text())
+    assert st["state"] == "done" and "had no data" not in st["message"]

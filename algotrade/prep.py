@@ -192,6 +192,75 @@ def _status(state: str, message: str, done: int = 0, total: int = 0) -> None:
                                 "pid": os.getpid(), "updated": now_ist().isoformat()}))
 
 
+# ---- errors, retries ----------------------------------------------------------
+PLAIN = {
+    "rate_limit": "Groww said 'too many requests' (rate limit)",
+    "timeout": "Groww took too long to answer (timeout)",
+    "no_data": "Groww has no daily data for this symbol (new listing, suspended or renamed)",
+    "bad_request": "Groww rejected the request for this symbol (symbol format not accepted)",
+    "network": "network problem (connection dropped)",
+    "other": "unexpected error",
+}
+RETRYABLE = {"rate_limit", "timeout", "network", "other"}
+RETRY_BASE_SLEEP = 3.0   # seconds; doubled each retry (and x2 for rate limits)
+RETRY_PAUSE = 30.0       # pause before the end-of-run retry pass
+
+
+def classify_error(e: Exception) -> str:
+    s = f"{type(e).__name__} {e}".lower()
+    code = str(getattr(e, "code", "")).lower()
+    if "429" in code or "ratelimit" in s or "rate limit" in s or "too many" in s:
+        return "rate_limit"
+    if "504" in code or "timeout" in s or "timed out" in s:
+        return "timeout"
+    if "404" in code or "ga004" in code or "not found" in s:
+        return "no_data"
+    if "400" in code or "ga001" in code or "bad request" in s:
+        return "bad_request"
+    if "connection" in s or "remote end closed" in s or "max retries" in s:
+        return "network"
+    return "other"
+
+
+def with_retry(fn, tries: int = 4, base_sleep: float | None = None, sleep=None):
+    """Call fn(); on rate-limit / timeout / network errors wait 3, 6, 12 s and try again."""
+    import time as _t
+
+    sleep = sleep or _t.sleep
+    for attempt in range(tries):
+        try:
+            return fn()
+        except Exception as e:
+            kind = classify_error(e)
+            from .access import is_forbidden
+
+            if is_forbidden(e) or kind not in RETRYABLE or attempt == tries - 1:
+                raise
+            wait = (RETRY_BASE_SLEEP if base_sleep is None else base_sleep) * (2 ** attempt) * (2 if kind == "rate_limit" else 1)
+            log.info("%s; waiting %.0f s and retrying ...", PLAIN[kind], wait)
+            sleep(wait)
+
+
+def _other_build_running() -> int | None:
+    """PID of another live plan build (fresh status from a different, alive process), else None."""
+    import json
+    import os
+
+    from .backend import _alive
+    from .config import ROOT
+    from .timeutil import now_ist
+
+    try:
+        st = json.loads((ROOT / "data" / "prep_status.json").read_text())
+        pid = int(st.get("pid") or 0)
+        fresh = (now_ist() - datetime.fromisoformat(st["updated"])).total_seconds() < 300
+    except Exception:
+        return None
+    if st.get("state") == "running" and fresh and pid and pid != os.getpid() and _alive(pid):
+        return pid
+    return None
+
+
 def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep: bool, exchange: str) -> pd.DataFrame:
     """Daily candles with a local cache: first time ~180 days (or ~360 if deep), then only recent days."""
     from .candles import historical_to_frame
@@ -204,11 +273,17 @@ def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep:
         if deep:
             windows.insert(0, (now - timedelta(days=358), now - timedelta(days=180)))
     for start, end in windows:
-        limiter.acquire()
-        resp = groww.get_historical_candles(exchange=exchange, segment="CASH", groww_symbol=gsym,
-                                            start_time=start.strftime("%Y-%m-%d %H:%M:%S"),
-                                            end_time=end.strftime("%Y-%m-%d %H:%M:%S"), candle_interval="1day")
-        store.save_daily(sym, historical_to_frame(resp))
+        def call(start=start, end=end):
+            limiter.acquire()
+            kw = dict(exchange=exchange, segment="CASH", groww_symbol=gsym,
+                      start_time=start.strftime("%Y-%m-%d %H:%M:%S"),
+                      end_time=end.strftime("%Y-%m-%d %H:%M:%S"), candle_interval="1day")
+            try:
+                return groww.get_historical_candles(**kw, timeout=30)
+            except TypeError:  # fakes / older SDKs without timeout
+                return groww.get_historical_candles(**kw)
+
+        store.save_daily(sym, historical_to_frame(with_retry(call)))
     return store.load_daily(sym)
 
 
@@ -243,6 +318,11 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
     from .storage import Store
     from .timeutil import now_ist
 
+    other = _other_build_running()
+    if other:
+        log.warning("A plan build is already running (process %s). Not starting a second one, "
+                    "because two at once would exceed Groww's rate limit.", other)
+        return plan_date_for(now_ist())
     try:
         cfg = cfg or load_config()
         _status("running", "Logging in to Groww ...")
@@ -277,20 +357,49 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         targets += [(r.symbol, r.groww_symbol, False) for r in shares.itertuples(index=False) if r.symbol not in fno_syms]
         total = len(targets)
         log.info("Downloading daily candles for %d symbols (first run takes longer; later runs use the cache) ...", total)
-        daily, errors = {}, []
-        for i, (sym, gsym, deep) in enumerate(targets, 1):
+        daily, failed = {}, {}   # failed: sym -> (kind, target)
+
+        def get(t):
+            sym, gsym, deep = t
             try:
                 daily[sym] = fetch_daily(groww, store, sym, gsym or f"{ex}-{sym}", now, limiter, deep, ex)
+                failed.pop(sym, None)
             except Exception as e:
                 if is_forbidden(e):
                     raise RuntimeError(PLAN_HELP) from e
-                errors.append(f"{sym}: {e}")
+                kind = classify_error(e)
+                failed[sym] = (kind, t)
+                cached = store.load_daily(sym)
+                if not cached.empty:
+                    daily[sym] = cached
+                log.warning("%s: no fresh data. %s%s.", sym, PLAIN[kind],
+                            " (using yesterday's cached data)" if not cached.empty else "")
+
+        for i, t in enumerate(targets, 1):
+            get(t)
             if i == 15 and not any(len(v) for v in daily.values()):
-                raise RuntimeError("Groww returned no daily data for the first 15 symbols. First error: "
-                                   + (errors[0] if errors else "empty responses"))
+                first = next(iter(failed.values()), ("other", None))[0]
+                raise RuntimeError("Groww returned no daily data for the first 15 symbols: " + PLAIN[first])
             if i % 25 == 0 or i == total:
-                _status("running", f"Downloading daily data ({i}/{total})", i, total)
-                log.info("Daily data %d/%d (failed %d)", i, total, len(errors))
+                _status("running", f"Downloading daily data ({i}/{total}, {len(failed)} to retry)", i, total)
+                log.info("Daily data %d/%d (%d not downloaded yet)", i, total, len(failed))
+
+        retry = [v[1] for v in failed.values() if v[0] in RETRYABLE]
+        if retry:
+            log.info("Retrying %d symbols that failed for temporary reasons, after a 30 s pause ...", len(retry))
+            _status("running", f"Retrying {len(retry)} symbols ...", total, total)
+            import time as _t
+
+            _t.sleep(RETRY_PAUSE)
+            for t in retry:
+                get(t)
+        if failed:
+            by_kind: dict = {}
+            for sym, (kind, _) in failed.items():
+                by_kind.setdefault(kind, []).append(sym)
+            for kind, syms in by_kind.items():
+                log.warning("%d symbols skipped: %s. Examples: %s", len(syms), PLAIN[kind], ", ".join(syms[:8]))
+        errors = list(failed)
 
         _status("running", "Analysing every symbol ...", total, total)
         bench = daily.get("NIFTY")

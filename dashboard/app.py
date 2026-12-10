@@ -40,6 +40,20 @@ def prep_status() -> dict:
         return json.loads(PREP_STATUS.read_text())
     except Exception:
         return {}
+
+
+def prep_running(status: dict) -> bool:
+    """A build is in progress only if its process is alive and it reported progress in the last 5 minutes."""
+    if status.get("state") != "running" or not backend._alive(int(status.get("pid") or 0)):
+        return False
+    try:
+        from datetime import datetime
+
+        from algotrade.timeutil import now_ist
+
+        return (now_ist() - datetime.fromisoformat(status["updated"])).total_seconds() < 300
+    except Exception:
+        return True
 with st.sidebar:
     st.header("Backend")
     pid = backend.running_pid()
@@ -113,7 +127,7 @@ def render_live():
         fig = go.Figure(go.Candlestick(x=candles["start"], open=candles["open"], high=candles["high"],
                                        low=candles["low"], close=candles["close"], name=sym))
         fig.update_layout(height=380, margin=dict(l=10, r=10, t=30, b=10), xaxis_rangeslider_visible=False)
-        st.plotly_chart(fig, width="stretch")
+        st.plotly_chart(fig)
     chain = store.query("SELECT * FROM chain_rows WHERE underlying=? AND ts=(SELECT MAX(ts) FROM chain_rows WHERE underlying=?)",
                         (sym, sym))
     if not chain.empty:
@@ -127,7 +141,7 @@ def render_live():
             d = chain[chain["side"] == side]
             oi.add_bar(x=d["strike"], y=d["oi"], name=f"{side} OI", marker_color=color)
         oi.update_layout(barmode="group", height=320, margin=dict(l=10, r=10, t=30, b=10))
-        st.plotly_chart(oi, width="stretch")
+        st.plotly_chart(oi)
 
 
 # ---- next-day plan tab -------------------------------------------------------
@@ -136,7 +150,7 @@ def render_plan():
                "Levels are conditional: act only if price actually breaks them tomorrow.")
     pdate, built, fno, shares, track = store.latest_plan()
     status = prep_status()
-    building = status.get("state") == "running" and backend._alive(int(status.get("pid") or 0))
+    building = prep_running(status)
     c1, c2 = st.columns([3, 1])
     c1.write(f"**Plan for {pdate}** (built {str(built)[:16].replace('T', ' ')})" if pdate else "No plan built yet.")
     if c2.button("Build / refresh plan now", disabled=building):
@@ -144,13 +158,16 @@ def render_plan():
         PREP_STATUS.write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": 0}))
         p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.prep"], cwd=str(ROOT),
                              stdout=open(PREP_LOG, "w"), stderr=subprocess.STDOUT, start_new_session=True)
-        PREP_STATUS.write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": p.pid}))
+        from algotrade.timeutil import now_ist
+
+        PREP_STATUS.write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": p.pid,
+                                           "updated": now_ist().isoformat()}))
         time.sleep(2)
         st.rerun()
     if building:
         total, done = status.get("total") or 0, status.get("done") or 0
         st.progress(done / total if total else 0.02, text=f"Building the plan: {status.get('message', '')}")
-        st.caption("This page refreshes by itself until the plan is ready (about 1–2 minutes).")
+        st.caption("This page refreshes every 10 seconds until the plan is ready (first build 10–15 minutes, later ones a few minutes).")
     elif status.get("state") == "running":
         st.error("The plan builder stopped unexpectedly. See the log below, then click the button to try again.")
     elif status.get("state") == "failed":
@@ -342,7 +359,7 @@ def render_deep(fno, shares):
         if y:
             fig.add_hline(y=y, line_dash="dot", line_color=color, annotation_text=f"{name} {y:,.2f}")
     fig.update_layout(height=480, margin=dict(l=10, r=10, t=30, b=10), xaxis_rangeslider_visible=False)
-    st.plotly_chart(fig, width="stretch")
+    st.plotly_chart(fig)
     st.markdown(f"**Patterns:** {a['patterns'] or 'none'} · **Volume** {a['vol_ratio']:.1f}x average" if a["vol_ratio"] else
                 f"**Patterns:** {a['patterns'] or 'none'}")
     _reasons(a["reasons"])
@@ -400,9 +417,8 @@ for name, tab in tabs.items():
             render_logs()
 
 st.caption("Data source: Groww Trade API. Signals only; place trades yourself in Groww.")
-_st = prep_status()
-if _st.get("state") == "running" and backend._alive(int(_st.get("pid") or 0)) and not auto:
-    time.sleep(3)
+if prep_running(prep_status()) and not auto:
+    time.sleep(10)   # refresh progress while a plan is being built; stops by itself when it's done
     st.rerun()
 if auto:
     time.sleep(15)

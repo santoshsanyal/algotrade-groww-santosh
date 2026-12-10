@@ -19,6 +19,11 @@ LOG = DATA / "collector.log"
 def _alive(pid: int) -> bool:
     if not pid or pid <= 0:
         return False
+    try:  # reap our own finished child processes so they don't look alive
+        if os.waitpid(pid, os.WNOHANG)[0] == pid:
+            return False
+    except (ChildProcessError, OSError):
+        pass
     try:
         os.kill(pid, 0)
     except (OSError, ProcessLookupError):

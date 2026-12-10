@@ -8,7 +8,7 @@ const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "
 const isNum = (v) => v !== null && v !== undefined && v !== "" && !Number.isNaN(Number(v));
 const fmt = (v, d = 2) => (isNum(v) ? Number(v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–");
 const fmt0 = (v) => fmt(v, 0);
-const rupee = (v) => (isNum(v) ? "₹" + Number(v).toLocaleString("en-IN", { maximumFractionDigits: 0 }) : "–");
+const rupee = (v) => (isNum(v) ? (Number(v) < -0.5 ? "−₹" : "₹") + Math.abs(Number(v)).toLocaleString("en-IN", { maximumFractionDigits: 0 }) : "–");
 const pct = (v, d = 1) => (isNum(v) ? (v > 0 ? "+" : "") + Number(v).toFixed(d) + "%" : "–");
 const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 const timeIST = (iso) => (iso ? String(iso).slice(11, 16) : "");
@@ -54,7 +54,7 @@ function switchTab(name) {
   $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
-  ({ live: loadLive, plan: loadPlan, commodities: loadPlan, track: loadPlan, logs: loadLogs, health: renderHealth })[name]?.();
+  ({ live: loadLive, plan: loadPlan, commodities: loadPlan, track: () => { loadPlan(); loadAlertTest(); }, logs: loadLogs, health: renderHealth })[name]?.();
 }
 
 // ---------- top bar ----------
@@ -473,23 +473,133 @@ function renderCommodities() {
 }
 
 // ---------- track record ----------
+// ---------- track record: live alerts on past data + next-day plan setups ----------
+const LEVEL_NAME = { ORB: "Opening range (9:15–9:30)", PDH: "Yesterday's high", PDL: "Yesterday's low", RANGE: "Tight 1-hour range" };
+let atChart = null, atTimer = null;
+
+async function loadAlertTest() {
+  try { S.alertTest = await api("/api/alert-test"); } catch (e) { S.alertTest = { error: e.message }; }
+  if (S.tab === "track") renderTrack();
+  clearTimeout(atTimer);
+  const st = (S.alertTest && S.alertTest.status) || {};
+  if (st.running && S.tab === "track") atTimer = setTimeout(loadAlertTest, 3000);   // progress while it runs
+}
+
+function groupTable(title, rows, keyName, nameOf) {
+  if (!rows || !rows.length) return "";
+  return `<div class="panel"><div class="panel-title"><h3>${title}</h3></div><div class="table-wrap"><table><thead><tr><th>${keyName}</th><th>Alerts</th><th>Win rate</th><th>Avg</th><th>Total</th>${rows.some((r) => r.pnl) ? "<th>₹ after costs</th>" : ""}</tr></thead><tbody>
+    ${rows.map((r) => `<tr><td><b>${esc(nameOf ? nameOf(r.key) : r.key)}</b></td><td class="n">${fmt0(r.alerts)}</td>
+      <td><div class="row"><div class="bar" style="width:80px"><i style="width:${r.win_rate}%;background:${r.win_rate >= 34 ? "var(--green)" : "var(--amber)"}"></i></div>${fmt0(r.win_rate)}%</div></td>
+      <td class="n ${r.avg_r >= 0 ? "up" : "down"}">${r.avg_r >= 0 ? "+" : ""}${fmt(r.avg_r)}R</td><td class="n ${r.total_r >= 0 ? "up" : "down"}">${fmt(r.total_r, 1)}R</td>
+      ${rows.some((x) => x.pnl) ? `<td class="n ${r.pnl >= 0 ? "up" : "down"}">${rupee(r.pnl)}</td>` : ""}</tr>`).join("")}</tbody></table></div></div>`;
+}
+
+function alertTestHTML() {
+  const A = S.alertTest;
+  if (!A) return `<div class="skeleton"></div>`;
+  if (A.error) return `<div class="panel empty">Could not load the alert test: ${esc(A.error)}</div>`;
+  const st = A.status || {}, m = A.meta, x = A.summary || {}, set = A.settings || {};
+  const runBtn = `<button class="btn primary" id="at-run" ${st.running ? "disabled" : ""}>${st.running ? "Testing…" : m ? "↻ Run again" : "▶ Test the live alerts"}</button>`;
+  const head = `<div class="panel-title"><h3>⚡ Live alerts, tested on past data</h3><div class="row">
+      <label class="small muted">Days <select id="at-days">${[20, 40, 60, 120, 250].map((d) => `<option ${d === (set.days || 60) ? "selected" : ""}>${d}</option>`).join("")}</select></label>
+      <label class="small muted">Stocks <select id="at-stocks">${[0, 10, 20, 50, 100].map((d) => `<option ${d === (set.stocks ?? 20) ? "selected" : ""}>${d}</option>`).join("")}</select></label>${runBtn}</div></div>`;
+  const prog = st.running ? `<div class="small">${esc(st.message || "Starting…")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>
+      ${A.plan_running ? `<div class="small muted">Paused while the next-day plan builds (it has priority on Groww's rate limit).</div>` : ""}` :
+    (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin:6px 0">⚠️ ${esc(st.message)}</div>` : "";
+  const how = `<div class="small muted" style="margin-top:8px">How it works: every past trading day is replayed through the same rules the collector uses live, one 5-minute candle at a time.
+      Each alert “buys” the at-the-money CE or PE of the expiry the collector would pick, at that option's real price when the alert fired (Groww's past option candles, expired contracts included),
+      with the live stop-loss and 2× target. The option's later candles decide the result: stop, target, or the ${esc((m && m.exit_by) || "15:10")} exit. If a candle touches both, the stop counts.
+      Costs: ${fmt(set.slippage_pct ?? 0.5, 1)}% slippage each way, ₹${fmt0(set.brokerage_per_order ?? 20)} brokerage per order, STT, exchange charges, stamp duty and GST.
+      <b>R</b> = multiples of the planned risk; with a 2R target you need a win rate above about 34% (before costs) to come out ahead. Past results don't guarantee future ones.</div>`;
+  if (!m) return `<div class="panel" style="margin-bottom:16px">${head}${prog}
+      <div class="small" style="margin-top:6px">See how the breakout alerts (opening range, yesterday's high/low, tight 1-hour range) would have done on every index and the most-traded F&O stocks.
+      It downloads past 5-minute candles and option prices from Groww: roughly 10–20 minutes for 60 days, in the background. You can keep using the dashboard.</div>${how}</div>`;
+  const est = x.basis === "estimate";
+  const tiles = `<div class="stats" style="margin:10px 0">
+      <div class="stat" title="${fmt0(x.priced)} priced with real option candles, ${fmt0(x.estimated)} estimated"><div class="k">Past alerts</div><div class="v">${fmt0(x.alerts)}</div></div>
+      <div class="stat" title="Share of alerts that made money after costs"><div class="k">Win rate</div><div class="v ${x.avg_r >= 0 ? "up" : "down"}">${fmt0(x.win_rate)}%</div></div>
+      <div class="stat" title="After slippage and charges, in multiples of the planned risk"><div class="k">Average per alert (R)</div><div class="v ${x.avg_r >= 0 ? "up" : "down"}">${x.avg_r >= 0 ? "+" : ""}${fmt(x.avg_r)}R</div></div>
+      ${!est ? `<div class="stat" title="Taking every alert with your current risk per trade (${rupee(x.risk_per_trade)})"><div class="k">Total after costs</div><div class="v ${x.pnl >= 0 ? "up" : "down"}">${rupee(x.pnl)}</div></div>
+      <div class="stat"><div class="k">Average ₹ per alert</div><div class="v ${x.avg_pnl >= 0 ? "up" : "down"}">${rupee(x.avg_pnl)}</div></div>
+      <div class="stat" title="Largest fall from a high point of the running total"><div class="k">Worst drawdown</div><div class="v down">${rupee(-x.max_drawdown)}</div></div>` :
+      `<div class="stat"><div class="k">Worst drawdown</div><div class="v down">−${fmt(x.max_drawdown_r, 1)}R</div></div>`}
+      ${x.profit_factor != null ? `<div class="stat" title="Total won ÷ total lost; above 1 makes money"><div class="k">Profit factor</div><div class="v ${x.profit_factor >= 1 ? "up" : "down"}">${fmt(x.profit_factor)}</div></div>` : ""}</div>`;
+  const verdict = x.alerts ? `<div class="panel ${x.avg_r > 0 ? "" : "warn"}" style="margin-bottom:12px">${x.avg_r > 0 ?
+      `✅ Over these ${fmt0(m.days)} days, taking every alert would have made money after costs (${x.avg_r >= 0 ? "+" : ""}${fmt(x.avg_r)}R per alert). The tables below show which levels and times did best.` :
+      `⚠️ Over these ${fmt0(m.days)} days, taking every alert would have <b>lost</b> money after costs (${fmt(x.avg_r)}R per alert). Look at the tables below: some levels, times or symbols may do better than others. Be selective, and keep to the stop-loss.`}
+      ${est ? `<div class="small muted" style="margin-top:6px">Groww returned no past option prices, so these are estimates from the index/stock move (delta 0.5, no time decay, before costs). Rupee results need option prices.</div>` :
+        x.estimated ? `<div class="small muted" style="margin-top:6px">${fmt0(x.estimated)} alert${x.estimated === 1 ? "" : "s"} had no past option prices and ${x.estimated === 1 ? "is" : "are"} left out of these numbers.</div>` : ""}</div>` :
+    `<div class="panel empty">No alerts fired in this period.</div>`;
+  const trades = (A.trades || []), shown = S.atShown || 100;
+  const rows = trades.slice(0, shown).map((t) => `<tr data-sym="${esc(t.underlying)}"><td>${esc(t.date)}</td><td>${timeIST(t.time)}</td><td><b>${esc(t.underlying)}</b></td><td>${esc(LEVEL_NAME[t.level] || t.level)}</td>
+      <td class="${String(t.action).includes("CE") ? "up" : "down"}">${esc(t.action)}</td><td class="small">${esc(t.option || "–")}</td>
+      <td class="n">${t.entry != null ? fmt(t.entry) : "–"}</td><td class="n">${t.stop_loss != null ? fmt(t.stop_loss) : "–"}</td><td class="n">${t.target != null ? fmt(t.target) : "–"}</td><td class="n">${t.exit != null ? fmt(t.exit) : "–"}</td>
+      <td class="small ${t.result === "target" ? "up" : String(t.result).startsWith("stop") ? "down" : "muted"}">${esc(t.result)}${t.priced_with === "estimate" ? " · est." : ""}</td>
+      <td class="n ${t.r_net >= 0 ? "up" : "down"}">${t.r_net != null ? (t.r_net >= 0 ? "+" : "") + fmt(t.r_net) + "R" : "–"}</td><td class="n ${t.pnl >= 0 ? "up" : "down"}">${t.pnl != null ? rupee(t.pnl) : "–"}</td></tr>`).join("");
+  return `<div class="panel" style="margin-bottom:16px">${head}${prog}
+      <div class="small muted">Tested ${esc(m.from)} to ${esc(m.to)} (${fmt0(m.days)} trading days) on ${fmt0((m.symbols || []).length)} symbols · ran ${esc(String(m.ran_at).slice(0, 16).replace("T", " "))} IST.
+        Rupee figures use your current risk per trade (${rupee(x.risk_per_trade)}) and today's lot sizes.</div>
+      ${tiles}${verdict}
+      ${(x.equity || []).length > 1 ? `<div class="panel" style="margin-bottom:12px"><div class="panel-title"><h3>Running total, taking every alert</h3><span class="muted small">${est ? "in R (estimate)" : "₹ after costs"}</span></div><div id="at-chart" style="height:240px"></div></div>` : ""}
+      <div class="grid2">${groupTable("By level", x.by_level, "Level", (k) => LEVEL_NAME[k] || k)}${groupTable("Calls vs puts", x.by_side, "Alert")}
+        ${groupTable("By time of day", x.by_hour, "Hour (IST)")}${groupTable("How trades ended", x.by_result, "Exit")}</div>
+      ${groupTable("By symbol", x.by_symbol, "Symbol")}
+      ${trades.length ? `<div class="panel" style="margin-top:12px"><div class="panel-title"><h3>Every past alert</h3><span class="muted small">newest first · ${fmt0(Math.min(shown, trades.length))} of ${fmt0(A.trades_total ?? trades.length)}${(A.trades_total ?? 0) > trades.length ? ` (latest ${fmt0(trades.length)} loaded)` : ""}</span></div>
+        <div class="table-wrap" style="max-height:560px"><table><thead><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Level</th><th>Alert</th><th>Option</th><th>Entry</th><th>Stop</th><th>Target</th><th>Exit</th><th>Result</th><th>R</th><th>₹</th></tr></thead>
+        <tbody>${rows}</tbody></table></div>${trades.length > shown ? `<div class="more"><button class="btn" id="at-more">Show ${fmt0(Math.min(200, trades.length - shown))} more</button></div>` : ""}</div>` : ""}
+      ${how}</div>`;
+}
+
+function drawAlertEquity() {
+  const el = $("#at-chart"), x = S.alertTest && S.alertTest.summary;
+  if (atChart) { try { atChart.remove(); } catch (e) { /* already gone */ } atChart = null; }
+  if (!el || !x || !(x.equity || []).length) return;
+  atChart = LightweightCharts.createChart(el, {
+    autoSize: true, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
+    grid: { vertLines: { color: "#161f36" }, horzLines: { color: "#161f36" } }, rightPriceScale: { borderColor: "#22304f" },
+    timeScale: { borderColor: "#22304f", timeVisible: true, secondsVisible: false }, crosshair: { mode: 0 },
+    localization: { priceFormatter: (p) => (x.basis === "estimate" ? fmt(p) + "R" : rupee(p)) },
+  });
+  let last = 0;
+  const pts = x.equity.map((e) => { let t = Math.floor(new Date(e.time).getTime() / 1000) + 19800; if (t <= last) t = last + 1; last = t; return { time: t, value: e.value }; });
+  const up = pts[pts.length - 1].value >= 0;
+  const ser = atChart.addAreaSeries({ lineColor: up ? "#22c55e" : "#f05252", topColor: up ? "rgba(34,197,94,.25)" : "rgba(240,82,82,.25)", bottomColor: "rgba(0,0,0,0)", lineWidth: 2, priceLineVisible: false });
+  ser.setData(pts);
+  ser.createPriceLine({ price: 0, color: "#4a5578", lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
+  atChart.timeScale().fitContent();
+}
+
 function renderTrack() {
   const el = $("#view-track"), P = S.plan;
-  if (!P) return;
-  const t = P.track || [], th = trackHeadline(t);
-  if (!t.length) { el.innerHTML = `<div class="panel empty"><div class="big">🧪</div>No track record yet. It's measured when the plan is built.</div>`; return; }
+  if (!el) return;
+  const t = (P && P.track) || [], th = trackHeadline(t);
   const rows = t.map((r) => `<tr><td><b>${esc(r.setup)}</b></td><td class="${r.side === "LONG" ? "up" : "down"}">${esc(r.side)}</td><td>${gradeBadge(r.grade)}</td>
       <td class="n">${fmt0(r.signals)}</td><td class="n">${fmt0(r.triggered)}</td><td><div class="row"><div class="bar" style="width:110px"><i style="width:${r["win_rate_%"]}%;background:${r["win_rate_%"] >= 40 ? "var(--green)" : "var(--amber)"}"></i></div>${fmt0(r["win_rate_%"])}%</div></td>
       <td class="n ${r.avg_R >= 0 ? "up" : "down"}">${r.avg_R >= 0 ? "+" : ""}${fmt(r.avg_R)}R</td><td class="n ${r.total_R >= 0 ? "up" : "down"}">${fmt(r.total_R, 1)}R</td></tr>`).join("");
-  el.innerHTML = `<div class="stats" style="margin-bottom:14px">
+  const plan = !t.length ? `<div class="panel empty"><div class="big">🧪</div>No track record for the next-day plan yet. It's measured when the plan is built.</div>` :
+    `<div class="stats" style="margin-bottom:14px">
       <div class="stat"><div class="k">Setups that triggered</div><div class="v">${th ? th.n : 0}</div></div>
       <div class="stat"><div class="k">Win rate</div><div class="v">${th ? fmt0(th.win) + "%" : "–"}</div></div>
       <div class="stat"><div class="k">Average per trade</div><div class="v ${th && th.r >= 0 ? "up" : "down"}">${th ? (th.r >= 0 ? "+" : "") + fmt(th.r) + "R" : "–"}</div></div>
       <div class="stat"><div class="k">Window</div><div class="v">${P.backtest_days} days</div></div></div>
-    <div class="panel" style="margin-bottom:14px" class="small">How the same setups did on past data: for each past day with a setup, the next day is simulated (entry only if the level breaks;
+    <div class="panel small" style="margin-bottom:14px">How the same setups did on past data: for each past day with a setup, the next day is simulated (entry only if the level breaks;
       stop assumed hit first if both are touched; otherwise exit at the close; ~0.1% costs). <b>R</b> = multiples of the planned risk. With a 2R target, a win rate above ~34% is profitable.
       This is the share/index move, not option P&L. Past results don't guarantee future ones.</div>
     <div class="table-wrap"><table><thead><tr><th>Setup</th><th>Side</th><th>Grade</th><th>Signals</th><th>Triggered</th><th>Win rate</th><th>Avg</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table></div>`;
+  const keep = el.querySelector(".table-wrap[style*='560px']"), scroll = keep ? keep.scrollTop : 0;
+  el.innerHTML = alertTestHTML() + `<h3 style="margin:22px 0 10px">🗓 Next-day plan setups, tested on past data</h3>` + plan;
+  const kept = el.querySelector(".table-wrap[style*='560px']"); if (kept) kept.scrollTop = scroll;
+  drawAlertEquity();
+  const b = $("#at-run");
+  if (b) b.onclick = async () => {
+    b.disabled = true;
+    try {
+      const r = await api("/api/alert-test/run", { method: "POST", body: JSON.stringify({ days: +$("#at-days").value, stocks: +$("#at-stocks").value }) });
+      toast(r.started ? "Testing the live alerts on past data. This runs in the background; the results appear here." : r.message);
+    } catch (e) { toast("Could not start the test: " + esc(e.message), "err"); }
+    loadAlertTest();
+  };
+  const more = $("#at-more"); if (more) more.onclick = () => { S.atShown = (S.atShown || 100) + 200; renderTrack(); };
 }
 
 // ---------- live ----------
@@ -771,7 +881,7 @@ function renderLogs() {
   const keepQ = document.activeElement && document.activeElement.id === "log-q";
   el.innerHTML = `<div class="filters">
       <span id="lv">${[["INFO", "🔵 Info"], ["WARNING", "🟠 Warnings"], ["ERROR", "🔴 Errors"], ["SIGNAL", "📣 Signals"]].map(([k, l]) => `<span class="chip toggle ${F.levels.has(k) ? "" : "off"}" data-l="${k}">${l} ${n(k)}</span>`).join(" ")}</span>
-      <select id="log-src"><option value="all">All sources</option><option>Collector</option><option>Plan builder</option></select>
+      <select id="log-src"><option value="all">All sources</option><option>Collector</option><option>Plan builder</option><option>Alert test</option></select>
       <input type="search" id="log-q" placeholder="Search e.g. NIFTY, failed, plan" value="${esc(F.q)}">
       <button class="btn small" id="log-pause">${F.pause ? "▶ Resume" : "⏸ Pause"}</button><span class="muted small">Newest first · refreshes every 5 s</span></div>
     ${lastErr ? `<div class="panel" style="border-color:var(--red);margin-bottom:12px"><b>Latest error</b> <span class="muted small">${esc(lastErr.time)} · ${esc(lastErr.source)}</span><div class="log m" style="margin-top:6px;white-space:pre-wrap">${esc(lastErr.message)}</div></div>` : ""}

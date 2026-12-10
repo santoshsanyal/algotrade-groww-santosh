@@ -37,6 +37,12 @@ shares:                    # next-day plan for NSE shares
   backtest_symbols: 60     # most liquid symbols used for the setup track record
   backtest_days: 60
 
+alert_test:                 # ⚡ live alerts tested on past data (Track record tab)
+  days: 60                  # past trading days to replay
+  stocks: 20                # most-traded F&O stocks to include besides the indices
+  slippage_pct: 0.5         # assumed worse fill on each side, % of the option premium
+  brokerage_per_order: 20   # rupees (Groww F&O)
+
 rate_limits:               # Groww's live-data limit is 10/sec and 300/min; keep headroom
   live_data_per_sec: 4
   live_data_per_min: 240

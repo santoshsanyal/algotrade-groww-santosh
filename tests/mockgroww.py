@@ -6,7 +6,7 @@ time window, with OI for F&O), option chains with Greeks/OI, and failure modes (
 """
 from __future__ import annotations
 
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
 from datetime import time as dtime
 
 import numpy as np
@@ -65,7 +65,8 @@ class MockGroww:
     SEGMENT_CASH, SEGMENT_FNO = "CASH", "FNO"
 
     def __init__(self, today: datetime | None = None, forbid_market_data=False, forbid_chain=False,
-                 rate_limit_every=0, mcx=True, zero_candles=False, extra_stocks=0, extra_fno=0, bad_ltp=()):
+                 rate_limit_every=0, mcx=True, zero_candles=False, extra_stocks=0, extra_fno=0, bad_ltp=(),
+                 intraday=False, no_option_history=()):
         self.today = today or datetime.now(IST)
         self.forbid_market_data = forbid_market_data
         self.forbid_chain = forbid_chain
@@ -73,6 +74,8 @@ class MockGroww:
         self.mcx = mcx
         self.zero_candles = zero_candles   # Groww-style placeholder candles with 0 prices for stocks
         self.bad_ltp = set(bad_ltp)        # symbols whose LTP request Groww rejects (400)
+        self.intraday = intraday           # past 5-minute candles for underlyings and option contracts (backtests)
+        self.no_option_history = set(no_option_history)   # underlyings whose option candles Groww doesn't have
         self.calls = {"hist": 0, "chain": 0, "ltp": 0}
         # like the real market: NSE trading days only (no weekends or holidays), ending with the latest session
         # that has opened (so a build just after midnight does not see a candle for a session still to come)
@@ -204,10 +207,15 @@ class MockGroww:
             key = parts[1]
         if key not in self.series:
             raise NotFound("not found")
-        df = self.series[key]
         st, en = (pd.Timestamp(x).tz_localize(IST) for x in (start_time, end_time))
-        if candle_interval != "1day":   # intraday backfill: a few 5-min candles for today
-            return {"candles": []}
+        if candle_interval != "1day":
+            if not (self.intraday and candle_interval == "5minute"):
+                return {"candles": []}  # intraday backfill: nothing (the collector builds today from ticks)
+            if segment == "FNO" and groww_symbol.endswith(("CE", "PE")):
+                return {"candles": self._option_5m(groww_symbol, st, en)}
+            return {"candles": [[t.strftime("%Y-%m-%d %H:%M:%S"), o, h, l, c, v, None]
+                                for t, o, h, l, c, v in self._underlying_5m(key, st, en)]}
+        df = self.series[key]
         d = df[(df["time"] >= st.normalize()) & (df["time"] <= en)]
         fut = groww_symbol.endswith("FUT")
         if d.empty:
@@ -221,6 +229,102 @@ class MockGroww:
         return {"candles": [[int(r.time.timestamp()), r.open * (1.003 if fut else 1), r.high, r.low,
                              r.close * (1.003 if fut else 1), r.volume] + ([r.oi] if (fut or segment != "CASH") else [])
                             for r in d.itertuples()]}
+
+    # ---- backtesting data: past 5-minute candles, expiries and contracts (expired ones too) ----------------
+    def _day_path(self, key: str, day) -> list | None:
+        """75 five-minute candles for one past session, from that day's open to its close (deterministic)."""
+        import zlib
+        cache = self.__dict__.setdefault("_paths", {})
+        if (key, day) in cache:
+            return cache[(key, day)]
+        df = self.series[key]
+        row = df[df["time"].dt.date == day]
+        if row.empty:
+            cache[(key, day)] = None
+            return None
+        o, c = float(row["open"].iloc[0]), float(row["close"].iloc[0])
+        rng = np.random.default_rng(zlib.crc32(f"{key}{day}".encode()))
+        n = 75
+        sig = abs(c) * (0.009 if key in INDICES else 0.014) / np.sqrt(n)
+        steps = rng.normal(0, sig, n)
+        if rng.random() < 0.35:                     # some trending days, so breakouts happen
+            steps[6:] += rng.choice([-1, 1]) * sig * 0.6
+        path = o + np.cumsum(steps)
+        path += np.linspace(0, 1, n) * (c - path[-1])  # end at the day's close
+        t0 = pd.Timestamp(day).tz_localize(IST) + pd.Timedelta(hours=9, minutes=15)
+        out, prev = [], o
+        for i, px in enumerate(path):
+            hi = max(prev, px) + abs(rng.normal(0, sig * 0.4))
+            lo = min(prev, px) - abs(rng.normal(0, sig * 0.4))
+            out.append((t0 + pd.Timedelta(minutes=5 * i), prev, hi, lo, float(px), 1000.0))
+            prev = float(px)
+        cache[(key, day)] = out
+        return out
+
+    def _underlying_5m(self, key, st, en) -> list:
+        rows = []
+        for d in sorted({t.date() for t in self.series[key]["time"] if st.normalize() <= t <= en + pd.Timedelta(days=1)}):
+            for r in self._day_path(key, d) or []:
+                if st <= r[0] <= en:
+                    rows.append(r)
+        return rows
+
+    @staticmethod
+    def _bs(spot, strike, years, vol, call) -> float:
+        from math import erf, exp, log, sqrt
+        if years <= 0:
+            return max(0.05, (spot - strike) if call else (strike - spot))
+        d1 = (log(spot / strike) + 0.5 * vol * vol * years) / (vol * sqrt(years))
+        d2 = d1 - vol * sqrt(years)
+        N = lambda x: 0.5 * (1 + erf(x / sqrt(2)))  # noqa: E731
+        v = spot * N(d1) - strike * N(d2) if call else strike * N(-d2) - spot * N(-d1)
+        return max(0.05, round(v, 2))
+
+    def _option_5m(self, gsym, st, en) -> list:
+        p = gsym.split("-")
+        under, strike, side = "-".join(p[1:-3]), float(p[-2]), p[-1]
+        if under in self.no_option_history or under not in self.series:
+            return []
+        exp = datetime.strptime(p[-3], "%d%b%y").date()
+        vol = 0.14 if under in INDICES else 0.30
+        exp_t = pd.Timestamp(exp).tz_localize(IST) + pd.Timedelta(hours=15, minutes=30)
+        rows = []
+        for t, o, h, l, c, _v in self._underlying_5m(under, st, en):
+            yrs = lambda x: max(0.0, (exp_t - x).total_seconds()) / (365 * 86400)  # noqa: E731
+            px = [self._bs(x, strike, yrs(t + pd.Timedelta(minutes=5)), vol, side == "CE") for x in (o, h, l, c)]
+            rows.append([t.strftime("%Y-%m-%d %H:%M:%S"), px[0], max(px), min(px), px[3], 500, 100000])
+        return rows
+
+    def get_expiries(self, exchange, underlying_symbol, year=None, month=None, timeout=None):
+        """Index options expire every Tuesday, stock options on the last Tuesday of the month (NSE since 2025)."""
+        self._guard("hist")
+        y = year or self.today.year
+        days = pd.date_range(f"{y}-{month or 1:02d}-01", periods=(31 if month else 366), freq="D")
+        tue = [d.date() for d in days if d.weekday() == 1 and d.year == y and (not month or d.month == month)]
+        if underlying_symbol not in INDICES:
+            last = {}
+            for d in tue:
+                last[(d.year, d.month)] = d
+            tue = sorted(last.values())
+        return {"expiries": [d.isoformat() for d in tue]}
+
+    def get_contracts(self, exchange, underlying_symbol, expiry_date, timeout=None):
+        self._guard("hist")
+        key = underlying_symbol
+        if key not in self.series:
+            return {"contracts": []}
+        exp = date.fromisoformat(expiry_date)
+        px = self.series[key]
+        life = px[(px["time"].dt.date <= exp) & (px["time"].dt.date >= exp - timedelta(days=100))]
+        life = life if not life.empty else px.tail(60)
+        lo, hi = float(life["low"].min()) * 0.95, float(life["high"].max()) * 1.05   # every strike it ever had
+        spot = float(life["close"].iloc[-1])
+        step = 100 if spot > 20000 else (50 if spot > 5000 else max(1, round(spot * 0.01)))
+        tag = f"{exp.day:02d}{exp.strftime('%b')}{exp.strftime('%y')}"
+        fmt = lambda x: str(int(x)) if float(x).is_integer() else str(x)  # noqa: E731
+        ks = np.arange(np.floor(lo / step) * step, hi + step, step)
+        out = [f"{exchange}-{key}-{tag}-{fmt(k)}-{s}" for k in ks for s in ("CE", "PE")]
+        return {"contracts": out}
 
     def get_option_chain(self, exchange, underlying, expiry_date, timeout=None):
         self._guard("chain")

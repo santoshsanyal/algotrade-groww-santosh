@@ -161,6 +161,15 @@ class Store:
             self.conn.execute("INSERT INTO plan_meta VALUES (?,?)", (plan_date, built_at))
             self.conn.commit()
 
+    def save_tables(self, tables: dict) -> None:
+        """Replace whole tables (results that are rebuilt each run)."""
+        with self.lock:
+            for name, df in tables.items():
+                self.conn.execute(f"DROP TABLE IF EXISTS {name}")
+                if df is not None and not df.empty:
+                    df.to_sql(name, self.conn, index=False)
+            self.conn.commit()
+
     def plan_table(self, name: str) -> pd.DataFrame:
         try:
             return self.query(f"SELECT * FROM {name}")

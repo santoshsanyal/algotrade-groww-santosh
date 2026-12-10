@@ -27,9 +27,11 @@ def demo_session(now):
     return now.replace(year=d.year, month=d.month, day=d.day, hour=15, minute=0, second=0, microsecond=0)
 
 
-def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int = 0, extra_fno: int = 0):
+def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int = 0, extra_fno: int = 0,
+          alert_test: bool = False):
     """Returns the demo's 'now' (see demo_session). extras=True switches on ETFs, SME, BSE indices and MCX;
-    extra_stocks/extra_fno add a generated market of that size (stress tests)."""
+    extra_stocks/extra_fno add a generated market of that size (stress tests); alert_test=True also tests the
+    live alerts on 40 past days (Track record tab)."""
     import os
 
     os.environ["ALGOTRADE_HOME"] = str(home)
@@ -87,6 +89,9 @@ def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int
         f"{now:%Y-%m-%d} 09:14:05,002 INFO Live price feed connected: 3 indices and 10 stocks.\n"
         f"{now:%Y-%m-%d} 09:20:05,002 INFO Live prices: 4210 updates for 13 symbols in the last 5 minutes.\n"
         f"{now:%Y-%m-%d} 09:31:00,410 INFO Option chains refreshed (round 12): 13 symbols in 4 s.\n")
+    if alert_test:
+        from algotrade import backtest_alerts
+        backtest_alerts.run(MockGroww(intraday=True), store, cfg, RateLimiter(10**6, 10**7), days=40, stocks=6)
     return now
 
 
@@ -99,6 +104,7 @@ if __name__ == "__main__":
     ap.add_argument("--stocks", type=int, default=0, help="add a generated market of this many stocks")
     ap.add_argument("--fno", type=int, default=0, help="how many of the generated stocks have options")
     ap.add_argument("--full", action="store_true", help="full-length track record (slower)")
+    ap.add_argument("--alert-test", action="store_true", help="also test the live alerts on 40 past days")
     a = ap.parse_args()
     print("demo ready, session at", build(Path(a.home), fast=not a.full, extras=a.extras, extra_stocks=a.stocks,
-                                         extra_fno=a.fno))
+                                         extra_fno=a.fno, alert_test=a.alert_test))

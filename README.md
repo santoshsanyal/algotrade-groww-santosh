@@ -72,7 +72,14 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
 - **Click any card** for the full breakdown: step-by-step plan, interactive candlestick chart (EMA 20/50, volume,
   entry / stop / target / support / resistance lines, today's 1-minute chart), why it's recommended and what could
   go wrong, open interest by strike, futures buildup, the lower-cost spread alternative, and every indicator.
-- **🛢 Commodities**, **🧪 Track record**, **📜 Logs** (filter by level, source, search), **🩺 Health check**.
+- **🧪 Track record**: **⚡ live alerts tested on past data**. One click replays the exact live alert rules on
+  past 5-minute candles (every NSE index with options plus the most-traded F&O stocks, 60 days by default) and
+  prices every alert with the real option's past premiums from Groww's backtesting data, expired contracts
+  included. You get win rate, average R and ₹ after slippage, brokerage and taxes, the running total, and which
+  levels, times, calls/puts and symbols did best, plus every past alert. It runs in the background (roughly 10–20
+  minutes for 60 days), pauses while the plan builds, and uses a quarter of the rate limit during market hours.
+  Below it, the next-day plan's setups tested the same way. (`python -m algotrade.backtest_alerts --days 60`)
+- **🛢 Commodities**, **📜 Logs** (filter by level, source, search), **🩺 Health check**.
 - **⚙ Settings**: capital and risk per trade (quantities update immediately; the collector restarts by itself),
   and what the plan covers (ETFs, SME, BSE indices, MCX).
 
@@ -100,6 +107,7 @@ API doesn't support MCX trading).
 | `algotrade/live.py` | Collector: feed + polling fallback, breakout alerts, option-chain polling, plan scheduler |
 | `algotrade/prep.py` | Next-day plan for F&O, shares, ETFs and commodities |
 | `algotrade/analysis.py`, `mood.py`, `backtest_daily.py` | Analysis engine, market mood, track record |
+| `algotrade/backtest_alerts.py` | Live alert rules replayed on past 5-minute candles and option prices |
 | `algotrade/breakout.py`, `risk.py` | Breakout detector, trade cards, sizing |
 | `algotrade/health.py` | Health check of every Groww feature the tool uses |
 | `algotrade/auth.py`, `instruments.py`, `optionchain.py`, `candles.py`, `indicators.py` | Groww login, universe, data helpers |

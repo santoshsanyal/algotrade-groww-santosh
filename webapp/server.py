@@ -240,6 +240,48 @@ def build_plan():
     return {"started": True, "pid": p.pid}
 
 
+# ---- live alerts tested on past data -----------------------------------------------------------
+@app.get("/api/alert-test")
+def alert_test(limit: int = 3000):
+    from algotrade import backtest_alerts as bt
+
+    c = cfg()
+    s = store()
+    st = bt.read_status(config.ROOT)
+    tr = s.plan_table("alert_test_trades")
+    meta_t = s.plan_table("alert_test_meta")
+    meta = json.loads(meta_t["json"].iloc[0]) if not meta_t.empty else None
+    trades = bt.with_rupees(tr, c) if not tr.empty else tr
+    if not trades.empty:
+        trades = trades.sort_values("time", ascending=False).head(max(1, min(limit, 5000)))
+    return fast_json({"status": st, "meta": meta, "summary": bt.summarise(tr, c), "trades": records(trades),
+                      "trades_total": int(len(tr)),
+                      "settings": bt.settings(c), "plan_running": prep_status().get("running", False)})
+
+
+class AlertTestRun(BaseModel):
+    days: int = Field(60, ge=5, le=250)
+    stocks: int = Field(20, ge=0, le=250)
+
+
+@app.post("/api/alert-test/run")
+def alert_test_run(r: Optional[AlertTestRun] = None):
+    from algotrade import backtest_alerts as bt
+
+    r = r or AlertTestRun()
+    if bt.read_status(config.ROOT).get("running"):
+        return {"started": False, "message": "The test is already running."}
+    d = data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "alert_test.log", "w") as out:
+        p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.backtest_alerts", "--days", str(r.days),
+                              "--stocks", str(r.stocks)], cwd=str(config.CODE), stdout=out, stderr=subprocess.STDOUT,
+                             start_new_session=True)
+    (d / bt.STATUS_FILE).write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": p.pid,
+                                                "updated": now_ist().isoformat()}))
+    return {"started": True, "pid": p.pid}
+
+
 # ---- one symbol (drill-down) ------------------------------------------------------------------
 @app.get("/api/symbol/{sym}")
 def symbol(sym: str):
@@ -346,7 +388,8 @@ def live():
 # ---- logs --------------------------------------------------------------------------------------
 @app.get("/api/logs")
 def logs(limit: int = 400):
-    df = logview.load({"Collector": backend.LOG, "Plan builder": data_dir() / "prep.log"})
+    df = logview.load({"Collector": backend.LOG, "Plan builder": data_dir() / "prep.log",
+                       "Alert test": data_dir() / "alert_test.log"})
     return {"rows": records(df.head(max(1, min(limit, 3000))))}
 
 

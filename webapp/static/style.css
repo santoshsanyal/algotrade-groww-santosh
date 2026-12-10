@@ -217,3 +217,9 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 .modal label.switch input { width: 16px; min-width: 0; height: 16px; padding: 0; margin: 2px 0 0; accent-color: var(--blue); flex: none; }
 .amber { color: var(--amber); }
 .toast .btn { margin-left: 8px; }
+
+/* track record: live alerts on past data */
+.grid2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-bottom: 12px; }
+@media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
+.panel.warn { border-color: rgba(245, 165, 36, .45); background: rgba(245, 165, 36, .06); }
+#view-track select { margin-left: 4px; }

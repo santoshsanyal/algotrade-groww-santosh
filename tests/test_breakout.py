@@ -99,3 +99,75 @@ def test_candle_builder_ignores_late_ticks():
     b.add(t + timedelta(minutes=5), 101)                    # closes the 09:15 candle
     assert b.add(t + timedelta(minutes=2), 50) is None      # a late tick for the closed candle
     assert b.done[0].low == 100 and b.current.low == 101
+
+
+def _reference_check(det, candles):
+    """The original pandas implementation of BreakoutDetector.check, kept to prove the fast one is identical."""
+    from algotrade import indicators as ind
+    from algotrade.breakout import Breakout, ist_times
+    p = det.params
+    if len(candles) < 3:
+        return []
+    df = candles.reset_index(drop=True)
+    t = ist_times(df["time"])
+    df = df.assign(time=t)
+    last_t = t.iloc[-1]
+    if not (p.first_signal_after <= (last_t + pd.Timedelta(minutes=5)).time() <= p.no_signal_after):
+        return []
+    today = df[t.dt.date == last_t.date()]
+    a = float(ind.atr(df, p.atr_period).iloc[-1])
+    if not a or pd.isna(a):
+        return []
+    c, prev_c = float(df["close"].iloc[-1]), float(df["close"].iloc[-2])
+    buf = p.buffer_atr * a
+    out = []
+
+    def up(kind, level):
+        if level is not None and c > level + buf and prev_c <= level + buf and det._once(last_t.date(), kind, "UP"):
+            out.append(Breakout(last_t.to_pydatetime(), det.underlying, "UP", kind, level, c, a, level - p.stop_atr * a))
+
+    def down(kind, level):
+        if level is not None and c < level - buf and prev_c >= level - buf and det._once(last_t.date(), kind, "DOWN"):
+            out.append(Breakout(last_t.to_pydatetime(), det.underlying, "DOWN", kind, level, c, a, level + p.stop_atr * a))
+    first = today["time"].min()
+    orb = ind.opening_range(today, p.orb_minutes) if first.time() <= p.session_open else None
+    if orb:
+        up("ORB", orb[0])
+        down("ORB", orb[1])
+    up("PDH", det.prev_day_high)
+    down("PDL", det.prev_day_low)
+    hist = today.iloc[:-1].tail(p.range_bars)
+    if len(hist) == p.range_bars:
+        hi, lo = float(hist["high"].max()), float(hist["low"].min())
+        if hi - lo <= p.range_max_atr * a:
+            up("RANGE", hi)
+            down("RANGE", lo)
+    return out
+
+
+def test_fast_check_matches_the_original_exactly():
+    import sys
+    from pathlib import Path
+
+    import pytest
+    sys.path.insert(0, str(Path(__file__).parent))
+    from mockgroww import MockGroww
+    g = MockGroww(intraday=True)
+    n = 0
+    for sym in ("NIFTY", "RELIANCE", "MRF"):
+        days = sorted({t.date() for t in g.series[sym]["time"]})[-12:]
+        for prev, d in zip(days, days[1:]):
+            cols = ["time", "open", "high", "low", "close", "volume"]
+            day, pv = (pd.DataFrame(g._day_path(sym, x), columns=cols) for x in (d, prev))
+            for start in (0, 9):                                       # also a late start (no opening range)
+                part = day.iloc[start:].reset_index(drop=True)
+                fast = BreakoutDetector(sym, prev_day_high=pv["high"].max(), prev_day_low=pv["low"].min())
+                ref = BreakoutDetector(sym, prev_day_high=pv["high"].max(), prev_day_low=pv["low"].min())
+                for i in range(1, len(part) + 1):
+                    a, b = fast.check(part.iloc[:i]), _reference_check(ref, part.iloc[:i])
+                    assert [(x.time, x.kind, x.direction) for x in a] == [(x.time, x.kind, x.direction) for x in b]
+                    for x, y in zip(a, b):
+                        assert (x.level, x.close, x.atr, x.stop_underlying) == pytest.approx(
+                            (y.level, y.close, y.atr, y.stop_underlying), rel=1e-9)
+                    n += len(a)
+    assert n > 15

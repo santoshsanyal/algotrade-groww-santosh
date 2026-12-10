@@ -12,6 +12,7 @@ Each level fires at most once per day per direction.
 """
 from __future__ import annotations
 
+import math
 from dataclasses import asdict, dataclass, field
 from datetime import date, datetime, time
 
@@ -73,49 +74,68 @@ class BreakoutDetector:
 
     def check(self, candles: pd.DataFrame) -> list[Breakout]:
         """candles: closed 5-min candles with columns time, open, high, low, close (oldest first)."""
-        p = self.params
         if len(candles) < 3:
             return []
         df = candles.reset_index(drop=True)
-        t = ist_times(df["time"])
-        df = df.assign(time=t)
-        last_t = t.iloc[-1]
+        times = pd.DatetimeIndex(ist_times(df["time"]))
+        return self.check_arrays(times, df["high"].to_numpy(float), df["low"].to_numpy(float),
+                                 df["close"].to_numpy(float))
+
+    def check_arrays(self, times: pd.DatetimeIndex, high, low, close) -> list[Breakout]:
+        """The same check on plain arrays (IST times, oldest first). Fast enough to replay months of past days."""
+        p = self.params
+        n = len(times)
+        if n < 3:
+            return []
+        last_t = times[-1]
         bar_close_time = (last_t + pd.Timedelta(minutes=5)).time()
         if not (p.first_signal_after <= bar_close_time <= p.no_signal_after):
             return []
-        today = df[t.dt.date == last_t.date()]
-        a = float(ind.atr(df, p.atr_period).iloc[-1])
-        if not a or pd.isna(a):
+        a = _last_atr(high, low, close, p.atr_period)
+        if not a or math.isnan(a):
             return []
-        c, prev_c = float(df["close"].iloc[-1]), float(df["close"].iloc[-2])
+        k0 = int(times.searchsorted(last_t.normalize()))       # first candle of the latest day
+        c, prev_c = float(close[-1]), float(close[-2])
         buf = p.buffer_atr * a
+        d = last_t.date()
         out: list[Breakout] = []
 
         def up(kind, level):
-            if level is not None and c > level + buf and prev_c <= level + buf and self._once(last_t.date(), kind, "UP"):
+            if level is not None and c > level + buf and prev_c <= level + buf and self._once(d, kind, "UP"):
                 out.append(Breakout(last_t.to_pydatetime(), self.underlying, "UP", kind, level, c, a, level - p.stop_atr * a))
 
         def down(kind, level):
-            if level is not None and c < level - buf and prev_c >= level - buf and self._once(last_t.date(), kind, "DOWN"):
+            if level is not None and c < level - buf and prev_c >= level - buf and self._once(d, kind, "DOWN"):
                 out.append(Breakout(last_t.to_pydatetime(), self.underlying, "DOWN", kind, level, c, a, level + p.stop_atr * a))
 
         # the opening range needs the day's first candles (09:15 onwards); without them it would be the range of
         # whatever came first after a late start, so it is skipped
-        first = today["time"].min()
-        orb = ind.opening_range(today, p.orb_minutes) if first.time() <= p.session_open else None
-        if orb:
-            up("ORB", orb[0])
-            down("ORB", orb[1])
+        first = times[k0]
+        if first.time() <= p.session_open:
+            m = times[k0:] < first + pd.Timedelta(minutes=p.orb_minutes)
+            up("ORB", float(high[k0:][m].max()))
+            down("ORB", float(low[k0:][m].min()))
         up("PDH", self.prev_day_high)
         down("PDL", self.prev_day_low)
 
-        hist = today.iloc[:-1].tail(p.range_bars)
-        if len(hist) == p.range_bars:
-            hi, lo = float(hist["high"].max()), float(hist["low"].min())
+        lo_i = max(k0, n - 1 - p.range_bars)
+        if n - 1 - lo_i == p.range_bars:                     # the hour before this candle, all from today
+            hi, lo = float(high[lo_i:n - 1].max()), float(low[lo_i:n - 1].min())
             if hi - lo <= p.range_max_atr * a:
                 up("RANGE", hi)
                 down("RANGE", lo)
         return out
+
+
+def _last_atr(high, low, close, n: int) -> float:
+    """Latest ATR (Wilder smoothing, the same as indicators.atr: ewm alpha=1/n, adjust=False)."""
+    alpha = 1.0 / n
+    a = float(high[0] - low[0])
+    for i in range(1, len(close)):
+        pc = close[i - 1]
+        tr = max(high[i] - low[i], abs(high[i] - pc), abs(low[i] - pc))
+        a += alpha * (tr - a)
+    return a
 
 
 @dataclass

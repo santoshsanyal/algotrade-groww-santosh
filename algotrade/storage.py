@@ -100,8 +100,14 @@ class Store:
     PLAN_TABLES = ("plan_fno", "plan_shares", "plan_track")
 
     def save_plan(self, plan_date: str, built_at: str, fno: pd.DataFrame, shares: pd.DataFrame,
-                  track: pd.DataFrame | None = None) -> None:
+                  track: pd.DataFrame | None = None, mood: dict | None = None) -> None:
+        import json
+
         with self.lock:
+            self.conn.execute("CREATE TABLE IF NOT EXISTS plan_mood (json TEXT)")
+            self.conn.execute("DELETE FROM plan_mood")
+            if mood:
+                self.conn.execute("INSERT INTO plan_mood VALUES (?)", (json.dumps(mood),))
             for name, df in zip(self.PLAN_TABLES, (fno, shares, track if track is not None else pd.DataFrame())):
                 self.conn.execute(f"DROP TABLE IF EXISTS {name}")
                 if not df.empty:
@@ -109,6 +115,15 @@ class Store:
             self.conn.execute("DELETE FROM plan_meta")
             self.conn.execute("INSERT INTO plan_meta VALUES (?,?)", (plan_date, built_at))
             self.conn.commit()
+
+    def latest_mood(self) -> dict:
+        import json
+
+        try:
+            r = self.query("SELECT json FROM plan_mood")
+            return json.loads(r["json"].iloc[0]) if not r.empty else {}
+        except Exception:
+            return {}
 
     def latest_plan(self) -> tuple:
         """(plan_date, built_at, fno, shares, track)."""

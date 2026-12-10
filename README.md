@@ -45,6 +45,17 @@ one-lot cost, and a defined-risk debit spread when a single option doesn't fit.
 Dashboard sub-tabs: ⭐ Top picks · 📊 F&O options · 🏦 Shares · 🧪 Track record (backtest of the same setups
 on recent history: trigger rate, win rate, average R) · 🔍 Deep-dive chart for any symbol.
 
+**Indicators used** (daily chart, plus weekly for trend):
+- Trend: EMA 20/50/200, weekly trend, ADX(14), Supertrend(10,3), Donchian 20-day breakout, MACD direction
+- Momentum: RSI(14), MACD histogram, Stochastic(14,3), 20/60-day rate of change vs NIFTY (relative strength)
+- Volatility: ATR(14), Bollinger band width (squeeze) and %B, NR7, inside day, India VIX (market mood)
+- Volume: volume vs 20-day average, OBV, up/down-day volume (accumulation), Chaikin Money Flow(20),
+  Money Flow Index(14), 20-day VWAP; for F&O: open interest, PCR, IV
+
+**Market mood** (0 Extreme Fear … 100 Extreme Greed): NIFTY vs its 50-day and long-term averages, NIFTY 20-day
+momentum, India VIX percentile, NIFTY PCR, advances vs declines, % of stocks above their 50-day and long-term
+averages, new highs vs new lows. Shown as a gauge on the Next-day plan tab; it tilts every setup's score by up to ±5.
+
 Not available from Groww's API, so not used: delivery %, sector classification, FII/DII data.
 First run downloads ~1 year of daily data and can take 10–15 minutes; later runs use a local cache.
 
@@ -88,6 +99,7 @@ pytest -q                          # unit tests
 | `algotrade/candles.py`, `indicators.py` | Candle builder, EMA/RSI/ATR/VWAP/Supertrend/opening range |
 | `algotrade/breakout.py` | Breakout detector (ORB, PDH/PDL, range) and trade-card builder |
 | `algotrade/analysis.py` | Daily/weekly analysis engine and combined score |
+| `algotrade/mood.py` | Market mood gauge |
 | `algotrade/backtest_daily.py` | Track record of next-day setups |
 | `algotrade/prep.py` | Next-day plan for F&O and all liquid shares |
 | `algotrade/risk.py` | Lot sizing from stop distance, daily loss / trade-count guard |

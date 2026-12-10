@@ -184,7 +184,7 @@ def test_classify_and_retry():
         if len(calls) < 3:
             raise RL("too many")
         return "ok"
-    assert with_retry(flaky, sleep=slept.append) == "ok" and len(slept) == 2 and slept[1] > slept[0]
+    assert with_retry(flaky, base_sleep=1, sleep=slept.append) == "ok" and len(slept) == 2 and slept[1] > slept[0]
     with pytest.raises(Exception):
         with_retry(lambda: (_ for _ in ()).throw(type("E", (Exception,), {"code": "404"})("nf")), sleep=slept.append)
 

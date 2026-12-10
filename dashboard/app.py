@@ -181,6 +181,7 @@ def render_plan():
             st.code("\n".join(lines[-20:]), language=None, wrap_lines=True)
     if not pdate:
         return
+    render_mood(store.latest_mood())
     sub = st.tabs(["⭐ Top picks", "📊 F&O options", "🏦 Shares", "🧪 Track record", "🔍 Deep-dive"])
     with sub[0]:
         render_top(fno, shares, track)
@@ -192,6 +193,31 @@ def render_plan():
         render_track(track)
     with sub[4]:
         render_deep(fno, shares)
+
+
+def render_mood(m: dict):
+    if not m or m.get("value") is None:
+        return
+    v = m["value"]
+    c1, c2 = st.columns([1, 2])
+    with c1:
+        fig = go.Figure(go.Indicator(
+            mode="gauge+number", value=v, number={"suffix": "/100"},
+            title={"text": f"Market mood: {m['zone']}"},
+            gauge={"axis": {"range": [0, 100]}, "bar": {"color": "#e5e7eb", "thickness": 0.25},
+                   "steps": [{"range": [0, 25], "color": "#b91c1c"}, {"range": [25, 45], "color": "#f97316"},
+                             {"range": [45, 55], "color": "#a3a3a3"}, {"range": [55, 75], "color": "#84cc16"},
+                             {"range": [75, 100], "color": "#15803d"}]}))
+        fig.update_layout(height=260, margin=dict(l=20, r=20, t=50, b=10))
+        st.plotly_chart(fig)
+    with c2:
+        st.markdown(f"**What it means for tomorrow:** {m.get('advice', '')}")
+        st.caption("0–25 Extreme Fear · 25–45 Fear · 45–55 Neutral · 55–75 Greed · 75–100 Extreme Greed. "
+                   "Scores of all setups are tilted up to ±5 points in the market's direction.")
+        comp = pd.DataFrame(m.get("components", []))
+        if not comp.empty:
+            comp = comp.rename(columns={"component": "Reading", "reading": "0 fear … 100 greed", "detail": "Detail"})
+            st.dataframe(comp, width="stretch", hide_index=True)
 
 
 def _reasons(text):

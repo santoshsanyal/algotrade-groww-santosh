@@ -355,6 +355,9 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
 
         targets = [(r.underlying, r.groww_symbol, True) for r in fno.itertuples(index=False)]
         targets += [(r.symbol, r.groww_symbol, False) for r in shares.itertuples(index=False) if r.symbol not in fno_syms]
+        vix_row = inst[(inst["exchange"] == ex) & (inst["segment"] == "CASH") &
+                       inst["trading_symbol"].astype(str).str.replace(" ", "").str.upper().isin(["INDIAVIX"])]
+        vix_gsym = vix_row["groww_symbol"].iloc[0] if not vix_row.empty else f"{ex}-INDIAVIX"
         total = len(targets)
         log.info("Downloading daily candles for %d symbols (first run takes longer; later runs use the cache) ...", total)
         daily, failed = {}, {}   # failed: sym -> (kind, target)
@@ -383,6 +386,13 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
             if i % 25 == 0 or i == total:
                 _status("running", f"Downloading daily data ({i}/{total}, {len(failed)} to retry)", i, total)
                 log.info("Daily data %d/%d (%d not downloaded yet)", i, total, len(failed))
+
+        try:  # India VIX is optional (used only for the market mood)
+            vix = fetch_daily(groww, store, "INDIAVIX", vix_gsym, now, limiter, True, ex)
+        except Exception as e:
+            vix = store.load_daily("INDIAVIX")
+            log.info("India VIX data not available from Groww (%s); the market mood uses the other readings.",
+                     PLAIN[classify_error(e)])
 
         retry = [v[1] for v in failed.values() if v[0] in RETRYABLE]
         if retry:
@@ -451,6 +461,22 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
             log.warning("%d symbols skipped during analysis because of bad or missing data: %s",
                         len(skipped_analysis), ", ".join(skipped_analysis[:10]))
 
+        from .mood import advice, market_mood, tilt
+
+        nifty_pcr = None
+        if not cs.empty and (cs.underlying == "NIFTY").any():
+            nifty_pcr = cs[cs.underlying == "NIFTY"]["pcr"].dropna().iloc[-1] if cs[cs.underlying == "NIFTY"]["pcr"].notna().any() else None
+        mood = market_mood(daily.get("NIFTY"), vix if vix is not None and not vix.empty else None, nifty_pcr,
+                           {k: v for k, v in analysed.items() if k not in INDEX_NAMES})
+        tl = tilt(mood["value"])
+        log.info("Market mood: %s (%s).", mood["value"], mood["zone"])
+        if tl:
+            # scores are signed (+ bullish, − bearish): adding the tilt favours trades with the market's direction
+            note = f"\n{'+' if tl > 0 else '−'} market mood is {mood['zone']} ({mood['value']:.0f}/100)"
+            for r in fno_rows + share_rows:
+                r["score"] = round(r["score"] + tl, 1)
+                r["reasons"] += note
+
         _status("running", "Measuring the setups' track record on past data ...", total, total)
         liquid = sorted((s for s in analysed if s not in INDEX_NAMES),
                         key=lambda s: -(analysed[s].get("turnover_cr") or 0))[: cfg["shares"]["backtest_symbols"]]
@@ -469,7 +495,9 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         sh_df = pd.DataFrame(share_rows)
         if not sh_df.empty:
             sh_df = sh_df.reindex(sh_df["score"].abs().sort_values(ascending=False).index).reset_index(drop=True)
-        store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track)
+        store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track,
+                        mood={"value": mood["value"], "zone": mood["zone"], "advice": advice(mood["value"]),
+                              "components": mood["components"]})
         msg = (f"Plan for {pdate} ready: {len(fno_df)} F&O underlyings analysed, {len(sh_df)} share setups, "
                f"track record from {len(trades)} past setups")
         if errors:

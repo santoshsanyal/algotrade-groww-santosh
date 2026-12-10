@@ -44,6 +44,39 @@ def obv(df: pd.DataFrame) -> pd.Series:
     return (sign * df["volume"].fillna(0)).cumsum()
 
 
+def stochastic(df: pd.DataFrame, n: int = 14, d: int = 3) -> tuple[pd.Series, pd.Series]:
+    ll, hh = df["low"].rolling(n).min(), df["high"].rolling(n).max()
+    k = 100 * (df["close"] - ll) / (hh - ll).replace(0, np.nan)
+    k = k.rolling(d).mean()
+    return k, k.rolling(d).mean()
+
+
+def percent_b(close: pd.Series, n: int = 20) -> pd.Series:
+    ma, sd = close.rolling(n).mean(), close.rolling(n).std()
+    return (close - (ma - 2 * sd)) / (4 * sd).replace(0, np.nan)
+
+
+def mfi(df: pd.DataFrame, n: int = 14) -> pd.Series:
+    tp = (df["high"] + df["low"] + df["close"]) / 3
+    flow = tp * df["volume"].fillna(0)
+    up = flow.where(tp > tp.shift(), 0.0).rolling(n).sum()
+    dn = flow.where(tp < tp.shift(), 0.0).rolling(n).sum()
+    return 100 - 100 / (1 + up / dn.replace(0, np.nan))
+
+
+def cmf(df: pd.DataFrame, n: int = 20) -> pd.Series:
+    rng = (df["high"] - df["low"]).replace(0, np.nan)
+    mfm = ((df["close"] - df["low"]) - (df["high"] - df["close"])) / rng
+    v = df["volume"].fillna(0)
+    return (mfm * v).rolling(n).sum() / v.rolling(n).sum().replace(0, np.nan)
+
+
+def rolling_vwap(df: pd.DataFrame, n: int = 20) -> pd.Series:
+    tp = (df["high"] + df["low"] + df["close"]) / 3
+    v = df["volume"].fillna(0)
+    return (tp * v).rolling(n).sum() / v.rolling(n).sum().replace(0, np.nan)
+
+
 def weekly(df: pd.DataFrame) -> pd.DataFrame:
     w = df.set_index(pd.to_datetime(df["time"])).resample("W-FRI").agg(
         {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
@@ -166,6 +199,20 @@ def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
         rs20 = r20 - float(b.iloc[-1] / b.iloc[-21] - 1) * 100 if r20 is not None else None
         rs60 = r60 - float(b.iloc[-1] / b.iloc[-61] - 1) * 100 if r60 is not None else None
 
+    st_df = ind.supertrend(df, 10, 3.0)
+    st_trend = int(st_df["trend"].iloc[-1])
+    st_flip = bool(st_df["trend"].iloc[-1] != st_df["trend"].iloc[-2])
+    k, dline = stochastic(df)
+    stoch_k, stoch_d = float(k.iloc[-1]), float(dline.iloc[-1])
+    stoch_cross_up = bool(k.iloc[-2] < dline.iloc[-2] and k.iloc[-1] > dline.iloc[-1])
+    stoch_cross_dn = bool(k.iloc[-2] > dline.iloc[-2] and k.iloc[-1] < dline.iloc[-1])
+    pb = float(percent_b(close).iloc[-1])
+    don_hi = float(df["high"].iloc[-21:-1].max())
+    don_lo = float(df["low"].iloc[-21:-1].min())
+    has_vol = vol.notna().sum() > 30 and vol.fillna(0).sum() > 0
+    mfi_v = float(mfi(df).iloc[-1]) if has_vol else None
+    cmf_v = float(cmf(df).iloc[-1]) if has_vol else None
+    vwap20 = float(rolling_vwap(df).iloc[-1]) if has_vol else None
     sr = support_resistance(df, a)
     pats = candle_patterns(df)
     last, prev = df.iloc[-1], df.iloc[-2]
@@ -209,6 +256,34 @@ def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
             add(10, f"outperforming NIFTY ({rs20:+.1f}% vs index over 20 days)")
         elif rs20 < -3 and (rs60 or 0) < 0:
             add(-10, f"underperforming NIFTY ({rs20:+.1f}% vs index over 20 days)")
+    if st_trend == 1:
+        add(5, "Supertrend is bullish" + (" (just turned up)" if st_flip else ""))
+    else:
+        add(-5, "Supertrend is bearish" + (" (just turned down)" if st_flip else ""))
+    if stoch_cross_up and stoch_k < 30:
+        add(4, f"Stochastic turned up from oversold ({stoch_k:.0f})")
+    elif stoch_cross_dn and stoch_k > 70:
+        add(-4, f"Stochastic turned down from overbought ({stoch_k:.0f})")
+    if c > don_hi:
+        add(5, "closed above its 20-day high (Donchian breakout)")
+    elif c < don_lo:
+        add(-5, "closed below its 20-day low (Donchian breakdown)")
+    if pb > 1:
+        reasons.append(f"• closed above the upper Bollinger band (%B {pb:.2f}): strong but stretched")
+    elif pb < 0:
+        reasons.append(f"• closed below the lower Bollinger band (%B {pb:.2f}): weak but stretched")
+    if cmf_v is not None:
+        if cmf_v > 0.1:
+            add(4, f"money flowing in (Chaikin Money Flow {cmf_v:+.2f})")
+        elif cmf_v < -0.1:
+            add(-4, f"money flowing out (Chaikin Money Flow {cmf_v:+.2f})")
+    if mfi_v is not None:
+        if mfi_v >= 80:
+            add(-3, f"Money Flow Index overbought ({mfi_v:.0f})")
+        elif mfi_v <= 20:
+            add(3, f"Money Flow Index oversold ({mfi_v:.0f})")
+    if vwap20 is not None:
+        add(3 if c > vwap20 else -3, f"price {'above' if c > vwap20 else 'below'} its 20-day VWAP ({vwap20:,.2f})")
     if accum is not None:
         if accum > 1.3 and obv_up:
             add(10, "buyers in control: more volume on up days (accumulation)")
@@ -255,6 +330,9 @@ def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
         "vol_ratio": vol_ratio, "turnover_cr": turnover_cr, "accum_ratio": accum,
         "rs20": rs20, "rs60": rs60, "high_52w": hi_n, "low_52w": lo_n, "high_20d": hi20, "low_20d": lo20,
         "ema20": float(e20.iloc[-1]), "ema50": float(e50.iloc[-1]), "ema_long": float(e200.iloc[-1]),
+        "supertrend": "UP" if st_trend == 1 else "DOWN", "stoch_k": stoch_k, "stoch_d": stoch_d,
+        "percent_b": pb, "donchian_high": don_hi, "donchian_low": don_lo,
+        "mfi": mfi_v, "cmf": cmf_v, "vwap20": vwap20,
         **sr, "patterns": ", ".join(pats),
         "score": round(score, 1), "grade": grade, "setup": setup,
         "long_entry": round(long_entry, 2), "long_stop": round(long_stop, 2),

@@ -1,0 +1,285 @@
+# AlgoTrade user guide
+
+How to set up AlgoTrade and use it every trading day, in plain words. The screenshots come from a demo market with made-up prices; your dashboard shows real Groww data.
+
+**Contents**
+
+1. [What the app does](#what-the-app-does)
+2. [One-time setup](#one-time-setup)
+3. [First run: the Health check](#first-run-the-health-check)
+4. [Your daily routine](#your-daily-routine)
+5. [Live market tab: acting on an alert](#live-market-tab-acting-on-an-alert)
+6. [Tomorrow's plan tab](#tomorrows-plan-tab)
+7. [The detail panel (click any card)](#the-detail-panel-click-any-card)
+8. [Track record: testing the rules on past data](#track-record-testing-the-rules-on-past-data)
+9. [Settings](#settings)
+10. [Logs and troubleshooting](#logs-and-troubleshooting)
+11. [Safety and risk rules](#safety-and-risk-rules)
+12. [Quick reference: words and symbols](#quick-reference-words-and-symbols)
+
+## What the app does
+
+AlgoTrade reads live NSE market data from your Groww account and tells you what to trade, when, at what price, where to exit if wrong, and where to take profit. **It never places an order. You place every trade yourself in the Groww app.**
+
+It does two jobs:
+
+- **During market hours (9:30 AM to 2:45 PM): live alerts.** It watches every NSE index with options (NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50) and all of the roughly 200 NSE F&O stocks. When one breaks out, you get a card naming the exact CE or PE to buy, the premium to buy near, a stop-loss, a target, the number of lots and the exit time.
+- **After 3:35 PM: the next-day plan.** It rates every NSE stock (about 2,000) and every F&O underlying, and gives entry, stop-loss and target levels with a quantity sized to your risk. Each idea explains why it's there and what could go wrong.
+
+Trade types are limited to buying CE/PE options and lower-cost debit spreads. There is no naked option selling. No strategy guarantees profit: every idea comes with a stop-loss, and the Track record tab shows how the rules did on past data.
+
+## One-time setup
+
+Setup takes about 15 minutes. You do it once on your Mac.
+
+1. **Get a paid Groww Trade API plan** (Monthly or Yearly) at [groww.in/trade-api](https://groww.in/trade-api). The Free Trial has no live prices, option chains or historical candles, so the app can't work on it.
+2. **Create a TOTP API key** in Groww Cloud > API Keys. Groww shows you two values:
+   - the TOTP **token**, a very long string starting with `eyJ`
+   - the TOTP **secret**, shown with the QR code, made of capital letters and the digits 2 to 7
+3. **Get the code.** In Terminal: `git clone https://github.com/santoshsanyal/algotrade-groww-santosh.git` then `cd algotrade-groww-santosh`. If you already have it, run `git pull` inside the folder instead.
+4. **Add your keys.** Run `cp .env.example .env`, open `.env` in a text editor, and fill in two lines (no quotes, no spaces):
+   - `GROWW_API_KEY=` followed by the token
+   - `GROWW_TOTP_SECRET=` followed by the secret
+5. **Start it:** `./start.sh`. The first run creates a Python environment and installs everything, which takes a few minutes. Your browser then opens the dashboard at http://localhost:8501.
+
+Your keys stay in `.env` on your Mac only. That file is excluded from git, so it is never uploaded. Never paste your keys into a chat, an email or a screenshot.
+
+Python 3.9 to 3.12 works; the Mac's built-in Python 3.9 is fine.
+
+## First run: the Health check
+
+Open the **Health check** tab and click **Run health check**. It tests every Groww feature the app uses on your account and says in plain words what to fix. Green means OK, amber means a warning that is often normal, and red means it must be fixed.
+
+| Check | What it proves | If it fails |
+| --- | --- | --- |
+| Login to Groww | Your key and TOTP secret in `.env` work | Fix the value in `.env` and run the check again |
+| Instrument list | Groww's list of every symbol downloads | Network problem or Groww outage: retry in a minute |
+| Live prices (LTP) | Current prices come through | Usually the Free Trial plan: upgrade to a paid plan |
+| Daily candles | Price history for the next-day plan | Same: needs a paid plan |
+| Option chain | Premiums, OI, PCR and greeks | Same: needs a paid plan |
+| Background collector | The part that watches the market is running | Click the red Collector pill at the top to start it |
+| Streaming price feed | Groww's live stream is connected | Amber outside market hours is normal; the app falls back to fetching prices every 5 seconds |
+
+After upgrading your Groww plan, delete the file `.token_cache.json` in the app folder and start again. The old login keeps the old permissions.
+
+If something is still wrong, click **Create report** under Diagnostic report, then **Copy report**, and paste it into your chat with Claude. The report contains no keys or account details.
+
+## Your daily routine
+
+Start the app once in the morning with `./start.sh` and leave it running all day. The Terminal window and the dashboard tab must stay open, and the Mac must stay awake. Run `caffeinate -i ./start.sh` instead to stop the Mac sleeping while the app runs.
+
+| Time (IST) | What the app does | What you do |
+| --- | --- | --- |
+| Before 9:15 AM | Logs in fresh (it restarts itself at 6:05 AM because Groww logins expire at 6:00 AM) | Start the app. Read the plan built last evening. Note 2 or 3 ideas you like |
+| 9:15 to 9:30 AM | Records the opening range: the high and low of the first 15 minutes | Wait. No alerts fire before 9:30 because the opening moves are noisy |
+| 9:30 AM to 2:45 PM | Watches all F&O symbols and sends breakout alerts on the Live market tab, with an optional sound and desktop notification | When an alert fits your plan, place the order in Groww (steps in the next section). For plan ideas, act only if the price crosses the entry |
+| 2:45 to 3:10 PM | No new alerts | Manage open trades. Exit every option trade by 3:10 PM at the latest |
+| 3:30 PM | Market closes | Review what happened |
+| From 3:35 PM | Builds the plan for the next trading day by itself. The first build on your account can take 15 to 25 minutes; later evenings are quicker | Open Tomorrow's plan after it says ready and shortlist ideas |
+
+The app knows NSE holidays for 2026, so it skips them and builds the plan for the next real trading day.
+
+## Live market tab: acting on an alert
+
+An alert appears when an index or F&O stock closes a 5-minute candle beyond one of three levels: its opening range (9:15 to 9:30), yesterday's high or low, or a tight 1-hour range. Up breaks give a CE to buy, down breaks a PE. Each level can fire only once a day.
+
+Example card: **BUY CE NIFTY33700CE**, buy near ₹80.50, stop-loss ₹65.35, target ₹110.80, 1 lot × 65, max loss about ₹985, exit by 15:10. The last line says where the breakout fails, for example "Breakout fails if it goes back to 33,638".
+
+![The Live market tab with alert cards, the Status box and today's movers](img/live.png)
+
+*The Live market tab. All screenshots in this guide come from a demo market with made-up prices.*
+
+To act on it:
+
+1. **Check it fits your day.** Skip it if you have already hit your daily stop (shown in Settings) or already hold a trade.
+2. Click **Copy** on the card and search that option in the Groww app.
+3. **Check the premium.** If it has already moved well past the buy-near price, skip the trade: the stop is now further away and the loss larger than shown.
+4. **Buy with a limit order** at or near the buy-near price, for the lots shown.
+5. **Right after the fill, place a stop-loss order** at the stop-loss price.
+6. **Take profit** when the premium reaches the target.
+7. **Exit early** if the index or stock goes back to the "breakout fails" level, even if the stop hasn't been hit.
+8. **Exit by 3:10 PM** whatever happens. Options lose value fast late in the day.
+
+The lots come from your risk per trade. If even 1 lot risks more than your setting, the card says so; take it only if you accept that larger loss.
+
+Other parts of the page:
+
+- **Sound on/off** and **Desktop alerts** buttons: a beep and a pop-up for each new alert, even when the tab is in the background.
+- **Status** box: how many symbols have fresh prices, and whether they come from the streaming feed or from polling every 5 seconds.
+- **Today's movers**: the biggest gainers and losers among the watched symbols.
+- **Option-chain scanner**: PCR, max pain and the OI walls for each symbol. Type in the filter box to find one.
+
+Outside market hours the page shows the last session's alerts, labelled with that date.
+
+## Tomorrow's plan tab
+
+The plan is a list of conditional ideas for the next trading day: **act only if the price actually crosses the entry after 9:30 AM.** No cross, no trade.
+
+![Tomorrow's plan with the market mood gauge and top picks](img/plan.png)
+
+*Tomorrow's plan: market mood at the top, then the top picks.*
+
+**Top of the page**
+
+- **Market mood** (0 = extreme fear, 100 = extreme greed) with the readings behind it. In fearful markets favour PE ideas and smaller size; in greedy ones, take profits faster.
+- **Plan summary**: plan date, how many F&O underlyings and NSE stocks were rated, how many have a setup, your risk per trade, and the past win rate of these setups. **Build / refresh now** rebuilds it by hand.
+- **Which symbols aren't rated, and why?** lists anything skipped, such as recent listings or suspended stocks.
+
+**Choosing what to look at**
+
+- **Top picks**: the strongest F&O ideas and the strongest liquid stocks. Start here.
+- **Options (F&O)**: every index and F&O stock. **Stocks**: every NSE stock.
+- **Both / Bullish / Bearish** and the grade chips: **A Strong**, **B Good**, **C Moderate**, **Weak** (Weak is hidden by default).
+- **Liquid only** hides thinly traded and penny stocks.
+- **Search** finds any symbol in any segment, and says why if it isn't rated.
+- **Cards / Table**: the table holds every idea, 200 rows at a time. Click a column header to sort.
+
+**Reading a card**
+
+- F&O card: "Buy CE (call) if it goes above 33,756" with the entry, stop-loss and target **on the index or stock price**. Next day, if the price crosses the entry after 9:30, buy the at-the-money CE (or PE for bearish ideas) and exit if the price falls back to the stop-loss level.
+- Stock card: "Buy above X" or "Sell (intraday) below X", with a quantity sized so the stop-loss costs about your risk per trade.
+- Chips: trend, RSI, PCR, futures buildup, the cost of one lot.
+- Flags on stocks: **Thin** (under ₹5 crore traded a day: use limit orders), **Penny** (under ₹20: erratic), **T2T** (trade-for-trade, delivery only: can't be shorted or traded intraday), **SME** (trades in fixed lots).
+
+Click any card for the full breakdown.
+
+## The detail panel (click any card)
+
+Clicking a card, a table row or an alert opens a panel with everything about that symbol. Close it with the × button or the Esc key.
+
+![The detail panel for NIFTY with the chart, levels and the step-by-step plan](img/detail.png)
+
+*The detail panel for NIFTY.*
+
+- **The plan, step by step**: when to act (after 9:30 AM), the price that must be crossed, which option to buy and what one lot costs, where to exit if wrong, where to take profit, and the 3:10 PM exit.
+- **Lower-cost alternative**: a debit spread (buy one strike, sell a higher one) with its maximum loss and maximum profit. It costs less and loses less to time decay, but caps the profit.
+- **Alerts for this symbol**, if any fired.
+- **Chart**: daily candles with the 20- and 50-day averages, volume, and lines for entry, stop-loss, target, support and resistance. **Today (1 min)** switches to today's minute chart (outside market hours, the last session's).
+- **Why it's recommended** and **What could go wrong**: the reasons behind the score, in plain words. Read both before trading.
+- **Open interest by strike** and **futures buildup**: where option sellers are positioned (the OI walls often act as support and resistance) and whether futures show long or short buildup.
+- **Every indicator** used, for reference.
+
+For stocks, the panel shows the quantity, the money needed, the risk per share and warnings for thin, penny, T2T or SME stocks.
+
+## Track record: testing the rules on past data
+
+Run this test before you trust the live alerts with real money. It shows how the alerts would have done in the past, after costs.
+
+![The Track record tab with the alert test results and equity curve](img/track.png)
+
+*Track record after an alert test. These numbers come from fake data and mean nothing about real results.*
+
+**Live alerts, tested on past data**
+
+1. Choose **Days** (60 is a good start) and **Stocks** (the most-traded F&O stocks to include besides the indices), then click **Test the live alerts**.
+2. It runs in the background: roughly 10 to 20 minutes for 60 days. You can keep using the dashboard. It pauses while the evening plan builds, and uses only a quarter of Groww's rate limit during market hours.
+3. It replays every past day through the exact live rules, one 5-minute candle at a time, and "buys" each alert's option at its real past price from Groww. The option's later prices decide the result: stop, target, or the 3:10 PM exit. Slippage, brokerage, STT, exchange charges, stamp duty and GST are taken off.
+
+How to read the results:
+
+- **Average per alert (R)** is the key number. R is one planned risk: +0.2R means each alert made 0.2 × your risk per trade on average. **Below zero means taking every alert lost money.**
+- **Win rate**: with a 2× target you need more than about 34% winners before costs to break even, and a bit more after costs.
+- **Total, average ₹ and worst drawdown** use your current risk setting. The drawdown is the biggest fall from a peak: be sure you could sit through it.
+- **By level, calls vs puts, time of day, symbol**: find what worked. If, say, the 1-hour range alerts or alerts after 1 PM lost money, skip those live.
+- **Every past alert** lists each trade so you can check any of them.
+
+If Groww returns no past option prices, results are marked as estimates from the index move, before costs.
+
+**Next-day plan setups, tested on past data** sits below. It is measured automatically each time the plan builds, on the share or index price (not option P&L).
+
+## Settings
+
+Click **Settings** at the top right. Changes apply at once: every quantity in the plan and on new alerts is re-sized, and the collector restarts by itself.
+
+![The Settings panel with capital, risk and what the plan covers](img/settings.png)
+
+*The Settings panel.*
+
+| Setting | What it does | Starting point |
+| --- | --- | --- |
+| Trading capital (₹) | The money you set aside for trading | Only money you can afford to lose |
+| Risk per trade (% of capital) | How much one stop-loss should cost. Sets every quantity and lot count | 1% (₹1,000 on ₹1,00,000) |
+| Suggested daily stop (% of capital) | Stop trading for the day after losing this much | 3% |
+
+The line under the fields shows the result in rupees as you type.
+
+**What the plan covers.** Every NSE stock and every NSE index and stock option are always included. Four switches add more, all off by default:
+
+- **ETFs** such as NIFTYBEES and GOLDBEES
+- **SME stocks** (NSE Emerge), which trade in fixed lots
+- **SENSEX and BANKEX options** (BSE), which also adds them to live alerts
+- **MCX commodities**, guidance only, which also shows the Commodities tab
+
+Switching one off hides it at once. Switching one on rebuilds the plan to download it, which takes a few minutes.
+
+## Logs and troubleshooting
+
+### The Logs tab
+
+The Logs tab shows what the app is doing, newest line first. It refreshes every 5 seconds.
+
+- **Level filter:** Info, Warnings, Errors, or Signals (alerts only).
+- **Source:** Collector (live prices and alerts), Plan builder (tomorrow's plan), or Alert test (the backtest).
+- **Search box:** type a symbol or a word, such as `NIFTY` or `error`.
+- **Pause / Resume:** stops the list from moving while you read.
+
+Log files rotate at 5 MB, so they never fill your disk.
+
+### Common problems
+
+| What you see | What to do |
+| --- | --- |
+| The pill at the top says **Collector stopped** | Click the pill to start it. |
+| Health check shows red lines | Each red line says what is wrong and how to fix it. Fix that, then run the Health check again. |
+| Health check says your plan is **Free Trial** | Live data needs a paid Groww Trade API plan. Upgrade on Groww, then delete the file `.token_cache.json` in the app folder and restart with `./start.sh`. |
+| A message such as **Plan build failed: GROWW_API_KEY is not set** | Open `.env`, check the key and TOTP secret, save, then click **Build / refresh now** on Tomorrow's plan. |
+| The port is busy when you start | Nothing to do. The app picks the next free port, or reopens the dashboard that is already running. |
+| No alerts today | Often normal on quiet days. Check that the Live Status box shows fresh prices (for example "212 of 212 symbols have fresh prices"). Alerts only come between 9:30 AM and 2:45 PM on trading days. |
+| Alerts stop when the Mac sleeps | Start the app with `caffeinate -i ./start.sh` so the Mac stays awake while it runs. |
+| The plan shows a date two or more days ahead | Tomorrow is a market holiday or a weekend. The plan is always for the next trading day. |
+| Anything else | Open **Health check**, click **Create report**, then **Copy report**, and paste it into your chat with Claude. The report has no keys in it. |
+
+## Safety and risk rules
+
+These rules matter more than any single alert.
+
+- **Keys stay in ****`.env`**** only.** Never paste your Groww API key or TOTP secret into a chat, an email, or a screenshot. The `.env` file is never uploaded to GitHub.
+- **The app never places orders.** Every trade is yours to place in the Groww app. If you don't act, nothing happens.
+- **Always use the stop-loss on the card.** Put the stop in Groww the moment you enter. Never move it further away.
+- **Respect the daily stop.** When the day's loss limit in Settings is reached, stop trading for the day, even if a good-looking alert comes.
+- **Risk about 1% of your capital per trade.** The lot counts on each card already follow this. Taking more lots than the card says raises your risk.
+- **Use only money you can afford to lose.** Options can go to zero, and a gap can jump past your stop.
+- **Test before you trust.** Run the alert test on the Track record tab and read the result. If it shows a loss over many days, treat the alerts as ideas to study, not trades to take.
+- **No strategy guarantees profit.** Losing days and losing weeks will happen, even with good rules.
+- **The dashboard is private to your computer.** It runs on `localhost` and no one else on the internet can open it.
+
+## Quick reference: words and symbols
+
+| Word | What it means in this app |
+| --- | --- |
+| **CE / PE** | Call option (gains when the price rises) / Put option (gains when the price falls). |
+| **ATM** | At the money: the strike closest to the current price. |
+| **Premium** | The price of one option unit. You pay premium × lot size per lot. |
+| **Lot** | The fixed number of units you must buy together in F&O. NSE sets it for each symbol, and every card already uses the current lot size. |
+| **R** | Your planned risk on a trade. +2R means you made twice what you risked; −1R means you lost the planned amount. |
+| **Grade A / B / C / Weak** | How strong the evidence is: A Strong, B Good, C Moderate, Weak means not enough to trade. |
+| **ORB** | Opening range breakout: price leaves the high or low of the first 15 minutes (9:15 to 9:30). |
+| **PDH / PDL** | Previous day's high / previous day's low. |
+| **1-hour range** | The high and low of the last hour of tight trading. A break out of it can start a move. |
+| **PCR** | Put-call ratio of open interest. Around 1 is neutral; higher leans bullish, lower leans bearish. |
+| **Max pain** | The strike where option buyers as a group lose the most at expiry. Price often drifts toward it near expiry. |
+| **OI wall** | The strike with the most open interest. Call wall acts like resistance, put wall like support. |
+| **IV** | Implied volatility: how expensive options are. High IV makes buying options costlier. |
+| **Long buildup** | Price up and open interest up: fresh buying. Bullish. |
+| **Short buildup** | Price down and open interest up: fresh selling. Bearish. |
+| **Short covering** | Price up and open interest down: sellers exiting. Bullish but often short-lived. |
+| **Long unwinding** | Price down and open interest down: buyers exiting. Bearish but often short-lived. |
+| **Debit spread** | Buy one option and sell a further one of the same type. Costs less, with a capped loss and a capped gain. |
+| **T2T** | Trade-to-trade stock: delivery only, so you can't buy and sell it the same day or short it. |
+| **SME** | Small and medium enterprise stock: small companies, big lot sizes, low liquidity. Off by default. |
+| **💧 Thin** | Thinly traded: small daily turnover, so you may not get a fair price. |
+| **Penny** | Very low share price. It jumps around erratically, so keep the size small. |
+| **Drawdown** | The biggest drop from a high point in the equity curve. It shows the worst losing run. |
+| **Profit factor** | Total profit ÷ total loss. Above 1 means the alerts made money over the test. |
+| **Market mood** | The gauge at the top of Tomorrow's plan: the overall lean of the market, from bearish to bullish. |
+

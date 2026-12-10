@@ -6,6 +6,9 @@ never places orders.**
 
 > No strategy guarantees profit. Every idea comes with its reasons, a stop-loss and a measured track record.
 
+**New here? Read the [user guide](docs/GUIDE.md):** setup, the daily routine, every tab, troubleshooting and the
+safety rules, step by step with screenshots.
+
 ## It does two jobs
 
 1. **During market hours: live breakout alerts.** It watches every NSE index with options (NIFTY, BANKNIFTY,

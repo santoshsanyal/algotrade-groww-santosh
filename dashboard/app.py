@@ -13,6 +13,7 @@ import plotly.graph_objects as go
 import streamlit as st
 
 from algotrade import backend, logview
+from dashboard import ux
 from algotrade.config import ROOT, load_config
 from algotrade.storage import Store
 from algotrade.timeutil import is_market_open
@@ -20,6 +21,7 @@ from algotrade.timeutil import is_market_open
 cfg = load_config()
 st.set_page_config(page_title="AlgoTrade", layout="wide")
 st.title("AlgoTrade")
+ux.guide(cfg)
 st.caption(f"Signals only. This tool never places orders. Capital ₹{cfg['capital']:,.0f} · "
            f"risk per trade ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f}")
 
@@ -67,6 +69,7 @@ with st.sidebar:
         backend.stop()
         st.rerun()
     auto = st.checkbox("Auto-refresh every 15 s", value=is_market_open(cfg))
+    ux.glossary()
     with st.expander("⚙️ Capital and risk"):
         cap = st.number_input("Trading capital (₹)", min_value=1000, value=int(cfg["capital"]), step=1000)
         rpt = st.number_input("Max risk per trade (% of capital)", 0.1, 20.0, float(cfg["risk"]["risk_per_trade_pct"]), 0.5)
@@ -100,20 +103,20 @@ def render_live():
         st.info("Waiting for the first option chain snapshot (market hours 09:15–15:30 IST). "
                 "Check the collector log on the left.")
         return
-    st.subheader("Breakout signals today")
-    st.caption("Guidance only. Place trades yourself in Groww. Rows marked SKIP don't fit your capital or risk limit.")
+    st.subheader("🔔 Live trade alerts today")
+    st.caption("When a stock or index breaks out, you get the exact option to buy, the premium, stop-loss and target. "
+               "Place the trade yourself in Groww. Newest first.")
     sig = store.query("SELECT * FROM signals WHERE substr(time,1,10)=date('now','+330 minutes') ORDER BY time DESC")
     if sig.empty:
-        st.write("No breakout yet today.")
+        st.info("No breakout yet today. Alerts appear here automatically between 9:30 AM and 2:45 PM.")
     else:
         take = sig[sig["status"] == "TAKE"]
-        if not take.empty:
-            top = take.iloc[0]
-            st.success(f"**{top['action']} {top['trading_symbol']}** near ₹{top['entry']:.2f} · SL ₹{top['stop_loss']:.2f} · "
-                       f"Target ₹{top['target']:.2f} · {top['lots']} lot(s) · exit by {top['exit_by']}  \n{top['reason']}")
-        st.dataframe(sig.drop(columns=["reason"]), width="stretch", hide_index=True)
+        for _, r in (take if not take.empty else sig).head(3).iterrows():
+            ux.signal_card(r)
+        with st.expander(f"All {len(sig)} alerts today (table)"):
+            st.dataframe(sig, width="stretch", hide_index=True)
 
-    st.subheader("F&O scanner (latest snapshot per underlying)")
+    st.subheader("Market scanner (latest option data per symbol)")
     st.dataframe(latest.sort_values("underlying"), width="stretch", hide_index=True)
     syms = sorted(latest["underlying"])
     sym = st.selectbox("Underlying", syms, index=syms.index("NIFTY") if "NIFTY" in syms else 0)
@@ -182,7 +185,8 @@ def render_plan():
     if not pdate:
         return
     render_mood(store.latest_mood())
-    sub = st.tabs(["⭐ Top picks", "📊 F&O options", "🏦 Shares", "🛢️ Commodities", "🧪 Track record", "🔍 Deep-dive"])
+    sub = st.tabs(["⭐ Top picks", "📊 All F&O ideas", "🏦 All share ideas", "🛢️ Commodities", "🧪 Track record",
+                   "🔍 Chart a symbol"])
     with sub[0]:
         render_top(fno, shares, track)
     with sub[1]:
@@ -229,91 +233,64 @@ def _reasons(text):
 
 
 def render_top(fno, shares, track):
-    st.caption("Strongest setups by combined score. Grade A ≥ 60, B ≥ 45, C ≥ 35 (out of 100). "
-               "Act only if the level actually breaks after 9:30. Not a guarantee: check the Track record tab.")
+    st.markdown("The **strongest trade ideas for the next session**, with a plain explanation for each. "
+                "Act only if the entry level actually breaks after 9:30 AM.")
     if not track.empty:
         t = track[track["triggered"] > 0]
         if not t.empty:
             tot = t["triggered"].sum()
             wr = (t["win_rate_%"] * t["triggered"]).sum() / tot
             ar = (t["avg_R"] * t["triggered"]).sum() / tot
-            st.info(f"On the last {cfg['shares']['backtest_days']} days of data, these setups triggered {tot} times: "
-                    f"won {wr:.0f}% of the time, average {ar:+.2f}R per trade (1R = your planned risk).")
-    c1, c2 = st.columns(2)
-    with c1:
-        st.markdown("#### F&O options")
-        f = fno[(fno["grade"].isin(["A", "B"])) & (fno["bias"] != "No clear edge")] if not fno.empty else fno
-        if f.empty:
-            st.write("No strong F&O setup for tomorrow.")
-        for _, r in f.head(5).iterrows():
-            ce = r["score"] >= 0
-            lvl = r["buy_ce_above"] if ce else r["buy_pe_below"]
-            stop = r["ce_exit_if_below"] if ce else r["pe_exit_if_above"]
-            if pd.notna(r.get("est_lot_cost")):
-                how = f"ATM option, 1 lot ≈ ₹{r['est_lot_cost']:,.0f}" + ("" if r["fits_capital"] == "yes" else " (above your capital)")
-                if r["fits_capital"] != "yes" and pd.notna(r["spread"]):
-                    how += f"; or spread {r['spread']} (max loss ₹{r['spread_max_loss']:,.0f})"
-            else:
-                how = "ATM option (lot cost unknown: no option data saved today)"
-            st.success(f"**{r['underlying']}** · grade {r['grade']} · score {r['score']:+.0f}  \n"
-                       f"{'BUY CE' if ce else 'BUY PE'} if it trades {'above' if ce else 'below'} **{lvl:,.2f}**; "
-                       f"idea is wrong past {stop:,.2f}. Use {how}.")
-            with st.expander(f"Why {r['underlying']}?"):
-                _reasons(r["reasons"])
-    with c2:
-        st.markdown("#### Shares")
-        sh = shares[shares["grade"].isin(["A", "B"])] if not shares.empty else shares
-        if sh.empty and not shares.empty:
-            st.caption("No grade A/B share setup for tomorrow. Best available (weaker evidence, smaller size advised):")
-            sh = shares
-        if shares.empty:
-            explain_empty_shares()
-        for _, r in sh.head(5).iterrows():
-            size = (f"qty {r['qty']} (uses ₹{r['capital_used']:,.0f}, risk ₹{r['risk_rupees']:,.0f})" if r["qty"] >= 1
-                    else f"doesn't fit your capital: {r.get('note', '')}")
-            st.success(f"**{r['symbol']}** · grade {r['grade']} · score {r['score']:+.0f}  \n"
-                       f"{r['action']} **₹{r['entry']:,.2f}**, stop ₹{r['stop_loss']:,.2f}, target ₹{r['target']:,.2f}, {size}")
-            with st.expander(f"Why {r['symbol']}?"):
-                _reasons(r["reasons"])
+            st.info(f"📊 **Track record:** on the last {cfg['shares']['backtest_days']} trading days, setups like these "
+                    f"triggered {tot} times and won **{wr:.0f}%** of the time, averaging **{ar:+.2f}R** per trade "
+                    f"(R = the amount you risk). Past results don't guarantee future ones.")
+    st.markdown("## 🎯 Options (F&O)")
+    f = fno[(fno["grade"].isin(["A", "B"])) & (fno["bias"] != "No clear edge")] if not fno.empty else fno
+    if f.empty and not fno.empty:
+        st.caption("No strong option idea for tomorrow. Best available (weaker evidence):")
+        f = fno[fno["bias"] != "No clear edge"]
+    if fno.empty:
+        st.write("No F&O analysis available.")
+    for i, (_, r) in enumerate(f.head(5).iterrows()):
+        ux.fno_card(r, cfg, key=f"top_f{i}")
+    st.markdown("## 🏦 Shares")
+    sh = shares[shares["grade"].isin(["A", "B"])] if not shares.empty else shares
+    if sh.empty and not shares.empty:
+        st.caption("No strong share idea for tomorrow. Best available (weaker evidence, use a smaller size):")
+        sh = shares
+    if shares.empty:
+        explain_empty_shares()
+    for i, (_, r) in enumerate(sh.head(5).iterrows()):
+        ux.share_card(r, cfg, key=f"top_s{i}")
 
 
 def render_fno(fno):
     if fno.empty:
         st.write("No F&O analysis available.")
         return
+    st.markdown(f"Every F&O index and stock ({len(fno)}), strongest first. Each card says what to do and why.")
     f1, f2, f3, f4 = st.columns(4)
-    st.caption(f"All {len(fno)} F&O underlyings (indices and every F&O stock), whether or not they fit your capital.")
-    fit = f1.checkbox(f"Only affordable with ₹{cfg['capital']:,.0f} (option or spread)", value=False)
-    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B", "C", "-"])
-    bias = f3.multiselect("Bias", sorted(fno["bias"].unique()), default=sorted(fno["bias"].unique()))
+    fit = f1.checkbox(f"Only affordable with ₹{cfg['capital']:,.0f}", value=False,
+                      help="Single option or a fixed-risk spread fits your capital")
+    grades = f2.multiselect("Strength", ["A", "B", "C", "-"], default=["A", "B", "C"],
+                            format_func=lambda g: ux.GRADE_TEXT[g][0])
+    direction = f3.selectbox("Direction", ["Both", "Bullish (CE)", "Bearish (PE)"])
     q = f4.text_input("Search symbol", key="fno_q")
-    v = fno[fno["grade"].isin(grades) & fno["bias"].isin(bias)]
+    v = fno[fno["grade"].isin(grades)]
+    if direction.startswith("Bullish"):
+        v = v[v["score"] >= 0]
+    elif direction.startswith("Bearish"):
+        v = v[v["score"] < 0]
     if fit:
         v = v[(v["fits_capital"] != "no") | v["spread"].notna()]
     if q:
         v = v[v["underlying"].str.contains(q.upper())]
-    st.dataframe(v.drop(columns=["reasons"]), width="stretch", hide_index=True, height=420)
-    if not v.empty:
-        sym = st.selectbox("Explain", list(v["underlying"]), key="fno_explain")
-        r = v[v["underlying"] == sym].iloc[0]
-        st.markdown(
-            f"**{sym}** closed at {r['close']:,.2f} · trend {r['trend']} · RSI {r['rsi']} · {r['bias']}\n\n"
-            f"- **CE plan:** if it trades above **{r['buy_ce_above']:,.2f}** after 9:30, buy an ATM CE. "
-            f"Exit if the index/stock falls back below {r['ce_exit_if_below']:,.2f}. Spot target ≈ {r['ce_spot_target']:,.2f}.\n"
-            f"- **PE plan:** if it trades below **{r['buy_pe_below']:,.2f}**, buy an ATM PE. "
-            f"Exit if it climbs back above {r['pe_exit_if_above']:,.2f}. Spot target ≈ {r['pe_spot_target']:,.2f}.\n"
-            f"- Support {r['support'] if pd.notna(r['support']) else '–'} · resistance {r['resistance'] if pd.notna(r['resistance']) else '–'}"
-            f" · PCR {r['pcr'] if pd.notna(r['pcr']) else '–'} · max pain {r['max_pain'] if pd.notna(r['max_pain']) else '–'}\n"
-            f"- Option activity today: {r['oi_view']}\n"
-            + (f"- Futures: {r['futures_buildup']}, premium {r['futures_premium_%']}%\n"
-               if 'futures_buildup' in r and pd.notna(r['futures_buildup']) else "")
-            + f"- Lot size {r['lot_size']}, 1 lot ≈ ₹{r['est_lot_cost'] if pd.notna(r['est_lot_cost']) else '?'} "
-            f"(fits your capital: {r['fits_capital']}"
-            + (f", {int(r['lots_with_your_capital'])} lot(s) possible" if pd.notna(r.get('lots_with_your_capital')) else "") + ")"
-            + (f"; defined-risk alternative: **{r['spread']}**, max loss ₹{r['spread_max_loss']:,.0f}, "
-               f"max profit ₹{r['spread_max_profit']:,.0f}" if pd.notna(r['spread']) else ""))
-        st.markdown("**Evidence:**")
-        _reasons(r["reasons"])
+    n = st.slider("How many to show", 5, 50, 10, key="fno_n") if len(v) > 5 else len(v)
+    st.caption(f"Showing {min(n, len(v))} of {len(v)}")
+    for i, (_, r) in enumerate(v.head(n).iterrows()):
+        ux.fno_card(r, cfg, key=f"fno{i}")
+    with st.expander("Show the full table (all columns)"):
+        st.dataframe(v.drop(columns=["reasons"]), width="stretch", hide_index=True)
 
 
 def explain_empty_shares():
@@ -329,50 +306,48 @@ def render_shares(shares):
     if shares.empty:
         explain_empty_shares()
         return
-    st.caption(f"Every liquid NSE share (price ₹{cfg['shares']['min_price']}+, average daily value ≥ ₹{cfg['shares']['min_turnover_cr']} cr). "
-               f"Quantity is sized so a stop-loss costs at most ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f} "
-               f"and the buy fits ₹{cfg['capital']:,.0f}; shares that don't fit are still listed with qty 0 and a note. "
-               "'SELL below' ideas are intraday only (no overnight short selling).")
+    st.markdown(f"Buy (or intraday sell) ideas for liquid NSE shares, strongest first. Quantities are sized so a "
+                f"stop-loss costs at most **₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f}** and the buy "
+                f"fits your **₹{cfg['capital']:,.0f}**.")
     f1, f2, f3, f4 = st.columns(4)
-    acts = sorted(shares["action"].unique())
-    act = f1.multiselect("Action", acts, default=acts)
-    st.caption("Ranked by strength of evidence (score). 'Watch' rows are below the trade threshold: levels are shown, "
-               "but only act if price breaks them with conviction.")
-    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B", "C", "-"], key="sh_g")
+    grades = f1.multiselect("Strength", ["A", "B", "C", "-"], default=["A", "B", "C"], key="sh_g",
+                            format_func=lambda g: ux.GRADE_TEXT[g][0])
+    direction = f2.selectbox("Direction", ["Buy ideas", "Sell ideas (intraday)", "Both"], key="sh_dir")
+    only_fit = f3.checkbox(f"Only ones that fit ₹{cfg['capital']:,.0f}", value=True)
     only_fno = f3.checkbox("F&O stocks only", value=False)
-    only_fit = f3.checkbox(f"Only ones that fit ₹{cfg['capital']:,.0f}", value=False)
     q = f4.text_input("Search symbol", key="sh_q")
-    v = shares[shares["action"].isin(act) & shares["grade"].isin(grades)]
+    v = shares[shares["grade"].isin(grades)]
+    if direction.startswith("Buy"):
+        v = v[v["action"].str.replace("Watch: ", "").str.startswith("BUY")]
+    elif direction.startswith("Sell"):
+        v = v[v["action"].str.replace("Watch: ", "").str.startswith("SELL")]
     if only_fno:
         v = v[v["in_fno"] == "yes"]
     if only_fit and "fits_capital" in v:
         v = v[v["fits_capital"] == "yes"]
     if q:
         v = v[v["symbol"].str.contains(q.upper())]
-    st.write(f"{len(v)} setups")
-    st.dataframe(v.drop(columns=["reasons"]), width="stretch", hide_index=True, height=480)
-    if not v.empty:
-        sym = st.selectbox("Explain", list(v["symbol"]), key="sh_explain")
-        r = v[v["symbol"] == sym].iloc[0]
-        st.markdown(f"**{sym}**: {r['action']} **₹{r['entry']:,.2f}**, stop-loss ₹{r['stop_loss']:,.2f}, "
-                    f"target ₹{r['target']:,.2f}, quantity {r['qty']}.")
-        _reasons(r["reasons"])
+    if v.empty:
+        st.info("Nothing matches these filters. Try including 'Moderate' or 'Weak', or untick 'Only ones that fit'.")
+        return
+    n = st.slider("How many to show", 5, 50, 10, key="sh_n") if len(v) > 5 else len(v)
+    st.caption(f"Showing {min(n, len(v))} of {len(v)}")
+    for i, (_, r) in enumerate(v.head(n).iterrows()):
+        ux.share_card(r, cfg, key=f"sh{i}")
+    with st.expander("Show the full table (all columns)"):
+        st.dataframe(v.drop(columns=["reasons"]), width="stretch", hide_index=True)
 
 
 def render_commodities(c):
-    st.caption("MCX futures (crude oil, gold, silver, natural gas, copper, zinc, aluminium, nickel, minis …), nearest "
-               "contract, analysed on the daily chart with open-interest buildup. Groww's API documentation says MCX "
-               "trading isn't available through the API yet, so these are for guidance in the Groww app only.")
+    st.markdown("MCX commodity futures (crude oil, gold, silver, natural gas, metals). Guidance only: Groww's API "
+                "doesn't support MCX trading yet, so place these in the Groww app.")
     if c.empty:
         st.info("No commodity data in this plan. Groww didn't return MCX data (see the 📜 Logs tab for the reason).")
         return
-    st.dataframe(c.drop(columns=["reasons"]), width="stretch", hide_index=True)
-    sym = st.selectbox("Explain", list(c["commodity"]), key="cm_explain")
-    r = c[c["commodity"] == sym].iloc[0]
-    st.markdown(f"**{sym}** ({r['contract']}, expiry {r['expiry']}, lot {r['lot_size']}) closed at {r['close']:,.2f}. "
-                f"Bias: **{r['bias']}**. Buy above **{r['buy_above']:,.2f}** (exit below {r['buy_exit_below']:,.2f}); "
-                f"sell below **{r['sell_below']:,.2f}** (exit above {r['sell_exit_above']:,.2f}).")
-    _reasons(r["reasons"])
+    for i, (_, r) in enumerate(c.head(10).iterrows()):
+        ux.commodity_card(r, key=f"cm{i}")
+    with st.expander("Show the full table"):
+        st.dataframe(c.drop(columns=["reasons"]), width="stretch", hide_index=True)
 
 
 def render_track(track):
@@ -423,7 +398,7 @@ def render_deep(fno, shares):
     st.plotly_chart(fig)
     st.markdown(f"**Patterns:** {a['patterns'] or 'none'} · **Volume** {a['vol_ratio']:.1f}x average" if a["vol_ratio"] else
                 f"**Patterns:** {a['patterns'] or 'none'}")
-    _reasons(a["reasons"])
+    ux.reasons_block(a["reasons"], a["score"] >= 0)
 
 
 # ---- logs tab -----------------------------------------------------------------

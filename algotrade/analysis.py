@@ -226,48 +226,48 @@ def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
         reasons.append(("+" if pts > 0 else "−") + " " + why)
 
     if d_trend == "UP":
-        add(15, "daily uptrend (price > EMA20 > EMA50)")
+        add(15, "rising trend: price is above its 20-day and 50-day averages")
     elif d_trend == "DOWN":
-        add(-15, "daily downtrend (price < EMA20 < EMA50)")
+        add(-15, "falling trend: price is below its 20-day and 50-day averages")
     if wk_trend == "UP":
-        add(10, "weekly chart trending up")
+        add(10, "the bigger weekly trend is also up")
     elif wk_trend == "DOWN":
-        add(-10, "weekly chart trending down")
+        add(-10, "the bigger weekly trend is also down")
     if c > e200.iloc[-1]:
-        add(5, "above long-term average")
+        add(5, "trading above its long-term (200-day) average")
     else:
-        add(-5, "below long-term average")
+        add(-5, "trading below its long-term (200-day) average")
     if adx_v >= 25:
-        add(5 if d_trend == "UP" else -5 if d_trend == "DOWN" else 0.0001, f"strong trend (ADX {adx_v:.0f})")
+        add(5 if d_trend == "UP" else -5 if d_trend == "DOWN" else 0.0001, f"the trend is strong, not choppy (ADX {adx_v:.0f})")
     if mh.iloc[-1] > 0 and mh.iloc[-1] > mh.iloc[-2]:
-        add(5, "momentum rising (MACD)")
+        add(5, "momentum is picking up (MACD)")
     elif mh.iloc[-1] < 0 and mh.iloc[-1] < mh.iloc[-2]:
-        add(-5, "momentum falling (MACD)")
+        add(-5, "momentum is fading (MACD)")
     if rsi_v >= 75:
-        add(-5, f"overbought (RSI {rsi_v:.0f}), risk of pullback")
+        add(-5, f"rose too far too fast (RSI {rsi_v:.0f}): a pullback is possible")
     elif rsi_v <= 25:
-        add(5, f"oversold (RSI {rsi_v:.0f}), bounce possible")
+        add(5, f"fell too far too fast (RSI {rsi_v:.0f}): a bounce is possible")
     elif 55 <= rsi_v < 75:
-        add(5, f"healthy bullish momentum (RSI {rsi_v:.0f})")
+        add(5, f"healthy buying momentum (RSI {rsi_v:.0f})")
     elif 25 < rsi_v <= 45:
         add(-5, f"weak momentum (RSI {rsi_v:.0f})")
     if rs20 is not None:
         if rs20 > 3 and (rs60 or 0) > 0:
-            add(10, f"outperforming NIFTY ({rs20:+.1f}% vs index over 20 days)")
+            add(10, f"doing better than NIFTY ({rs20:+.1f}% vs the index over 20 days)")
         elif rs20 < -3 and (rs60 or 0) < 0:
-            add(-10, f"underperforming NIFTY ({rs20:+.1f}% vs index over 20 days)")
+            add(-10, f"doing worse than NIFTY ({rs20:+.1f}% vs the index over 20 days)")
     if st_trend == 1:
-        add(5, "Supertrend is bullish" + (" (just turned up)" if st_flip else ""))
+        add(5, "Supertrend indicator says up" + (" (just turned up)" if st_flip else ""))
     else:
-        add(-5, "Supertrend is bearish" + (" (just turned down)" if st_flip else ""))
+        add(-5, "Supertrend indicator says down" + (" (just turned down)" if st_flip else ""))
     if stoch_cross_up and stoch_k < 30:
         add(4, f"Stochastic turned up from oversold ({stoch_k:.0f})")
     elif stoch_cross_dn and stoch_k > 70:
         add(-4, f"Stochastic turned down from overbought ({stoch_k:.0f})")
     if c > don_hi:
-        add(5, "closed above its 20-day high (Donchian breakout)")
+        add(5, "broke above its highest price of the last 20 days")
     elif c < don_lo:
-        add(-5, "closed below its 20-day low (Donchian breakdown)")
+        add(-5, "broke below its lowest price of the last 20 days")
     if pb > 1:
         reasons.append(f"• closed above the upper Bollinger band (%B {pb:.2f}): strong but stretched")
     elif pb < 0:
@@ -286,15 +286,15 @@ def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
         add(3 if c > vwap20 else -3, f"price {'above' if c > vwap20 else 'below'} its 20-day VWAP ({vwap20:,.2f})")
     if accum is not None:
         if accum > 1.3 and obv_up:
-            add(10, "buyers in control: more volume on up days (accumulation)")
+            add(10, "buyers are in control: more shares trade on up days than down days")
         elif accum < 0.77 and not obv_up:
-            add(-10, "sellers in control: more volume on down days (distribution)")
+            add(-10, "sellers are in control: more shares trade on down days than up days")
     if vol_ratio and vol_ratio > 1.5:
-        add(5 if c > float(prev["close"]) else -5, f"volume {vol_ratio:.1f}x average today")
+        add(5 if c > float(prev["close"]) else -5, f"traded {vol_ratio:.1f}x its usual volume today")
     if c >= 0.97 * hi_n:
-        add(10, "near its 52-week / multi-month high (no overhead supply)")
+        add(10, "close to its 52-week high: few past buyers waiting to sell")
     if c <= 1.03 * lo_n:
-        add(-10, "near its 52-week / multi-month low")
+        add(-10, "close to its 52-week low")
     for p in pats:
         pts = {"bullish engulfing": 5, "hammer": 3, "gap up": 3, "bearish engulfing": -5, "shooting star": -3,
                "gap down": -3}.get(p)
@@ -302,7 +302,7 @@ def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
             add(pts, f"{p} candle")
     squeeze = (bbw_pct is not None and bbw_pct <= 15) or "NR7" in pats or "inside day" in pats
     if squeeze:
-        reasons.append("• volatility squeeze (tight range): a bigger move is likely soon, direction from trend")
+        reasons.append("• price has been moving in a tight range: a bigger move often follows")
     score = max(-100.0, min(100.0, score))
 
     # ---- setups for the next session ---------------------------------------

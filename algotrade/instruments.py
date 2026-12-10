@@ -22,39 +22,55 @@ def options_frame(instruments: pd.DataFrame, exchange: str = "NSE") -> pd.DataFr
     return df.dropna(subset=["strike_price", "expiry_date"])
 
 
+def _exchanges(cfg: dict) -> list[str]:
+    u = cfg["universe"]
+    return list(u.get("exchanges") or [u.get("exchange", "NSE")])
+
+
 def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None) -> pd.DataFrame:
-    """One row per underlying that has options: nearest expiry, lot size, underlying token."""
+    """One row per underlying that has options, across the configured exchanges (NSE, and BSE indices
+    such as SENSEX / BANKEX): nearest option expiry, lot size, underlying token and groww_symbol, and the
+    nearest futures contract (for futures analysis)."""
     today = today or date.today()
     u = cfg["universe"]
-    opts = options_frame(instruments, u["exchange"])
-    opts = opts[opts["expiry_date"] >= today]
-    if not u.get("include_all_fno_stocks", True):
-        opts = opts[opts["underlying_symbol"].isin(u["indices"])]
     rows = []
-    for sym, g in opts.groupby("underlying_symbol"):
-        exp = g["expiry_date"].min()
-        near = g[g["expiry_date"] == exp]
-        rows.append(
-            {
-                "underlying": sym,
+    for ex in _exchanges(cfg):
+        opts = options_frame(instruments, ex)
+        opts = opts[opts["expiry_date"] >= today]
+        if ex != "NSE" and u.get("bse_indices_only", True):
+            opts = opts[opts["underlying_symbol"].isin(INDEX_NAMES)]
+        if not u.get("include_all_fno_stocks", True):
+            opts = opts[opts["underlying_symbol"].isin(u["indices"] + ["SENSEX", "BANKEX"])]
+        cash = instruments[(instruments["exchange"] == ex) & (instruments["segment"] == "CASH")]
+        tok2gs = (dict(zip(cash["exchange_token"].astype(str), cash["groww_symbol"]))
+                  if {"groww_symbol", "exchange_token"} <= set(cash.columns) else {})
+        futs = instruments[(instruments["exchange"] == ex) & (instruments["segment"] == "FNO") &
+                           (instruments["instrument_type"] == "FUT")].copy()
+        if not futs.empty:
+            futs["expiry_date"] = pd.to_datetime(futs["expiry_date"], errors="coerce").dt.date
+            futs = futs[futs["expiry_date"] >= today]
+        seen = {r["underlying"] for r in rows}
+        for sym, g in opts.groupby("underlying_symbol"):
+            if sym in seen:
+                continue
+            exp = g["expiry_date"].min()
+            near = g[g["expiry_date"] == exp]
+            tok = near["underlying_exchange_token"].iloc[0]
+            f = futs[futs["underlying_symbol"] == sym].sort_values("expiry_date") if not futs.empty else futs
+            rows.append({
+                "underlying": sym, "exchange": ex,
                 "is_index": sym in INDEX_NAMES,
                 "nearest_expiry": exp,
                 "lot_size": int(near["lot_size"].dropna().iloc[0]) if near["lot_size"].notna().any() else None,
-                "underlying_exchange_token": near["underlying_exchange_token"].iloc[0],
+                "underlying_exchange_token": tok,
+                "groww_symbol": tok2gs.get(str(tok)) or f"{ex}-{sym}",
                 "n_strikes": near["strike_price"].nunique(),
-            }
-        )
+                "fut_groww_symbol": f["groww_symbol"].iloc[0] if not f.empty and "groww_symbol" in f else None,
+                "fut_trading_symbol": f["trading_symbol"].iloc[0] if not f.empty else None,
+            })
     out = pd.DataFrame(rows)
     if out.empty:
         return out
-    # groww_symbol of the underlying itself (needed for historical candles), from the CASH row with its token
-    cash = instruments[(instruments["exchange"] == u["exchange"]) & (instruments["segment"] == "CASH")]
-    if "groww_symbol" in cash.columns and "exchange_token" in cash.columns:
-        tok2gs = dict(zip(cash["exchange_token"].astype(str), cash["groww_symbol"]))
-        out["groww_symbol"] = [tok2gs.get(str(t)) or f"{u['exchange']}-{s}"
-                               for t, s in zip(out["underlying_exchange_token"], out["underlying"])]
-    else:
-        out["groww_symbol"] = u["exchange"] + "-" + out["underlying"]
     return out.sort_values(["is_index", "underlying"], ascending=[False, True]).reset_index(drop=True)
 
 

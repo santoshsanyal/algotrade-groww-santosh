@@ -235,3 +235,20 @@ def test_one_bad_symbol_does_not_stop_the_plan(monkeypatch, tmp_path):
     run(FakeGroww(), store, cfg, RateLimiter(10**6, 10**7))
     assert json.loads((tmp_path / "data" / "prep_status.json").read_text())["state"] == "done"
     assert "XYZ" not in set(store.latest_plan()[3].get("symbol", []))
+
+
+def test_price_filter_keeps_unknown_prices():
+    from algotrade.prep import price_filter
+
+    class G:
+        def get_ltp(self, segment, exchange_trading_symbols):
+            return {"NSE_A": 5.0, "NSE_B": 500.0}          # C missing from the response
+    kept = price_filter(G(), ["A", "B", "C"], CFG, RateLimiter(10**6, 10**7))
+    assert kept == {"B", "C"}
+
+
+def test_every_share_gets_a_row():
+    a = analyse(series(drift=0.0, seed=8))
+    a["setup"] = "NONE"
+    row = build_share_row("FLAT", a, False, CFG)
+    assert row["action"].startswith("Watch")

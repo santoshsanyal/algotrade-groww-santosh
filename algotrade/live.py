@@ -45,7 +45,9 @@ class Collector:
         self.universe = fno_universe(instruments, cfg)
         log.info("Loaded the F&O list: %d symbols with options (%d indices, %d stocks).", len(self.universe),
                  int(self.universe["is_index"].sum()), int((~self.universe["is_index"]).sum()))
-        self.token_to_symbol = dict(zip(self.universe["underlying_exchange_token"].astype(str), self.universe["underlying"]))
+        self.token_to_symbol = {(e, str(t)): u for e, t, u in zip(self.universe["exchange"],
+                                                                     self.universe["underlying_exchange_token"],
+                                                                     self.universe["underlying"])}
         self.builders: dict[str, CandleBuilder] = {}
         self.builders5: dict[str, CandleBuilder] = {}
         self.detectors: dict[str, BreakoutDetector] = {}
@@ -79,7 +81,8 @@ class Collector:
 
         self.limiter.acquire()
         resp = self.groww.get_historical_candles(
-            exchange=self.cfg["universe"]["exchange"], segment="CASH", groww_symbol=self.info.get(symbol, {}).get("groww_symbol") or f"NSE-{symbol}",
+            exchange=self.info.get(symbol, {}).get("exchange", "NSE"), segment="CASH",
+            groww_symbol=self.info.get(symbol, {}).get("groww_symbol") or f"NSE-{symbol}",
             start_time=start.strftime("%Y-%m-%d %H:%M:%S"), end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
             candle_interval=interval)
         return historical_to_frame(resp)
@@ -126,7 +129,7 @@ class Collector:
             try:
                 info = self.info[symbol]
                 self.limiter.acquire()
-                resp = self.groww.get_option_chain(exchange=self.cfg["universe"]["exchange"], underlying=symbol,
+                resp = self.groww.get_option_chain(exchange=info.get("exchange", "NSE"), underlying=symbol,
                                                    expiry_date=info["nearest_expiry"].isoformat())
                 spot, chain = chain_to_frame(resp)
                 card = make_card(b, chain, int(info["lot_size"]), self.cfg)
@@ -141,10 +144,10 @@ class Collector:
                     log.warning("breakout card %s failed: %s", symbol, e)
 
     def _walk(self, data: dict, value_key: str) -> None:
-        for _exch, segs in (data or {}).items():
+        for exch, segs in (data or {}).items():
             for _seg, toks in (segs or {}).items():
                 for tok, d in (toks or {}).items():
-                    sym = self.token_to_symbol.get(str(tok))
+                    sym = self.token_to_symbol.get((str(exch), str(tok)))
                     if sym and d:
                         self._on_price(sym, d.get("tsInMillis"), d.get(value_key))
 
@@ -152,11 +155,12 @@ class Collector:
         from growwapi import GrowwFeed
 
         feed = GrowwFeed(self.groww)
-        ex = self.cfg["universe"]["exchange"]
         idx = self.universe[self.universe["is_index"]]
         stk = self.universe[~self.universe["is_index"]].head(FEED_LIMIT - len(idx))
-        idx_list = [{"exchange": ex, "segment": "CASH", "exchange_token": str(t)} for t in idx["underlying_exchange_token"]]
-        stk_list = [{"exchange": ex, "segment": "CASH", "exchange_token": str(t)} for t in stk["underlying_exchange_token"]]
+        idx_list = [{"exchange": e, "segment": "CASH", "exchange_token": str(t)}
+                    for e, t in zip(idx["exchange"], idx["underlying_exchange_token"])]
+        stk_list = [{"exchange": e, "segment": "CASH", "exchange_token": str(t)}
+                    for e, t in zip(stk["exchange"], stk["underlying_exchange_token"])]
         if idx_list:
             feed.subscribe_index_value(idx_list, on_data_received=lambda meta: self._walk(feed.get_index_value(), "value"))
         if stk_list:
@@ -167,7 +171,7 @@ class Collector:
     # ---- option chains ----------------------------------------------------
     def poll_chain(self, underlying: str, expiry) -> None:
         self.limiter.acquire()
-        resp = self.groww.get_option_chain(exchange=self.cfg["universe"]["exchange"], underlying=underlying,
+        resp = self.groww.get_option_chain(exchange=self.info.get(underlying, {}).get("exchange", "NSE"), underlying=underlying,
                                            expiry_date=expiry.isoformat())
         spot, df = chain_to_frame(resp)
         df = window(df, spot, self.cfg["universe"]["strikes_around_atm"])

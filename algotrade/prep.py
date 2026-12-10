@@ -41,10 +41,13 @@ def plan_date_for(now: datetime) -> date:
 # ---- universes ----------------------------------------------------------------
 def share_universe(instruments: pd.DataFrame, exchange: str = "NSE") -> pd.DataFrame:
     df = instruments[(instruments["exchange"] == exchange) & (instruments["segment"] == "CASH")].copy()
-    if "series" in df.columns:
-        df = df[df["series"] == "EQ"]
-    elif "instrument_type" in df.columns:
-        df = df[df["instrument_type"] == "EQ"]
+    full = df
+    if "series" in df.columns and (df["series"].astype(str).str.upper() == "EQ").sum() >= max(10, len(df) // 10):
+        df = df[df["series"].astype(str).str.upper() == "EQ"]
+    elif "instrument_type" in df.columns and (df["instrument_type"].astype(str).str.upper() == "EQ").any():
+        df = df[df["instrument_type"].astype(str).str.upper() == "EQ"]
+    if df.empty:   # unknown format: fall back to every cash instrument
+        df = full
     df = df[~df["trading_symbol"].isin(INDEX_NAMES)]
     return df[["trading_symbol", "groww_symbol", "exchange_token"]].rename(columns={"trading_symbol": "symbol"}) \
         .drop_duplicates("symbol").reset_index(drop=True)
@@ -148,16 +151,17 @@ def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float
     }
 
 
-def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict) -> dict | None:
-    if a["setup"] in ("NONE",):
-        return None
-    side = "LONG" if a["setup"] in ("LONG", "BOTH") and a["score"] >= 0 else "SHORT"
+def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict) -> dict:
+    """Every analysed share gets a row. Setups below the threshold are marked 'Watch' with their levels."""
+    side = "LONG" if a["score"] >= 0 else "SHORT"
     if side == "LONG":
         entry, stop, target = a["long_entry"], a["long_stop"], a["long_target"]
         action = "BUY above"
     else:
         entry, stop, target = a["short_entry"], a["short_stop"], a["short_target"]
         action = "SELL below (intraday only)"
+    if a["setup"] == "NONE":
+        action = "Watch: " + action
     qty = share_qty(entry, stop, cfg)
     risk_budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
     return {
@@ -241,6 +245,72 @@ def with_retry(fn, tries: int = 4, base_sleep: float | None = None, sleep=None):
             sleep(wait)
 
 
+def fetch_fno_daily(groww, gsym: str, exchange: str, segment: str, now: datetime, limiter, days: int = 20) -> pd.DataFrame:
+    """Recent daily candles (with open interest) for a futures contract. Not cached."""
+    from .candles import historical_to_frame
+
+    def call():
+        limiter.acquire()
+        kw = dict(exchange=exchange, segment=segment, groww_symbol=gsym,
+                  start_time=(now - timedelta(days=days)).strftime("%Y-%m-%d %H:%M:%S"),
+                  end_time=now.strftime("%Y-%m-%d %H:%M:%S"), candle_interval="1day")
+        try:
+            return groww.get_historical_candles(**kw, timeout=30)
+        except TypeError:
+            return groww.get_historical_candles(**kw)
+
+    return historical_to_frame(with_retry(call, tries=2))
+
+
+def futures_view(fut: pd.DataFrame, spot_close: float | None) -> dict:
+    """OI buildup on the latest day and the futures premium/discount to spot."""
+    out = {"fut_close": None, "basis_pct": None, "buildup": None, "oi_change_pct": None}
+    f = fut.dropna(subset=["close"]).reset_index(drop=True) if not fut.empty else fut
+    if f.empty:
+        return out
+    out["fut_close"] = float(f["close"].iloc[-1])
+    if spot_close:
+        out["basis_pct"] = round((out["fut_close"] / spot_close - 1) * 100, 2)
+    if len(f) >= 2 and f["oi"].notna().sum() >= 2:
+        oi = pd.to_numeric(f["oi"], errors="coerce").dropna()
+        if len(oi) >= 2 and oi.iloc[-2] > 0:
+            dp = f["close"].iloc[-1] - f["close"].iloc[-2]
+            doi = (oi.iloc[-1] / oi.iloc[-2] - 1) * 100
+            out["oi_change_pct"] = round(float(doi), 1)
+            if dp > 0 and doi > 0:
+                out["buildup"] = "Long buildup"
+            elif dp < 0 and doi > 0:
+                out["buildup"] = "Short buildup"
+            elif dp > 0 and doi < 0:
+                out["buildup"] = "Short covering"
+            elif dp < 0 and doi < 0:
+                out["buildup"] = "Long unwinding"
+    return out
+
+
+BUILDUP_SCORE = {"Long buildup": (5, "futures: long buildup (price up, open interest up): fresh buying"),
+                 "Short covering": (3, "futures: short covering (price up, open interest down)"),
+                 "Short buildup": (-5, "futures: short buildup (price down, open interest up): fresh selling"),
+                 "Long unwinding": (-3, "futures: long unwinding (price down, open interest down)")}
+
+
+def commodity_universe(instruments: pd.DataFrame, today: date) -> pd.DataFrame:
+    """Nearest MCX futures contract per commodity (crude oil, gold, silver, natural gas, metals, minis...)."""
+    m = instruments[(instruments["exchange"] == "MCX") & (instruments["instrument_type"] == "FUT")].copy()
+    if m.empty:
+        return pd.DataFrame()
+    m["expiry_date"] = pd.to_datetime(m["expiry_date"], errors="coerce").dt.date
+    m = m[m["expiry_date"] >= today].sort_values("expiry_date")
+    m = m.drop_duplicates("underlying_symbol")
+    opt_names = set(instruments[(instruments["exchange"] == "MCX") &
+                                instruments["instrument_type"].isin(["CE", "PE"])]["underlying_symbol"])
+    return pd.DataFrame({"commodity": m["underlying_symbol"], "contract": m["trading_symbol"],
+                         "groww_symbol": m.get("groww_symbol"), "segment": m["segment"].fillna("COMMODITY"),
+                         "expiry": m["expiry_date"].astype(str),
+                         "lot_size": pd.to_numeric(m["lot_size"], errors="coerce"),
+                         "has_options": m["underlying_symbol"].isin(opt_names)}).reset_index(drop=True)
+
+
 def _other_build_running() -> int | None:
     """PID of another live plan build (fresh status from a different, alive process), else None."""
     import json
@@ -304,7 +374,11 @@ def price_filter(groww, symbols: list[str], cfg: dict, limiter) -> set[str]:
         for s in batch:
             v = resp.get(f"NSE_{s}")
             v = v.get("ltp") if isinstance(v, dict) else v
-            if v is not None and lo <= float(v) <= hi:
+            try:
+                price = float(v) if v is not None else None
+            except (TypeError, ValueError):
+                price = None
+            if price is None or lo <= price <= hi:   # unknown price: keep it, later filters decide
                 keep.add(s)
     return keep
 
@@ -353,8 +427,8 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                  f", up to ₹{cfg['capital'] * cfg['shares']['max_price_pct_of_capital'] / 100:,.0f}"
                  if cfg["shares"].get("max_price_pct_of_capital") else "")
 
-        targets = [(r.underlying, r.groww_symbol, True) for r in fno.itertuples(index=False)]
-        targets += [(r.symbol, r.groww_symbol, False) for r in shares.itertuples(index=False) if r.symbol not in fno_syms]
+        targets = [(r.underlying, r.groww_symbol, True, getattr(r, "exchange", ex)) for r in fno.itertuples(index=False)]
+        targets += [(r.symbol, r.groww_symbol, False, ex) for r in shares.itertuples(index=False) if r.symbol not in fno_syms]
         vix_row = inst[(inst["exchange"] == ex) & (inst["segment"] == "CASH") &
                        inst["trading_symbol"].astype(str).str.replace(" ", "").str.upper().isin(["INDIAVIX"])]
         vix_gsym = vix_row["groww_symbol"].iloc[0] if not vix_row.empty else f"{ex}-INDIAVIX"
@@ -363,9 +437,9 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         daily, failed = {}, {}   # failed: sym -> (kind, target)
 
         def get(t):
-            sym, gsym, deep = t
+            sym, gsym, deep, tex = t
             try:
-                daily[sym] = fetch_daily(groww, store, sym, gsym or f"{ex}-{sym}", now, limiter, deep, ex)
+                daily[sym] = fetch_daily(groww, store, sym, gsym or f"{tex}-{sym}", now, limiter, deep, tex)
                 failed.pop(sym, None)
             except Exception as e:
                 if is_forbidden(e):
@@ -423,6 +497,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         info = fno.set_index("underlying").to_dict("index")
         fno_rows, share_rows, analysed = [], [], {}
         skipped_analysis: list[str] = []
+        low_turnover = 0
         for sym, df in daily.items():
             try:
                 a = analyse(df, bench if sym != "NIFTY" else None)
@@ -450,10 +525,9 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                 if sym not in INDEX_NAMES:
                     t = a.get("turnover_cr")
                     if t is not None and not math.isnan(t) and t < cfg["shares"]["min_turnover_cr"]:
+                        low_turnover += 1
                         continue
-                    row = build_share_row(sym, a, sym in fno_syms, cfg)
-                    if row:
-                        share_rows.append(row)
+                    share_rows.append(build_share_row(sym, a, sym in fno_syms, cfg))
             except Exception as e:  # one bad symbol must never stop the whole plan
                 skipped_analysis.append(sym)
                 log.warning("%s: skipped in analysis (%s: %s).", sym, type(e).__name__, e)
@@ -497,8 +571,16 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
             sh_df = sh_df.reindex(sh_df["score"].abs().sort_values(ascending=False).index).reset_index(drop=True)
         store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track,
                         mood={"value": mood["value"], "zone": mood["zone"], "advice": advice(mood["value"]),
-                              "components": mood["components"]})
-        msg = (f"Plan for {pdate} ready: {len(fno_df)} F&O underlyings analysed, {len(sh_df)} share setups, "
+                              "components": mood["components"],
+                              "stats": {"shares_in_list": int(len(shares)), "downloaded": int(len(daily)),
+                                        "analysed": int(len(analysed)),
+                                        "too_short_history": max(0, int(len(daily) - len(analysed) - len(skipped_analysis))),
+                                        "low_turnover": int(low_turnover), "share_rows": int(len(share_rows)),
+                                        "share_setups": int(sum(not r["action"].startswith("Watch") for r in share_rows)),
+                                        "failed_download": int(len(failed))}})
+        n_setups = int(sum(not r["action"].startswith("Watch") for r in share_rows))
+        msg = (f"Plan for {pdate} ready: {len(fno_df)} F&O underlyings, {len(sh_df)} shares ranked "
+               f"({n_setups} with a trade setup), "
                f"track record from {len(trades)} past setups")
         if errors:
             msg += f" ({len(errors)} symbols had no data)"

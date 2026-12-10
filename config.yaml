@@ -20,7 +20,10 @@ session:                   # IST
   square_off_by: "15:10"      # exit any open position by this time
 
 universe:
-  exchange: NSE
+  exchange: NSE              # main exchange for shares
+  exchanges: [NSE, BSE]      # F&O: all NSE index + stock options, and BSE index options (SENSEX, BANKEX)
+  bse_indices_only: true
+  commodities: true          # MCX commodities in the next-day plan, if Groww serves their data
   indices: [NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY]
   include_all_fno_stocks: true
   strikes_around_atm: 10   # strikes each side of ATM to keep from the option chain

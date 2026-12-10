@@ -261,8 +261,11 @@ def render_top(fno, shares, track):
     with c2:
         st.markdown("#### Shares")
         sh = shares[shares["grade"].isin(["A", "B"])] if not shares.empty else shares
-        if sh.empty:
-            st.write("No strong share setup for tomorrow.")
+        if sh.empty and not shares.empty:
+            st.caption("No grade A/B share setup for tomorrow. Best available (weaker evidence, smaller size advised):")
+            sh = shares
+        if shares.empty:
+            explain_empty_shares()
         for _, r in sh.head(5).iterrows():
             size = (f"qty {r['qty']} (uses ₹{r['capital_used']:,.0f}, risk ₹{r['risk_rupees']:,.0f})" if r["qty"] >= 1
                     else f"doesn't fit your capital: {r.get('note', '')}")
@@ -309,17 +312,29 @@ def render_fno(fno):
         _reasons(r["reasons"])
 
 
+def explain_empty_shares():
+    stats = store.latest_mood().get("stats", {})
+    st.warning("No shares in this plan. " + (
+        f"Shares in Groww's list: {stats.get('shares_in_list', '?')}, data downloaded: {stats.get('downloaded', '?')}, "
+        f"analysed: {stats.get('analysed', '?')}, skipped for low trading value: {stats.get('low_turnover', '?')}, "
+        f"failed downloads: {stats.get('failed_download', '?')}. " if stats else "This plan was built by an older version. ")
+        + "Click Build / refresh plan now, and if it's still empty, send a screenshot of the 📜 Logs tab.")
+
+
 def render_shares(shares):
     if shares.empty:
-        st.write("No share setups.")
+        explain_empty_shares()
         return
     st.caption(f"Every liquid NSE share (price ₹{cfg['shares']['min_price']}+, average daily value ≥ ₹{cfg['shares']['min_turnover_cr']} cr). "
                f"Quantity is sized so a stop-loss costs at most ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f} "
                f"and the buy fits ₹{cfg['capital']:,.0f}; shares that don't fit are still listed with qty 0 and a note. "
                "'SELL below' ideas are intraday only (no overnight short selling).")
     f1, f2, f3, f4 = st.columns(4)
-    act = f1.multiselect("Action", sorted(shares["action"].unique()), default=sorted(shares["action"].unique()))
-    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B", "C"], key="sh_g")
+    acts = sorted(shares["action"].unique())
+    act = f1.multiselect("Action", acts, default=acts)
+    st.caption("Ranked by strength of evidence (score). 'Watch' rows are below the trade threshold: levels are shown, "
+               "but only act if price breaks them with conviction.")
+    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B", "C", "-"], key="sh_g")
     only_fno = f3.checkbox("F&O stocks only", value=False)
     only_fit = f3.checkbox(f"Only ones that fit ₹{cfg['capital']:,.0f}", value=False)
     q = f4.text_input("Search symbol", key="sh_q")

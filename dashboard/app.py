@@ -20,7 +20,7 @@ from algotrade.timeutil import is_market_open
 cfg = load_config()
 st.set_page_config(page_title="AlgoTrade", layout="wide")
 st.title("AlgoTrade")
-st.caption(f"Signals only. This tool never places orders. Capital ₹{cfg['capital']:,} · "
+st.caption(f"Signals only. This tool never places orders. Capital ₹{cfg['capital']:,.0f} · "
            f"risk per trade ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f}")
 
 
@@ -53,6 +53,16 @@ with st.sidebar:
         backend.stop()
         st.rerun()
     auto = st.checkbox("Auto-refresh every 15 s", value=is_market_open(cfg))
+    with st.expander("⚙️ Capital and risk"):
+        cap = st.number_input("Trading capital (₹)", min_value=1000, value=int(cfg["capital"]), step=1000)
+        rpt = st.number_input("Max risk per trade (% of capital)", 0.1, 20.0, float(cfg["risk"]["risk_per_trade_pct"]), 0.5)
+        dml = st.number_input("Stop for the day after losing (%)", 0.5, 30.0, float(cfg["risk"]["daily_max_loss_pct"]), 0.5)
+        st.caption(f"= up to ₹{cap * rpt / 100:,.0f} risk per trade, ₹{cap * dml / 100:,.0f} per day")
+        if st.button("Save"):
+            from algotrade.config import save_settings
+
+            save_settings(cap, rpt, dml)
+            st.success("Saved. Click Restart above, and rebuild the plan, to use the new values.")
     _last = logview.load({"Collector": backend.LOG}, max_lines=50)
     if not _last.empty:
         r0 = _last.iloc[0]
@@ -188,20 +198,18 @@ def render_top(fno, shares, track):
     with c1:
         st.markdown("#### F&O options")
         f = fno[(fno["grade"].isin(["A", "B"])) & (fno["bias"] != "No clear edge")] if not fno.empty else fno
-        if not f.empty:
-            f = f[(f["fits_capital"] != "no") | f["spread"].notna()]
         if f.empty:
             st.write("No strong F&O setup for tomorrow.")
         for _, r in f.head(5).iterrows():
             ce = r["score"] >= 0
             lvl = r["buy_ce_above"] if ce else r["buy_pe_below"]
             stop = r["ce_exit_if_below"] if ce else r["pe_exit_if_above"]
-            if r["fits_capital"] == "yes":
-                how = f"a single ATM option (1 lot ≈ ₹{r['est_lot_cost']:,.0f})"
-            elif pd.notna(r["spread"]):
-                how = f"a spread: {r['spread']} (max loss ₹{r['spread_max_loss']:,.0f})"
+            if pd.notna(r.get("est_lot_cost")):
+                how = f"ATM option, 1 lot ≈ ₹{r['est_lot_cost']:,.0f}" + ("" if r["fits_capital"] == "yes" else " (above your capital)")
+                if r["fits_capital"] != "yes" and pd.notna(r["spread"]):
+                    how += f"; or spread {r['spread']} (max loss ₹{r['spread_max_loss']:,.0f})"
             else:
-                how = "a single ATM option if 1 lot fits your capital (cost unknown: no option data saved today)"
+                how = "ATM option (lot cost unknown: no option data saved today)"
             st.success(f"**{r['underlying']}** · grade {r['grade']} · score {r['score']:+.0f}  \n"
                        f"{'BUY CE' if ce else 'BUY PE'} if it trades {'above' if ce else 'below'} **{lvl:,.2f}**; "
                        f"idea is wrong past {stop:,.2f}. Use {how}.")
@@ -213,9 +221,10 @@ def render_top(fno, shares, track):
         if sh.empty:
             st.write("No strong share setup for tomorrow.")
         for _, r in sh.head(5).iterrows():
+            size = (f"qty {r['qty']} (uses ₹{r['capital_used']:,.0f}, risk ₹{r['risk_rupees']:,.0f})" if r["qty"] >= 1
+                    else f"doesn't fit your capital: {r.get('note', '')}")
             st.success(f"**{r['symbol']}** · grade {r['grade']} · score {r['score']:+.0f}  \n"
-                       f"{r['action']} **₹{r['entry']:,.2f}**, stop ₹{r['stop_loss']:,.2f}, target ₹{r['target']:,.2f}, "
-                       f"qty {r['qty']} (uses ₹{r['capital_used']:,.0f}, risk ₹{r['risk_rupees']:,.0f})")
+                       f"{r['action']} **₹{r['entry']:,.2f}**, stop ₹{r['stop_loss']:,.2f}, target ₹{r['target']:,.2f}, {size}")
             with st.expander(f"Why {r['symbol']}?"):
                 _reasons(r["reasons"])
 
@@ -225,9 +234,10 @@ def render_fno(fno):
         st.write("No F&O analysis available.")
         return
     f1, f2, f3, f4 = st.columns(4)
-    fit = f1.checkbox(f"Affordable with ₹{cfg['capital']:,} (option or spread)", value=True)
-    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B", "C"])
-    bias = f3.multiselect("Bias", sorted(fno["bias"].unique()), default=[b for b in fno["bias"].unique() if b != "No clear edge"])
+    st.caption(f"All {len(fno)} F&O underlyings (indices and every F&O stock), whether or not they fit your capital.")
+    fit = f1.checkbox(f"Only affordable with ₹{cfg['capital']:,.0f} (option or spread)", value=False)
+    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B", "C", "-"])
+    bias = f3.multiselect("Bias", sorted(fno["bias"].unique()), default=sorted(fno["bias"].unique()))
     q = f4.text_input("Search symbol", key="fno_q")
     v = fno[fno["grade"].isin(grades) & fno["bias"].isin(bias)]
     if fit:
@@ -247,7 +257,9 @@ def render_fno(fno):
             f"- Support {r['support'] if pd.notna(r['support']) else '–'} · resistance {r['resistance'] if pd.notna(r['resistance']) else '–'}"
             f" · PCR {r['pcr'] if pd.notna(r['pcr']) else '–'} · max pain {r['max_pain'] if pd.notna(r['max_pain']) else '–'}\n"
             f"- Option activity today: {r['oi_view']}\n"
-            f"- 1 lot ≈ ₹{r['est_lot_cost'] if pd.notna(r['est_lot_cost']) else '?'} (fits: {r['fits_capital']})"
+            f"- Lot size {r['lot_size']}, 1 lot ≈ ₹{r['est_lot_cost'] if pd.notna(r['est_lot_cost']) else '?'} "
+            f"(fits your capital: {r['fits_capital']}"
+            + (f", {int(r['lots_with_your_capital'])} lot(s) possible" if pd.notna(r.get('lots_with_your_capital')) else "") + ")"
             + (f"; defined-risk alternative: **{r['spread']}**, max loss ₹{r['spread_max_loss']:,.0f}, "
                f"max profit ₹{r['spread_max_profit']:,.0f}" if pd.notna(r['spread']) else ""))
         st.markdown("**Evidence:**")
@@ -260,15 +272,19 @@ def render_shares(shares):
         return
     st.caption(f"Every liquid NSE share (price ₹{cfg['shares']['min_price']}+, average daily value ≥ ₹{cfg['shares']['min_turnover_cr']} cr). "
                f"Quantity is sized so a stop-loss costs at most ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f} "
-               f"and the buy fits ₹{cfg['capital']:,}. 'SELL below' ideas are intraday only (no overnight short selling).")
+               f"and the buy fits ₹{cfg['capital']:,.0f}; shares that don't fit are still listed with qty 0 and a note. "
+               "'SELL below' ideas are intraday only (no overnight short selling).")
     f1, f2, f3, f4 = st.columns(4)
     act = f1.multiselect("Action", sorted(shares["action"].unique()), default=sorted(shares["action"].unique()))
-    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B"], key="sh_g")
+    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B", "C"], key="sh_g")
     only_fno = f3.checkbox("F&O stocks only", value=False)
+    only_fit = f3.checkbox(f"Only ones that fit ₹{cfg['capital']:,.0f}", value=False)
     q = f4.text_input("Search symbol", key="sh_q")
     v = shares[shares["action"].isin(act) & shares["grade"].isin(grades)]
     if only_fno:
         v = v[v["in_fno"] == "yes"]
+    if only_fit and "fits_capital" in v:
+        v = v[v["fits_capital"] == "yes"]
     if q:
         v = v[v["symbol"].str.contains(q.upper())]
     st.write(f"{len(v)} setups")

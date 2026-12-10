@@ -10,10 +10,35 @@ import yaml
 ROOT = Path(__file__).resolve().parent.parent
 
 
+SETTINGS = "data/settings.json"   # dashboard overrides (capital, risk %), relative to ROOT
+
+
 def load_config(path: str | Path | None = None) -> dict:
+    """config.yaml, with capital / risk overrides saved from the dashboard (data/settings.json)."""
     path = Path(path) if path else ROOT / "config.yaml"
     with open(path, "r", encoding="utf-8") as f:
-        return yaml.safe_load(f)
+        cfg = yaml.safe_load(f)
+    try:
+        import json
+
+        o = json.loads((ROOT / SETTINGS).read_text())
+        if o.get("capital"):
+            cfg["capital"] = float(o["capital"])
+        for k in ("risk_per_trade_pct", "daily_max_loss_pct"):
+            if o.get(k):
+                cfg["risk"][k] = float(o[k])
+    except (OSError, ValueError):
+        pass
+    return cfg
+
+
+def save_settings(capital: float, risk_per_trade_pct: float, daily_max_loss_pct: float) -> None:
+    import json
+
+    p = ROOT / SETTINGS
+    p.parent.mkdir(parents=True, exist_ok=True)
+    p.write_text(json.dumps({"capital": capital, "risk_per_trade_pct": risk_per_trade_pct,
+                             "daily_max_loss_pct": daily_max_loss_pct}))
 
 
 @dataclass(frozen=True)

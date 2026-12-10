@@ -33,7 +33,7 @@ They appear on the dashboard and in the collector's console. Trades that don't f
 ## Next-day plan (after market hours)
 From 3:35 PM IST the collector builds a plan for the next trading day (or click **Build / refresh plan now**,
 or run `python -m algotrade.prep`). It covers **every F&O underlying and every liquid NSE share**
-(price ≥ ₹20, affordable with your capital, average daily value ≥ ₹5 cr; see `shares:` in `config.yaml`).
+(price ≥ ₹20 and average daily value ≥ ₹5 cr, no upper price cap; see `shares:` in `config.yaml`). Every F&O stock and index is analysed whether or not it fits your capital; affordability is shown as a label and filter. Capital and risk % can be changed in the dashboard sidebar.
 
 Each symbol gets a full analysis (`algotrade/analysis.py`): daily + weekly trend, EMA 20/50/200, ADX,
 RSI, MACD, relative strength vs NIFTY (20 and 60 days), Bollinger squeeze / NR7 / inside day,

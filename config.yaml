@@ -1,5 +1,5 @@
 # All money values in rupees. Edit these to match your account.
-capital: 10000             # your trading capital (max ₹10k)
+capital: 10000             # your trading capital (can also be changed in the dashboard sidebar)
 
 mode: signals_only         # the tool only GUIDES you; it never places orders
 
@@ -28,7 +28,7 @@ universe:
 shares:                    # next-day plan for cash-market shares
   universe: all            # all = every NSE EQ share; fno = only F&O stocks
   min_price: 20            # skip penny stocks
-  max_price_pct_of_capital: 90   # must be able to buy at least 1 share
+  max_price_pct_of_capital: null # null = no cap (analyse every share); e.g. 90 = only shares you can afford
   min_turnover_cr: 5       # average daily traded value (₹ crore) over 20 days; skips illiquid shares
   max_symbols: 2500
   backtest_symbols: 60     # most liquid symbols used for the setup track record

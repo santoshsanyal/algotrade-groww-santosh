@@ -159,12 +159,16 @@ def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict) -> dict | None:
         entry, stop, target = a["short_entry"], a["short_stop"], a["short_target"]
         action = "SELL below (intraday only)"
     qty = share_qty(entry, stop, cfg)
-    if qty < 1:
-        return None
+    risk_budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
     return {
         "symbol": sym, "grade": a["grade"], "score": a["score"], "action": action, "close": a["close"],
         "entry": entry, "stop_loss": stop, "target": target, "qty": qty,
         "capital_used": round(qty * entry), "risk_rupees": round(qty * abs(entry - stop)),
+        "fits_capital": "yes" if qty >= 1 else "no",
+        "capital_for_1_share": round(entry, 2),
+        "risk_per_share": round(abs(entry - stop), 2),
+        "note": "" if qty >= 1 else (f"1 share costs ₹{entry:,.0f}, more than your capital" if entry > cfg["capital"]
+                                    else f"risk per share ₹{abs(entry - stop):,.0f} is above your ₹{risk_budget:,.0f} limit"),
         "trend": f"{a['trend_daily']} / wk {a['trend_weekly']}", "rsi": round(a["rsi"], 1),
         "rs_vs_nifty_20d": round(a["rs20"], 1) if a["rs20"] is not None else None,
         "turnover_cr": round(a["turnover_cr"], 1) if a["turnover_cr"] else None,
@@ -210,7 +214,8 @@ def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep:
 
 def price_filter(groww, symbols: list[str], cfg: dict, limiter) -> set[str]:
     sc = cfg["shares"]
-    lo, hi = sc["min_price"], cfg["capital"] * sc["max_price_pct_of_capital"] / 100
+    cap_pct = sc.get("max_price_pct_of_capital")
+    lo, hi = sc["min_price"], (cfg["capital"] * cap_pct / 100 if cap_pct else float("inf"))
     keep = set()
     for i in range(0, len(symbols), 50):
         batch = symbols[i:i + 50]
@@ -264,8 +269,9 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         _status("running", "Checking share prices (skipping penny and unaffordable shares) ...")
         ok_price = price_filter(groww, [s for s in shares["symbol"] if s not in fno_syms], cfg, limiter)
         shares = shares[shares["symbol"].isin(ok_price | fno_syms)].head(cfg["shares"]["max_symbols"])
-        log.info("%d shares pass the price filter (₹%s to ₹%s).", len(shares), cfg["shares"]["min_price"],
-                 round(cfg["capital"] * cfg["shares"]["max_price_pct_of_capital"] / 100))
+        log.info("%d shares pass the price filter (₹%s and above%s).", len(shares), cfg["shares"]["min_price"],
+                 f", up to ₹{cfg['capital'] * cfg['shares']['max_price_pct_of_capital'] / 100:,.0f}"
+                 if cfg["shares"].get("max_price_pct_of_capital") else "")
 
         targets = [(r.underlying, r.groww_symbol, True) for r in fno.itertuples(index=False)]
         targets += [(r.symbol, r.groww_symbol, False) for r in shares.itertuples(index=False) if r.symbol not in fno_syms]

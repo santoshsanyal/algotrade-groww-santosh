@@ -150,3 +150,20 @@ def test_prep_run_forbidden(monkeypatch, tmp_path):
 def test_share_universe_filters_eq():
     u = share_universe(FakeGroww().get_all_instruments())
     assert set(u["symbol"]) == {"ABC", "XYZ", "PENNY"}
+
+
+def test_expensive_share_still_listed_with_note():
+    a = analyse(series(drift=0.004, seed=2, start=20000))
+    row = build_share_row("BIG", a, True, CFG)
+    assert row["qty"] == 0 and row["fits_capital"] == "no" and "capital" in row["note"]
+
+
+def test_settings_override(monkeypatch, tmp_path):
+    import shutil
+
+    import algotrade.config as c
+    shutil.copy(c.ROOT / "config.yaml", tmp_path / "config.yaml")
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    c.save_settings(50000, 2.0, 4.0)
+    cfg = c.load_config()
+    assert cfg["capital"] == 50000 and cfg["risk"]["risk_per_trade_pct"] == 2.0

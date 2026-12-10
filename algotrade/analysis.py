@@ -1,0 +1,264 @@
+"""Daily-chart analysis engine for shares and F&O underlyings.
+
+Everything here is a pure function of daily OHLCV candles (oldest first) so it can be
+unit-tested and backtested on history. Nothing here predicts with certainty: the score is a
+weighted summary of well-known technical evidence, and its historical hit-rate is measured in
+backtest_daily.py.
+"""
+from __future__ import annotations
+
+import math
+
+import numpy as np
+import pandas as pd
+
+from . import indicators as ind
+
+
+# ---- extra indicators -------------------------------------------------------
+def adx(df: pd.DataFrame, n: int = 14) -> pd.Series:
+    up = df["high"].diff()
+    dn = -df["low"].diff()
+    plus = np.where((up > dn) & (up > 0), up, 0.0)
+    minus = np.where((dn > up) & (dn > 0), dn, 0.0)
+    tr = ind.atr(df, 1)  # true range smoothed with alpha=1 -> raw TR
+    atr_n = tr.ewm(alpha=1 / n, adjust=False).mean()
+    pdi = 100 * pd.Series(plus, index=df.index).ewm(alpha=1 / n, adjust=False).mean() / atr_n
+    mdi = 100 * pd.Series(minus, index=df.index).ewm(alpha=1 / n, adjust=False).mean() / atr_n
+    dx = 100 * (pdi - mdi).abs() / (pdi + mdi).replace(0, np.nan)
+    return dx.ewm(alpha=1 / n, adjust=False).mean()
+
+
+def macd_hist(close: pd.Series) -> pd.Series:
+    m = ind.ema(close, 12) - ind.ema(close, 26)
+    return m - ind.ema(m, 9)
+
+
+def bb_width(close: pd.Series, n: int = 20) -> pd.Series:
+    ma, sd = close.rolling(n).mean(), close.rolling(n).std()
+    return 4 * sd / ma
+
+
+def obv(df: pd.DataFrame) -> pd.Series:
+    sign = np.sign(df["close"].diff().fillna(0))
+    return (sign * df["volume"].fillna(0)).cumsum()
+
+
+def weekly(df: pd.DataFrame) -> pd.DataFrame:
+    w = df.set_index(pd.to_datetime(df["time"])).resample("W-FRI").agg(
+        {"open": "first", "high": "max", "low": "min", "close": "last", "volume": "sum"}).dropna()
+    return w.reset_index()
+
+
+# ---- support / resistance ---------------------------------------------------
+def swing_levels(df: pd.DataFrame, k: int = 3, lookback: int = 120) -> tuple[list[float], list[float]]:
+    """Fractal swing highs/lows (highest/lowest within k bars each side) over the lookback."""
+    d = df.tail(lookback).reset_index(drop=True)
+    win = 2 * k + 1
+    hmax = d["high"].rolling(win, center=True).max()
+    lmin = d["low"].rolling(win, center=True).min()
+    highs = d.loc[(d["high"] == hmax), "high"].astype(float).tolist()
+    lows = d.loc[(d["low"] == lmin), "low"].astype(float).tolist()
+    return highs, lows
+
+
+def cluster(levels: list[float], tol: float) -> list[tuple[float, int]]:
+    """Merge levels closer than tol; returns (level, touches) sorted by level."""
+    out: list[list[float]] = []
+    for x in sorted(levels):
+        if out and x - out[-1][-1] <= tol:
+            out[-1].append(x)
+        else:
+            out.append([x])
+    return [(float(np.mean(g)), len(g)) for g in out]
+
+
+def support_resistance(df: pd.DataFrame, atr_v: float) -> dict:
+    highs, lows = swing_levels(df)
+    lv = cluster(highs + lows, tol=max(atr_v * 0.5, 1e-9))
+    c = float(df["close"].iloc[-1])
+    above = [(x, n) for x, n in lv if x > c]
+    below = [(x, n) for x, n in lv if x < c]
+    res = min(above, key=lambda t: t[0]) if above else None
+    sup = max(below, key=lambda t: t[0]) if below else None
+    return {
+        "resistance": res[0] if res else None, "resistance_touches": res[1] if res else 0,
+        "support": sup[0] if sup else None, "support_touches": sup[1] if sup else 0,
+    }
+
+
+# ---- candlestick / chart patterns --------------------------------------------
+def candle_patterns(df: pd.DataFrame) -> list[str]:
+    if len(df) < 8:
+        return []
+    o, h, l, c = (df[k].astype(float).to_numpy() for k in ("open", "high", "low", "close"))
+    pats = []
+    body, rng = abs(c[-1] - o[-1]), max(h[-1] - l[-1], 1e-9)
+    upper, lower = h[-1] - max(o[-1], c[-1]), min(o[-1], c[-1]) - l[-1]
+    if c[-1] > o[-1] and c[-2] < o[-2] and c[-1] >= o[-2] and o[-1] <= c[-2]:
+        pats.append("bullish engulfing")
+    if c[-1] < o[-1] and c[-2] > o[-2] and c[-1] <= o[-2] and o[-1] >= c[-2]:
+        pats.append("bearish engulfing")
+    if lower >= 2 * body and upper <= body and body / rng < 0.4:
+        pats.append("hammer")
+    if upper >= 2 * body and lower <= body and body / rng < 0.4:
+        pats.append("shooting star")
+    if body / rng < 0.1:
+        pats.append("doji")
+    if h[-1] <= h[-2] and l[-1] >= l[-2]:
+        pats.append("inside day")
+    if (h[-7:] - l[-7:]).argmin() == 6:
+        pats.append("NR7")
+    if l[-1] > h[-2]:
+        pats.append("gap up")
+    if h[-1] < l[-2]:
+        pats.append("gap down")
+    return pats
+
+
+# ---- main analysis ---------------------------------------------------------
+def analyse(df: pd.DataFrame, bench: pd.DataFrame | None = None) -> dict | None:
+    """Full analysis of one symbol. Returns None if there is too little history."""
+    df = df.dropna(subset=["open", "high", "low", "close"]).reset_index(drop=True)
+    if len(df) < 60:
+        return None
+    if "volume" not in df:
+        df["volume"] = np.nan
+    df["volume"] = pd.to_numeric(df["volume"], errors="coerce")
+    close = df["close"].astype(float)
+    c = float(close.iloc[-1])
+    a = float(ind.atr(df, 14).iloc[-1])
+    e20, e50 = ind.ema(close, 20), ind.ema(close, 50)
+    e200 = ind.ema(close, 200) if len(df) >= 200 else ind.ema(close, 100)
+    adx_v = float(adx(df).iloc[-1])
+    rsi_v = float(ind.rsi(close).iloc[-1])
+    mh = macd_hist(close)
+    bbw = bb_width(close)
+    bbw_pct = float((bbw.tail(120) <= bbw.iloc[-1]).mean() * 100) if bbw.notna().sum() > 30 else None
+    vol = df["volume"]
+    avg_vol20 = float(vol.tail(21).iloc[:-1].mean()) if vol.notna().any() else math.nan
+    vol_ratio = float(vol.iloc[-1] / avg_vol20) if avg_vol20 and not math.isnan(avg_vol20) else None
+    turnover_cr = float((close * vol).tail(20).mean() / 1e7) if vol.notna().any() else None
+    ch = close.diff().tail(20)
+    v20 = vol.tail(20)
+    up_v, dn_v = float(v20[ch > 0].sum()), float(v20[ch < 0].sum())
+    accum = up_v / dn_v if dn_v > 0 else None
+    obv_s = obv(df)
+    obv_up = bool(obv_s.iloc[-1] > obv_s.tail(20).mean())
+    hi_n, lo_n = float(df["high"].tail(250).max()), float(df["low"].tail(250).min())
+    hi20, lo20 = float(df["high"].tail(21).iloc[:-1].max()), float(df["low"].tail(21).iloc[:-1].min())
+
+    w = weekly(df)
+    wk_trend = "SIDEWAYS"
+    if len(w) >= 12:
+        we10, we20 = ind.ema(w["close"], 10).iloc[-1], ind.ema(w["close"], 20 if len(w) >= 25 else 10).iloc[-1]
+        wc = w["close"].iloc[-1]
+        wk_trend = "UP" if wc > we10 >= we20 * 0.995 else "DOWN" if wc < we10 <= we20 * 1.005 else "SIDEWAYS"
+    d_trend = "UP" if c > e20.iloc[-1] > e50.iloc[-1] else "DOWN" if c < e20.iloc[-1] < e50.iloc[-1] else "SIDEWAYS"
+
+    def ret(n):
+        return float(close.iloc[-1] / close.iloc[-1 - n] - 1) * 100 if len(close) > n else None
+
+    rs20 = rs60 = None
+    if bench is not None and len(bench) > 61:
+        b = bench["close"].astype(float)
+        rs20 = ret(20) - float(b.iloc[-1] / b.iloc[-21] - 1) * 100
+        rs60 = ret(60) - float(b.iloc[-1] / b.iloc[-61] - 1) * 100
+
+    sr = support_resistance(df, a)
+    pats = candle_patterns(df)
+    last, prev = df.iloc[-1], df.iloc[-2]
+
+    # ---- combined score (-100..+100) with reasons --------------------------
+    score, reasons = 0.0, []
+
+    def add(pts, why):
+        nonlocal score
+        score += pts
+        reasons.append(("+" if pts > 0 else "−") + " " + why)
+
+    if d_trend == "UP":
+        add(15, "daily uptrend (price > EMA20 > EMA50)")
+    elif d_trend == "DOWN":
+        add(-15, "daily downtrend (price < EMA20 < EMA50)")
+    if wk_trend == "UP":
+        add(10, "weekly chart trending up")
+    elif wk_trend == "DOWN":
+        add(-10, "weekly chart trending down")
+    if c > e200.iloc[-1]:
+        add(5, "above long-term average")
+    else:
+        add(-5, "below long-term average")
+    if adx_v >= 25:
+        add(5 if d_trend == "UP" else -5 if d_trend == "DOWN" else 0.0001, f"strong trend (ADX {adx_v:.0f})")
+    if mh.iloc[-1] > 0 and mh.iloc[-1] > mh.iloc[-2]:
+        add(5, "momentum rising (MACD)")
+    elif mh.iloc[-1] < 0 and mh.iloc[-1] < mh.iloc[-2]:
+        add(-5, "momentum falling (MACD)")
+    if rsi_v >= 75:
+        add(-5, f"overbought (RSI {rsi_v:.0f}), risk of pullback")
+    elif rsi_v <= 25:
+        add(5, f"oversold (RSI {rsi_v:.0f}), bounce possible")
+    elif 55 <= rsi_v < 75:
+        add(5, f"healthy bullish momentum (RSI {rsi_v:.0f})")
+    elif 25 < rsi_v <= 45:
+        add(-5, f"weak momentum (RSI {rsi_v:.0f})")
+    if rs20 is not None:
+        if rs20 > 3 and (rs60 or 0) > 0:
+            add(10, f"outperforming NIFTY ({rs20:+.1f}% vs index over 20 days)")
+        elif rs20 < -3 and (rs60 or 0) < 0:
+            add(-10, f"underperforming NIFTY ({rs20:+.1f}% vs index over 20 days)")
+    if accum is not None:
+        if accum > 1.3 and obv_up:
+            add(10, "buyers in control: more volume on up days (accumulation)")
+        elif accum < 0.77 and not obv_up:
+            add(-10, "sellers in control: more volume on down days (distribution)")
+    if vol_ratio and vol_ratio > 1.5:
+        add(5 if c > float(prev["close"]) else -5, f"volume {vol_ratio:.1f}x average today")
+    if c >= 0.97 * hi_n:
+        add(10, "near its 52-week / multi-month high (no overhead supply)")
+    if c <= 1.03 * lo_n:
+        add(-10, "near its 52-week / multi-month low")
+    for p in pats:
+        pts = {"bullish engulfing": 5, "hammer": 3, "gap up": 3, "bearish engulfing": -5, "shooting star": -3,
+               "gap down": -3}.get(p)
+        if pts:
+            add(pts, f"{p} candle")
+    squeeze = (bbw_pct is not None and bbw_pct <= 15) or "NR7" in pats or "inside day" in pats
+    if squeeze:
+        reasons.append("• volatility squeeze (tight range): a bigger move is likely soon, direction from trend")
+    score = max(-100.0, min(100.0, score))
+
+    # ---- setups for the next session ---------------------------------------
+    buf = 0.1 * a
+    long_entry = float(last["high"]) + buf
+    long_stop = max(float(last["low"]), long_entry - a)
+    short_entry = float(last["low"]) - buf
+    short_stop = min(float(last["high"]), short_entry + a)
+    if sr["resistance"] and sr["resistance"] - c < 0.5 * a and sr["resistance"] > long_entry - buf:
+        long_entry = sr["resistance"] + buf      # breakout must clear nearby resistance
+        long_stop = max(long_stop, long_entry - a)
+    setup = "NONE"
+    if score >= 35:
+        setup = "LONG"
+    elif score <= -35:
+        setup = "SHORT"
+    elif squeeze and abs(score) < 35:
+        setup = "BOTH"
+    grade = "A" if abs(score) >= 60 else "B" if abs(score) >= 45 else "C" if abs(score) >= 35 else "-"
+
+    return {
+        "close": c, "change_pct": (c / float(prev["close"]) - 1) * 100, "atr": a, "atr_pct": a / c * 100,
+        "trend_daily": d_trend, "trend_weekly": wk_trend, "adx": adx_v, "rsi": rsi_v,
+        "macd_hist": float(mh.iloc[-1]), "bb_width_pct": bbw_pct, "squeeze": squeeze,
+        "vol_ratio": vol_ratio, "turnover_cr": turnover_cr, "accum_ratio": accum,
+        "rs20": rs20, "rs60": rs60, "high_52w": hi_n, "low_52w": lo_n, "high_20d": hi20, "low_20d": lo20,
+        "ema20": float(e20.iloc[-1]), "ema50": float(e50.iloc[-1]), "ema_long": float(e200.iloc[-1]),
+        **sr, "patterns": ", ".join(pats),
+        "score": round(score, 1), "grade": grade, "setup": setup,
+        "long_entry": round(long_entry, 2), "long_stop": round(long_stop, 2),
+        "long_target": round(long_entry + 2 * (long_entry - long_stop), 2),
+        "short_entry": round(short_entry, 2), "short_stop": round(short_stop, 2),
+        "short_target": round(short_entry - 2 * (short_stop - short_entry), 2),
+        "reasons": "\n".join(reasons),
+    }

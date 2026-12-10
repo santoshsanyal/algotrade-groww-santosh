@@ -31,13 +31,22 @@ They appear on the dashboard and in the collector's console. Trades that don't f
 **Not yet backtested.** Treat them as paper trades until the step-2 backtest results are in.
 
 ## Next-day plan (after market hours)
-From 3:35 PM IST the collector builds a plan for the next trading day (or click **Build / refresh plan now**
-in the 🗓️ Next-day plan tab, or run `python -m algotrade.prep`). It shows:
-- **Options:** for every F&O underlying, the level above which to consider BUY CE and below which BUY PE,
-  where the idea is wrong, a spot target, bias (trend), PCR / max pain / OI walls from today, and whether one lot
-  fits your capital.
-- **Equity (cash stocks):** long breakout ideas (uptrend + tight range / inside day / near 20-day high) with buy-above,
-  stop-loss, target and quantity sized to your capital and risk per trade.
+From 3:35 PM IST the collector builds a plan for the next trading day (or click **Build / refresh plan now**,
+or run `python -m algotrade.prep`). It covers **every F&O underlying and every liquid NSE share**
+(price ≥ ₹20, affordable with your capital, average daily value ≥ ₹5 cr; see `shares:` in `config.yaml`).
+
+Each symbol gets a full analysis (`algotrade/analysis.py`): daily + weekly trend, EMA 20/50/200, ADX,
+RSI, MACD, relative strength vs NIFTY (20 and 60 days), Bollinger squeeze / NR7 / inside day,
+accumulation vs distribution volume and OBV, swing support/resistance, 52-week high/low proximity,
+candlestick patterns, and a combined score (−100 to +100, grade A/B/C) with plain-language reasons.
+F&O adds today's OI behaviour (put vs call writing), PCR change, max pain, ATM IV and IV percentile,
+one-lot cost, and a defined-risk debit spread when a single option doesn't fit.
+
+Dashboard sub-tabs: ⭐ Top picks · 📊 F&O options · 🏦 Shares · 🧪 Track record (backtest of the same setups
+on recent history: trigger rate, win rate, average R) · 🔍 Deep-dive chart for any symbol.
+
+Not available from Groww's API, so not used: delivery %, sector classification, FII/DII data.
+First run downloads ~1 year of daily data and can take 10–15 minutes; later runs use a local cache.
 
 ## Setup (Windows/macOS/Linux)
 Works with **Python 3.9 to 3.12** (the Mac's built-in Python 3.9 is fine). Avoid 3.13: a `growwapi` dependency fails to build there.
@@ -78,7 +87,9 @@ pytest -q                          # unit tests
 | `algotrade/live.py` | Feed subscriptions + rate-limited option-chain polling into SQLite |
 | `algotrade/candles.py`, `indicators.py` | Candle builder, EMA/RSI/ATR/VWAP/Supertrend/opening range |
 | `algotrade/breakout.py` | Breakout detector (ORB, PDH/PDL, range) and trade-card builder |
-| `algotrade/prep.py` | Next-day plan: daily levels, option setups, equity ideas |
+| `algotrade/analysis.py` | Daily/weekly analysis engine and combined score |
+| `algotrade/backtest_daily.py` | Track record of next-day setups |
+| `algotrade/prep.py` | Next-day plan for F&O and all liquid shares |
 | `algotrade/risk.py` | Lot sizing from stop distance, daily loss / trade-count guard |
 | `dashboard/app.py` | Streamlit scanner, chart, option chain and OI view |
 

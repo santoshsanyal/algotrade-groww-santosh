@@ -124,7 +124,7 @@ def render_live():
 def render_plan():
     st.caption("Built after the market closes (from 3:35 PM IST) from daily candles and today's option-chain data. "
                "Levels are conditional: act only if price actually breaks them tomorrow.")
-    pdate, built, opts, eq = store.latest_plan()
+    pdate, built, fno, shares, track = store.latest_plan()
     status = prep_status()
     building = status.get("state") == "running" and backend._alive(int(status.get("pid") or 0))
     c1, c2 = st.columns([3, 1])
@@ -154,44 +154,182 @@ def render_plan():
             st.code("\n".join(lines[-20:]), language=None, wrap_lines=True)
     if not pdate:
         return
+    sub = st.tabs(["⭐ Top picks", "📊 F&O options", "🏦 Shares", "🧪 Track record", "🔍 Deep-dive"])
+    with sub[0]:
+        render_top(fno, shares, track)
+    with sub[1]:
+        render_fno(fno)
+    with sub[2]:
+        render_shares(shares)
+    with sub[3]:
+        render_track(track)
+    with sub[4]:
+        render_deep(fno, shares)
 
-    st.subheader("Options: tomorrow's breakout levels")
-    f1, f2, f3 = st.columns(3)
-    only_fit = f1.checkbox(f"Only lots that fit ₹{cfg['capital']:,}", value=True)
-    only_idx = f2.checkbox("Indices only", value=False)
-    only_edge = f3.checkbox("Hide 'No clear edge'", value=True)
-    o = opts.copy()
-    if not o.empty:
-        if only_fit:
-            o = o[o["fits_capital"] != "no"]
-        if only_idx:
-            o = o[o["underlying"].isin(["NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50"])]
-        if only_edge:
-            o = o[o["bias"] != "No clear edge"]
-        st.dataframe(o, width="stretch", hide_index=True)
-        if not o.empty:
-            sym = st.selectbox("Explain a setup", list(o["underlying"]))
-            r = o[o["underlying"] == sym].iloc[0]
-            st.markdown(
-                f"**{sym}** closed at {r['close']:,.2f}. Bias: **{r['bias']}**.\n\n"
-                f"- If it trades **above {r['buy_ce_above']:,.2f}** after 9:30 → consider **BUY CE** (ATM). "
-                f"Idea is wrong if it falls back below {r['ce_invalid_below']:,.2f}. Spot target ≈ {r['ce_target_spot']:,.2f}.\n"
-                f"- If it trades **below {r['buy_pe_below']:,.2f}** after 9:30 → consider **BUY PE** (ATM). "
-                f"Idea is wrong if it climbs back above {r['pe_invalid_above']:,.2f}. Spot target ≈ {r['pe_target_spot']:,.2f}.\n"
-                f"- Lot size {r['lot_size']}, estimated 1-lot cost ₹{r['est_lot_cost'] if pd.notna(r['est_lot_cost']) else '?'} "
-                f"(fits capital: {r['fits_capital']}).\n"
-                + (f"- Notes: {r['notes']}\n" if r['notes'] else "")
-                + "\nThe live tab will alert you with exact strike, entry, stop-loss and lots if the breakout happens.")
-    else:
-        st.write("No option setups.")
 
-    st.subheader("Equity (cash stocks): breakout buy ideas")
-    st.caption(f"Long only. Quantity sized so a stop-loss hit costs at most ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f} "
-               f"and the position fits ₹{cfg['capital']:,}. Place a buy-stop above 'buy_above' only if it triggers.")
-    if eq.empty:
-        st.write("No equity setups met the rules for tomorrow.")
-    else:
-        st.dataframe(eq, width="stretch", hide_index=True)
+def _reasons(text):
+    icons = {"+ ": "🟢 ", "− ": "🔴 ", "• ": "🔵 "}
+    lines = [icons.get(r[:2], "") + (r[2:] if r[:2] in icons else r) for r in str(text or "").splitlines() if r.strip()]
+    st.markdown("  \n".join(lines) or "–")
+
+
+def render_top(fno, shares, track):
+    st.caption("Strongest setups by combined score. Grade A ≥ 60, B ≥ 45, C ≥ 35 (out of 100). "
+               "Act only if the level actually breaks after 9:30. Not a guarantee: check the Track record tab.")
+    if not track.empty:
+        t = track[track["triggered"] > 0]
+        if not t.empty:
+            tot = t["triggered"].sum()
+            wr = (t["win_rate_%"] * t["triggered"]).sum() / tot
+            ar = (t["avg_R"] * t["triggered"]).sum() / tot
+            st.info(f"On the last {cfg['shares']['backtest_days']} days of data, these setups triggered {tot} times: "
+                    f"won {wr:.0f}% of the time, average {ar:+.2f}R per trade (1R = your planned risk).")
+    c1, c2 = st.columns(2)
+    with c1:
+        st.markdown("#### F&O options")
+        f = fno[(fno["grade"].isin(["A", "B"])) & (fno["bias"] != "No clear edge")] if not fno.empty else fno
+        if not f.empty:
+            f = f[(f["fits_capital"] != "no") | f["spread"].notna()]
+        if f.empty:
+            st.write("No strong F&O setup for tomorrow.")
+        for _, r in f.head(5).iterrows():
+            ce = r["score"] >= 0
+            lvl = r["buy_ce_above"] if ce else r["buy_pe_below"]
+            stop = r["ce_exit_if_below"] if ce else r["pe_exit_if_above"]
+            if r["fits_capital"] == "yes":
+                how = f"a single ATM option (1 lot ≈ ₹{r['est_lot_cost']:,.0f})"
+            elif pd.notna(r["spread"]):
+                how = f"a spread: {r['spread']} (max loss ₹{r['spread_max_loss']:,.0f})"
+            else:
+                how = "a single ATM option if 1 lot fits your capital (cost unknown: no option data saved today)"
+            st.success(f"**{r['underlying']}** · grade {r['grade']} · score {r['score']:+.0f}  \n"
+                       f"{'BUY CE' if ce else 'BUY PE'} if it trades {'above' if ce else 'below'} **{lvl:,.2f}**; "
+                       f"idea is wrong past {stop:,.2f}. Use {how}.")
+            with st.expander(f"Why {r['underlying']}?"):
+                _reasons(r["reasons"])
+    with c2:
+        st.markdown("#### Shares")
+        sh = shares[shares["grade"].isin(["A", "B"])] if not shares.empty else shares
+        if sh.empty:
+            st.write("No strong share setup for tomorrow.")
+        for _, r in sh.head(5).iterrows():
+            st.success(f"**{r['symbol']}** · grade {r['grade']} · score {r['score']:+.0f}  \n"
+                       f"{r['action']} **₹{r['entry']:,.2f}**, stop ₹{r['stop_loss']:,.2f}, target ₹{r['target']:,.2f}, "
+                       f"qty {r['qty']} (uses ₹{r['capital_used']:,.0f}, risk ₹{r['risk_rupees']:,.0f})")
+            with st.expander(f"Why {r['symbol']}?"):
+                _reasons(r["reasons"])
+
+
+def render_fno(fno):
+    if fno.empty:
+        st.write("No F&O analysis available.")
+        return
+    f1, f2, f3, f4 = st.columns(4)
+    fit = f1.checkbox(f"Affordable with ₹{cfg['capital']:,} (option or spread)", value=True)
+    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B", "C"])
+    bias = f3.multiselect("Bias", sorted(fno["bias"].unique()), default=[b for b in fno["bias"].unique() if b != "No clear edge"])
+    q = f4.text_input("Search symbol", key="fno_q")
+    v = fno[fno["grade"].isin(grades) & fno["bias"].isin(bias)]
+    if fit:
+        v = v[(v["fits_capital"] != "no") | v["spread"].notna()]
+    if q:
+        v = v[v["underlying"].str.contains(q.upper())]
+    st.dataframe(v.drop(columns=["reasons"]), width="stretch", hide_index=True, height=420)
+    if not v.empty:
+        sym = st.selectbox("Explain", list(v["underlying"]), key="fno_explain")
+        r = v[v["underlying"] == sym].iloc[0]
+        st.markdown(
+            f"**{sym}** closed at {r['close']:,.2f} · trend {r['trend']} · RSI {r['rsi']} · {r['bias']}\n\n"
+            f"- **CE plan:** if it trades above **{r['buy_ce_above']:,.2f}** after 9:30, buy an ATM CE. "
+            f"Exit if the index/stock falls back below {r['ce_exit_if_below']:,.2f}. Spot target ≈ {r['ce_spot_target']:,.2f}.\n"
+            f"- **PE plan:** if it trades below **{r['buy_pe_below']:,.2f}**, buy an ATM PE. "
+            f"Exit if it climbs back above {r['pe_exit_if_above']:,.2f}. Spot target ≈ {r['pe_spot_target']:,.2f}.\n"
+            f"- Support {r['support'] if pd.notna(r['support']) else '–'} · resistance {r['resistance'] if pd.notna(r['resistance']) else '–'}"
+            f" · PCR {r['pcr'] if pd.notna(r['pcr']) else '–'} · max pain {r['max_pain'] if pd.notna(r['max_pain']) else '–'}\n"
+            f"- Option activity today: {r['oi_view']}\n"
+            f"- 1 lot ≈ ₹{r['est_lot_cost'] if pd.notna(r['est_lot_cost']) else '?'} (fits: {r['fits_capital']})"
+            + (f"; defined-risk alternative: **{r['spread']}**, max loss ₹{r['spread_max_loss']:,.0f}, "
+               f"max profit ₹{r['spread_max_profit']:,.0f}" if pd.notna(r['spread']) else ""))
+        st.markdown("**Evidence:**")
+        _reasons(r["reasons"])
+
+
+def render_shares(shares):
+    if shares.empty:
+        st.write("No share setups.")
+        return
+    st.caption(f"Every liquid NSE share (price ₹{cfg['shares']['min_price']}+, average daily value ≥ ₹{cfg['shares']['min_turnover_cr']} cr). "
+               f"Quantity is sized so a stop-loss costs at most ₹{cfg['capital'] * cfg['risk']['risk_per_trade_pct'] / 100:,.0f} "
+               f"and the buy fits ₹{cfg['capital']:,}. 'SELL below' ideas are intraday only (no overnight short selling).")
+    f1, f2, f3, f4 = st.columns(4)
+    act = f1.multiselect("Action", sorted(shares["action"].unique()), default=sorted(shares["action"].unique()))
+    grades = f2.multiselect("Grade", ["A", "B", "C", "-"], default=["A", "B"], key="sh_g")
+    only_fno = f3.checkbox("F&O stocks only", value=False)
+    q = f4.text_input("Search symbol", key="sh_q")
+    v = shares[shares["action"].isin(act) & shares["grade"].isin(grades)]
+    if only_fno:
+        v = v[v["in_fno"] == "yes"]
+    if q:
+        v = v[v["symbol"].str.contains(q.upper())]
+    st.write(f"{len(v)} setups")
+    st.dataframe(v.drop(columns=["reasons"]), width="stretch", hide_index=True, height=480)
+    if not v.empty:
+        sym = st.selectbox("Explain", list(v["symbol"]), key="sh_explain")
+        r = v[v["symbol"] == sym].iloc[0]
+        st.markdown(f"**{sym}**: {r['action']} **₹{r['entry']:,.2f}**, stop-loss ₹{r['stop_loss']:,.2f}, "
+                    f"target ₹{r['target']:,.2f}, quantity {r['qty']}.")
+        _reasons(r["reasons"])
+
+
+def render_track(track):
+    st.caption("How the same setups did on past data: for each past day with a setup, the next day is simulated "
+               "(entry only if the level breaks; stop assumed hit first if both stop and target are touched; "
+               "otherwise exit at the close; ~0.1% costs). R = multiples of the planned risk. "
+               "This is the share/index move, not option P&L, and past results don't guarantee future ones.")
+    if track.empty:
+        st.write("No track record yet.")
+        return
+    st.dataframe(track, width="stretch", hide_index=True)
+    bad = track[(track["triggered"] >= 10) & (track["avg_R"] <= 0)]
+    if not bad.empty:
+        st.warning("Setups with a negative average lately: " + ", ".join(
+            f"{r.setup}/{r.side} grade {r.grade}" for r in bad.itertuples()) + ". Be extra selective with these.")
+
+
+def render_deep(fno, shares):
+    from algotrade.analysis import analyse
+
+    syms = sorted(set(store.query("SELECT DISTINCT symbol FROM daily_candles")["symbol"]))
+    if not syms:
+        st.write("No daily data cached yet.")
+        return
+    sym = st.selectbox("Symbol", syms, index=syms.index("NIFTY") if "NIFTY" in syms else 0, key="deep_sym")
+    df = store.load_daily(sym)
+    bench = store.load_daily("NIFTY") if sym != "NIFTY" else None
+    a = analyse(df, bench)
+    if not a:
+        st.write("Not enough history for this symbol yet.")
+        return
+    c = st.columns(6)
+    for col, (label, val) in zip(c, [("Score", f"{a['score']:+.0f} ({a['grade']})"), ("Trend", f"{a['trend_daily']} / wk {a['trend_weekly']}"),
+                                     ("RSI", f"{a['rsi']:.0f}"), ("ADX", f"{a['adx']:.0f}"),
+                                     ("ATR", f"{a['atr_pct']:.1f}%"),
+                                     ("vs NIFTY 20d", f"{a['rs20']:+.1f}%" if a["rs20"] is not None else "–")]):
+        col.metric(label, val)
+    d = df.tail(130)
+    from algotrade import indicators as ind
+    fig = go.Figure(go.Candlestick(x=d["time"], open=d["open"], high=d["high"], low=d["low"], close=d["close"], name=sym))
+    fig.add_scatter(x=d["time"], y=ind.ema(df["close"], 20).tail(130), name="EMA20", line=dict(width=1))
+    fig.add_scatter(x=d["time"], y=ind.ema(df["close"], 50).tail(130), name="EMA50", line=dict(width=1))
+    for y, name, color in [(a["support"], "support", "#2ca02c"), (a["resistance"], "resistance", "#d62728"),
+                           (a["long_entry"], "buy above", "#1f77b4"), (a["short_entry"], "sell below", "#ff7f0e")]:
+        if y:
+            fig.add_hline(y=y, line_dash="dot", line_color=color, annotation_text=f"{name} {y:,.2f}")
+    fig.update_layout(height=480, margin=dict(l=10, r=10, t=30, b=10), xaxis_rangeslider_visible=False)
+    st.plotly_chart(fig, width="stretch")
+    st.markdown(f"**Patterns:** {a['patterns'] or 'none'} · **Volume** {a['vol_ratio']:.1f}x average" if a["vol_ratio"] else
+                f"**Patterns:** {a['patterns'] or 'none'}")
+    _reasons(a["reasons"])
 
 
 # ---- logs tab -----------------------------------------------------------------

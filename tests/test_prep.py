@@ -1,124 +1,152 @@
+import json
 from datetime import datetime
 
 import numpy as np
 import pandas as pd
+import pytest
 
+from algotrade.analysis import analyse, candle_patterns, cluster, support_resistance
+from algotrade.backtest_daily import backtest_symbol, simulate_next_day, summarise
 from algotrade.config import load_config
-from algotrade.prep import build_plan, equity_idea, levels, plan_date_for
+from algotrade.prep import build_share_row, fno_context, plan_date_for, run, share_qty, share_universe, spread_idea
+from algotrade.ratelimit import RateLimiter
+from algotrade.storage import Store
 from algotrade.timeutil import IST
 
+CFG = load_config()
 
-def daily(trend=1.0, n=60, last_range=None, start=500.0):
-    t = pd.date_range("2026-09-01", periods=n, freq="B", tz=IST)
-    close = start + np.arange(n) * trend + np.where(np.arange(n) % 2, -1.5, 1.5) * abs(trend) * 2
-    df = pd.DataFrame({"time": t, "open": close - 0.5 * trend, "high": close + 4, "low": close - 4,
-                       "close": close, "volume": 1000})
-    if last_range:
-        df.loc[n - 1, "high"] = df.loc[n - 1, "close"] + last_range / 2
-        df.loc[n - 1, "low"] = df.loc[n - 1, "close"] - last_range / 2
-    return df
+
+def series(n=260, drift=0.001, vol=0.012, seed=1, start=500.0):
+    rng = np.random.default_rng(seed)
+    c = start * np.exp(np.cumsum(rng.normal(drift, vol, n)))
+    o = np.r_[c[0], c[:-1]]
+    h = np.maximum(o, c) * (1 + rng.uniform(0, 0.008, n))
+    l = np.minimum(o, c) * (1 - rng.uniform(0, 0.008, n))
+    return pd.DataFrame(dict(time=pd.date_range("2025-12-01", periods=n, freq="B", tz=IST),
+                             open=o, high=h, low=l, close=c, volume=rng.integers(200000, 400000, n).astype(float)))
 
 
 def test_plan_date():
     assert plan_date_for(datetime(2026, 12, 10, 16, 0, tzinfo=IST)).isoformat() == "2026-12-11"
-    assert plan_date_for(datetime(2026, 12, 11, 16, 0, tzinfo=IST)).isoformat() == "2026-12-14"   # Fri -> Mon
-    assert plan_date_for(datetime(2026, 12, 14, 8, 0, tzinfo=IST)).isoformat() == "2026-12-14"    # Mon pre-open
+    assert plan_date_for(datetime(2026, 12, 11, 16, 0, tzinfo=IST)).isoformat() == "2026-12-14"
+    assert plan_date_for(datetime(2026, 12, 14, 8, 0, tzinfo=IST)).isoformat() == "2026-12-14"
 
 
-def test_levels_and_equity_idea_for_10k():
-    lv = levels(daily(trend=0.5, last_range=2))
-    assert lv["trend"] == "UP" and lv["nr7"] and lv["inside_day"]
-    cfg = load_config()
-    idea = equity_idea("ABC", lv, cfg)
-    assert idea and idea["qty"] >= 1
-    assert idea["capital_used"] <= cfg["capital"]
-    assert idea["risk_rupees"] <= cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100 + 1
-    assert equity_idea("XYZ", levels(daily(trend=-0.5)), cfg) is None     # downtrend: no long idea
+def test_analyse_uptrend_vs_downtrend():
+    up, dn = analyse(series(drift=0.004, seed=2)), analyse(series(drift=-0.004, seed=3))
+    assert up["trend_daily"] == "UP" and up["score"] > 30 and up["setup"] in ("LONG", "BOTH")
+    assert dn["trend_daily"] == "DOWN" and dn["score"] < -30 and dn["setup"] in ("SHORT", "BOTH")
+    assert up["long_stop"] < up["long_entry"] < up["long_target"]
+    assert dn["short_target"] < dn["short_entry"] < dn["short_stop"]
+    assert up["reasons"] and analyse(series(n=30)) is None
 
 
-def test_build_plan_tables():
-    cfg = load_config()
-    uni = pd.DataFrame([dict(underlying="NIFTY", is_index=True, lot_size=65),
-                        dict(underlying="ABC", is_index=False, lot_size=500)])
-    chain = pd.DataFrame([dict(underlying="NIFTY", pcr=1.1, max_pain=24500, support=24400, resistance=24700)])
-    o, e = build_plan({"NIFTY": daily(trend=2, start=24400), "ABC": daily(trend=0.5, last_range=2)},
-                      uni, chain, {"NIFTY": 100.0, "ABC": 20.0}, cfg)
-    assert set(o["underlying"]) == {"NIFTY", "ABC"}
-    n = o[o["underlying"] == "NIFTY"].iloc[0]
-    assert n["buy_ce_above"] > n["close"] > n["buy_pe_below"] and n["fits_capital"] == "yes"
-    assert o[o["underlying"] == "ABC"].iloc[0]["fits_capital"] == "no"      # 20 x 500 = ₹10k > 80%
-    assert list(e["symbol"]) == ["ABC"]                                      # indices never in equity list
+def test_relative_strength_and_levels():
+    bench = series(drift=0.0, seed=5)
+    a = analyse(series(drift=0.004, seed=2), bench)
+    assert a["rs20"] is not None
+    assert cluster([100, 100.4, 105], 1) == [(100.2, 2), (105.0, 1)]
+    sr = support_resistance(series(seed=7), 5)
+    assert sr["support"] is None or sr["support"] < series(seed=7)["close"].iloc[-1]
 
 
-def test_plan_storage_roundtrip(tmp_path):
-    from algotrade.storage import Store
+def test_candle_patterns():
+    df = series(n=10)
+    df.loc[8, ["open", "close", "high", "low"]] = [105, 100, 106, 99]
+    df.loc[9, ["open", "close", "high", "low"]] = [99, 107, 108, 98]
+    assert "bullish engulfing" in candle_patterns(df)
 
-    s = Store(tmp_path / "t.db")
-    s.save_plan("2026-12-11", "2026-12-10T16:00", pd.DataFrame([{"underlying": "NIFTY", "score": 1}]), pd.DataFrame())
-    s.save_plan("2026-12-11", "2026-12-10T17:00", pd.DataFrame([{"underlying": "NIFTY", "score": 2}]), pd.DataFrame())
-    d, b, o, e = s.latest_plan()
-    assert d == "2026-12-11" and b.endswith("17:00") and list(o["score"]) == [2] and e.empty
+
+def test_simulate_next_day():
+    a = dict(long_entry=100, long_stop=95, long_target=110, short_entry=90, short_stop=95, short_target=80)
+    assert simulate_next_day(a, pd.Series(dict(open=98, high=99, low=97, close=98)), "LONG") is None
+    assert simulate_next_day(a, pd.Series(dict(open=98, high=112, low=97, close=111)), "LONG") == pytest.approx(1.98, abs=0.01)
+    assert simulate_next_day(a, pd.Series(dict(open=98, high=112, low=94, close=111)), "LONG") < -1   # stop first
+    assert simulate_next_day(a, pd.Series(dict(open=91, high=92, low=85, close=88)), "SHORT") > 0
+
+
+def test_backtest_and_summary():
+    tr = pd.DataFrame(backtest_symbol(series(drift=0.003, seed=4), None, days=40))
+    s = summarise(tr)
+    assert not s.empty and {"win_rate_%", "avg_R", "signals"} <= set(s.columns)
+
+
+def test_share_sizing_10k():
+    assert share_qty(505, 497, CFG) == int(min(300 // 8, 10000 // 505))
+    a = analyse(series(drift=0.004, seed=2))
+    row = build_share_row("ABC", a, False, CFG)
+    assert row["capital_used"] <= CFG["capital"] and row["risk_rupees"] <= 300 + 1
+
+
+def test_fno_context_and_spread():
+    cs = pd.DataFrame([dict(ts="t0", spot=100, pcr=0.9, atm=100, max_pain=100),
+                       dict(ts="t1", spot=102, pcr=1.1, atm=100, max_pain=100)])
+    rows = []
+    for ts, pe_oi in (("t0", 100), ("t1", 300)):
+        for k in (95, 100, 105, 110):
+            rows.append(dict(ts=ts, strike=k, side="CE", oi=100, ltp=max(1, 102 - k + 5), iv=15))
+            rows.append(dict(ts=ts, strike=k, side="PE", oi=pe_oi, ltp=max(1, k - 102 + 5), iv=16))
+    cr = pd.DataFrame(rows)
+    ctx = fno_context(cs, cr, pd.Series(np.linspace(10, 20, 30)))
+    assert "bullish" in ctx["oi_view"] and ctx["pcr_change"] == pytest.approx(0.2) and ctx["iv_pct"] is not None
+    sp = spread_idea(cr[cr.ts == "t1"], "CE", 102, 6, 50)
+    assert sp and sp["max_loss"] > 0 and "Buy 100 CE" in sp["text"]
 
 
 class FakeGroww:
     def __init__(self, fail=None):
         self.fail = fail
+        self.data = {"NIFTY": series(seed=11, start=24000, drift=0.0005), "ABC": series(seed=2, drift=0.004),
+                     "XYZ": series(seed=3, drift=-0.004, start=300), "PENNY": series(seed=9, start=5)}
 
     def get_all_instruments(self):
         rows = []
         for sym, tok in [("NIFTY", "26000"), ("ABC", "111")]:
             rows.append(dict(exchange="NSE", segment="FNO", instrument_type="CE", underlying_symbol=sym, strike_price="100",
-                             lot_size="65", expiry_date="2099-12-31", underlying_exchange_token=tok,
+                             lot_size="65", expiry_date="2099-12-31", underlying_exchange_token=tok, series=None,
                              exchange_token="9" + tok, groww_symbol=f"NSE-{sym}-X", trading_symbol=f"{sym}X"))
+        for sym, tok in [("NIFTY", "26000"), ("ABC", "111"), ("XYZ", "222"), ("PENNY", "333")]:
             rows.append(dict(exchange="NSE", segment="CASH", instrument_type="EQ", underlying_symbol=None, strike_price=None,
                              lot_size="1", expiry_date=None, underlying_exchange_token=None, exchange_token=tok,
-                             groww_symbol=f"NSE-{sym}", trading_symbol=sym))
+                             series="EQ" if sym != "NIFTY" else None, groww_symbol=f"NSE-{sym}", trading_symbol=sym))
         return pd.DataFrame(rows)
+
+    def get_ltp(self, segment, exchange_trading_symbols):
+        return {s: float(self.data[s[4:]]["close"].iloc[-1]) for s in exchange_trading_symbols}
 
     def get_historical_candles(self, **kw):
         if self.fail:
             raise Exception(self.fail)
-        assert kw["groww_symbol"] in ("NSE-NIFTY", "NSE-ABC")
-        d = daily(trend=0.5, last_range=2)
+        d = self.data[kw["groww_symbol"].split("-")[1]]
         return {"candles": [[int(t.timestamp()), o, h, l, c, v] for t, o, h, l, c, v in d.itertuples(index=False)]}
 
 
-CFG = load_config()
-
-
-def _patch(monkeypatch, tmp_path):
+def test_prep_run_end_to_end(monkeypatch, tmp_path):
     import algotrade.config as c
     monkeypatch.setattr(c, "ROOT", tmp_path)
-
-
-def test_prep_run_writes_status_and_plan(monkeypatch, tmp_path):
-    import json
-
-    from algotrade.prep import run
-    from algotrade.ratelimit import RateLimiter
-    from algotrade.storage import Store
-
-    _patch(monkeypatch, tmp_path)
     store = Store(tmp_path / "m.db")
-    run(FakeGroww(), store, CFG, RateLimiter(1000, 100000))
+    cfg = {**CFG, "shares": {**CFG["shares"], "min_turnover_cr": 0, "backtest_days": 20}}
+    run(FakeGroww(), store, cfg, RateLimiter(10**6, 10**7))
     st = json.loads((tmp_path / "data" / "prep_status.json").read_text())
-    assert st["state"] == "done" and "ready" in st["message"]
-    d, b, o, e = store.latest_plan()
-    assert set(o["underlying"]) == {"NIFTY", "ABC"}
+    assert st["state"] == "done", st
+    d, b, fno, shares, track = store.latest_plan()
+    assert set(fno["underlying"]) == {"NIFTY", "ABC"}
+    assert "PENNY" not in set(shares.get("symbol", []))          # price filter
+    assert "NIFTY" not in set(shares.get("symbol", []))          # indices are not shares
+    assert not track.empty
+    # second run uses the cache and still works
+    run(FakeGroww(), store, cfg, RateLimiter(10**6, 10**7))
 
 
-def test_prep_run_forbidden_shows_plain_message(monkeypatch, tmp_path):
-    import json
-
-    import pytest
-
-    from algotrade.prep import run
-    from algotrade.ratelimit import RateLimiter
-    from algotrade.storage import Store
-
-    _patch(monkeypatch, tmp_path)
+def test_prep_run_forbidden(monkeypatch, tmp_path):
+    import algotrade.config as c
+    monkeypatch.setattr(c, "ROOT", tmp_path)
     with pytest.raises(RuntimeError):
-        run(FakeGroww(fail="Access Forbidden. Your API token does not have the required roles"),
-            Store(tmp_path / "m.db"), CFG, RateLimiter(1000, 100000))
+        run(FakeGroww(fail="Access Forbidden. required roles"), Store(tmp_path / "m.db"), CFG, RateLimiter(10**6, 10**7))
     st = json.loads((tmp_path / "data" / "prep_status.json").read_text())
     assert st["state"] == "failed" and "Free Trial" in st["message"]
+
+
+def test_share_universe_filters_eq():
+    u = share_universe(FakeGroww().get_all_instruments())
+    assert set(u["symbol"]) == {"ABC", "XYZ", "PENNY"}

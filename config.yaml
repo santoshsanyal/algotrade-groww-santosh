@@ -25,6 +25,15 @@ universe:
   include_all_fno_stocks: true
   strikes_around_atm: 10   # strikes each side of ATM to keep from the option chain
 
+shares:                    # next-day plan for cash-market shares
+  universe: all            # all = every NSE EQ share; fno = only F&O stocks
+  min_price: 20            # skip penny stocks
+  max_price_pct_of_capital: 90   # must be able to buy at least 1 share
+  min_turnover_cr: 5       # average daily traded value (₹ crore) over 20 days; skips illiquid shares
+  max_symbols: 2500
+  backtest_symbols: 60     # most liquid symbols used for the setup track record
+  backtest_days: 60
+
 rate_limits:               # Groww live-data limit is 10/sec and 300/min; keep headroom
   live_data_per_sec: 4
   live_data_per_min: 240

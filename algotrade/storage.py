@@ -22,6 +22,9 @@ CREATE TABLE IF NOT EXISTS signals (time TEXT, underlying TEXT, action TEXT, tra
   entry REAL, stop_loss REAL, target REAL, exit_by TEXT, lots INT, lot_size INT, risk_rupees REAL, reason TEXT,
   status TEXT);
 CREATE TABLE IF NOT EXISTS plan_meta (plan_date TEXT PRIMARY KEY, built_at TEXT);
+CREATE TABLE IF NOT EXISTS daily_candles (symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL,
+  volume REAL, PRIMARY KEY(symbol, date));
+CREATE TABLE IF NOT EXISTS iv_history (underlying TEXT, date TEXT, atm_iv REAL, PRIMARY KEY(underlying, date));
 """
 
 
@@ -67,30 +70,58 @@ class Store:
             self.conn.execute(f"INSERT INTO signals VALUES ({','.join('?' * len(cols))})", [card[c] for c in cols])
             self.conn.commit()
 
-    def save_plan(self, plan_date: str, built_at: str, options: pd.DataFrame, equity: pd.DataFrame) -> None:
+    # ---- daily candle cache -------------------------------------------------
+    def save_daily(self, symbol: str, df: pd.DataFrame) -> None:
+        if df.empty:
+            return
+        d = pd.to_datetime(df["time"]).dt.strftime("%Y-%m-%d")
+        rows = list(zip([symbol] * len(df), d, df["open"], df["high"], df["low"], df["close"], df.get("volume", [None] * len(df))))
         with self.lock:
-            for name, df in (("plan_options", options), ("plan_equity", equity)):
-                try:
-                    self.conn.execute(f"DELETE FROM {name} WHERE plan_date=?", (plan_date,))
-                except sqlite3.OperationalError:
-                    pass  # table not created yet
-                if not df.empty:
-                    df.assign(plan_date=plan_date).to_sql(name, self.conn, if_exists="append", index=False)
-            self.conn.execute("INSERT OR REPLACE INTO plan_meta VALUES (?,?)", (plan_date, built_at))
+            self.conn.executemany("INSERT OR REPLACE INTO daily_candles VALUES (?,?,?,?,?,?,?)", rows)
             self.conn.commit()
 
-    def latest_plan(self) -> tuple[str | None, str | None, pd.DataFrame, pd.DataFrame]:
+    def load_daily(self, symbol: str) -> pd.DataFrame:
+        df = self.query("SELECT date AS time, open, high, low, close, volume FROM daily_candles WHERE symbol=? ORDER BY date",
+                        (symbol,))
+        if not df.empty:
+            df["time"] = pd.to_datetime(df["time"]).dt.tz_localize("Asia/Kolkata")
+        return df
+
+    def last_daily_date(self, symbol: str) -> str | None:
+        r = self.query("SELECT MAX(date) AS d FROM daily_candles WHERE symbol=?", (symbol,))
+        return r["d"].iloc[0] if not r.empty else None
+
+    def save_iv(self, underlying: str, date: str, iv: float) -> None:
+        with self.lock:
+            self.conn.execute("INSERT OR REPLACE INTO iv_history VALUES (?,?,?)", (underlying, date, iv))
+            self.conn.commit()
+
+    # ---- next-day plan -----------------------------------------------------
+    PLAN_TABLES = ("plan_fno", "plan_shares", "plan_track")
+
+    def save_plan(self, plan_date: str, built_at: str, fno: pd.DataFrame, shares: pd.DataFrame,
+                  track: pd.DataFrame | None = None) -> None:
+        with self.lock:
+            for name, df in zip(self.PLAN_TABLES, (fno, shares, track if track is not None else pd.DataFrame())):
+                self.conn.execute(f"DROP TABLE IF EXISTS {name}")
+                if not df.empty:
+                    df.to_sql(name, self.conn, index=False)
+            self.conn.execute("DELETE FROM plan_meta")
+            self.conn.execute("INSERT INTO plan_meta VALUES (?,?)", (plan_date, built_at))
+            self.conn.commit()
+
+    def latest_plan(self) -> tuple:
+        """(plan_date, built_at, fno, shares, track)."""
         meta = self.query("SELECT * FROM plan_meta ORDER BY plan_date DESC LIMIT 1")
         if meta.empty:
-            return None, None, pd.DataFrame(), pd.DataFrame()
-        d, b = meta["plan_date"].iloc[0], meta["built_at"].iloc[0]
+            return None, None, pd.DataFrame(), pd.DataFrame(), pd.DataFrame()
         out = []
-        for name in ("plan_options", "plan_equity"):
+        for name in self.PLAN_TABLES:
             try:
-                out.append(self.query(f"SELECT * FROM {name} WHERE plan_date=?", (d,)).drop(columns=["plan_date"]))
+                out.append(self.query(f"SELECT * FROM {name}"))
             except Exception:
                 out.append(pd.DataFrame())
-        return d, b, out[0], out[1]
+        return (meta["plan_date"].iloc[0], meta["built_at"].iloc[0], *out)
 
     def query(self, sql: str, params: tuple = ()) -> pd.DataFrame:
         with self.lock:

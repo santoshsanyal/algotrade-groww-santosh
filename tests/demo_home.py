@@ -12,7 +12,24 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 
-def build(home: Path, fast: bool = True) -> None:
+ALL_ON = dict(include_etfs=True, include_sme=True, include_bse_indices=True, commodities=True)
+
+
+def demo_session(now):
+    """The moment the demo pretends it is: inside the latest NSE session with at least 3 hours of trading
+    (today after 12:15 PM, else the previous trading day at 3:00 PM), so the Live page always has data."""
+    from algotrade.timeutil import is_trading_day, prev_trading_day
+
+    d = now.date()
+    if is_trading_day(d) and now.time() >= now.replace(hour=12, minute=15).time():
+        return min(now, now.replace(hour=15, minute=0, second=0, microsecond=0))
+    d = prev_trading_day(d)
+    return now.replace(year=d.year, month=d.month, day=d.day, hour=15, minute=0, second=0, microsecond=0)
+
+
+def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int = 0, extra_fno: int = 0):
+    """Returns the demo's 'now' (see demo_session). extras=True switches on ETFs, SME, BSE indices and MCX;
+    extra_stocks/extra_fno add a generated market of that size (stress tests)."""
     import os
 
     os.environ["ALGOTRADE_HOME"] = str(home)
@@ -35,16 +52,21 @@ def build(home: Path, fast: bool = True) -> None:
     from mockgroww import MockGroww
 
     prep.RETRY_BASE_SLEEP = prep.RETRY_PAUSE = 0
+    if extras:
+        config.save_settings(**ALL_ON)
     cfg = config.load_config()
     store = Store(home / cfg["storage"]["sqlite_path"])
-    g = MockGroww()
+    g = MockGroww(extra_stocks=extra_stocks, extra_fno=extra_fno)
     prep.run(g, store, cfg, RateLimiter(10**6, 10**7))
     # a live session: chain snapshots, 1-minute candles and two alerts
-    now = now_ist()
+    now = demo_session(now_ist())
     t0 = now.replace(hour=9, minute=15, second=0, microsecond=0)
     import numpy as np
     rng = np.random.default_rng(3)
-    for sym, ex in [("NIFTY", "NSE"), ("BANKNIFTY", "NSE"), ("SENSEX", "BSE"), ("RELIANCE", "NSE"), ("SBIN", "NSE"), ("TCS", "NSE"), ("BEL", "NSE")]:
+    live = [("NIFTY", "NSE"), ("BANKNIFTY", "NSE"), ("RELIANCE", "NSE"), ("SBIN", "NSE"), ("TCS", "NSE"), ("BEL", "NSE")]
+    if extras:
+        live.insert(2, ("SENSEX", "BSE"))
+    for sym, ex in live:
         spot, df = chain_to_frame(g.get_option_chain(ex, sym, g.expiry.isoformat()))
         df = window(df, spot, 10)
         store.chain(now.isoformat(), sym, g.expiry.isoformat(), summary(df, spot), df)
@@ -65,8 +87,18 @@ def build(home: Path, fast: bool = True) -> None:
         f"{now:%Y-%m-%d} 09:14:05,002 INFO Live price feed connected: 3 indices and 10 stocks.\n"
         f"{now:%Y-%m-%d} 09:20:05,002 INFO Live prices: 4210 updates for 13 symbols in the last 5 minutes.\n"
         f"{now:%Y-%m-%d} 09:31:00,410 INFO Option chains refreshed (round 12): 13 symbols in 4 s.\n")
+    return now
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1] if len(sys.argv) > 1 else "/tmp/algotrade-demo"))
-    print("demo ready")
+    import argparse
+
+    ap = argparse.ArgumentParser()
+    ap.add_argument("home", nargs="?", default="/tmp/algotrade-demo")
+    ap.add_argument("--extras", action="store_true", help="switch on ETFs, SME, BSE indices and MCX")
+    ap.add_argument("--stocks", type=int, default=0, help="add a generated market of this many stocks")
+    ap.add_argument("--fno", type=int, default=0, help="how many of the generated stocks have options")
+    ap.add_argument("--full", action="store_true", help="full-length track record (slower)")
+    a = ap.parse_args()
+    print("demo ready, session at", build(Path(a.home), fast=not a.full, extras=a.extras, extra_stocks=a.stocks,
+                                         extra_fno=a.fno))

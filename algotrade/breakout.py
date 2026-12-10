@@ -18,6 +18,17 @@ from datetime import date, datetime, time
 import pandas as pd
 
 from . import indicators as ind
+from .timeutil import IST
+
+
+def ist_times(s: pd.Series) -> pd.Series:
+    """Candle times as one consistent IST series, even when some carry a fixed +05:30 offset (from the database)
+    and others the Asia/Kolkata zone (live candles)."""
+    try:
+        t = pd.to_datetime(s)
+    except (ValueError, TypeError):
+        return pd.to_datetime(s, utc=True).dt.tz_convert(IST)
+    return t.dt.tz_convert(IST) if t.dt.tz is not None else t
 
 
 @dataclass
@@ -40,6 +51,7 @@ class BreakoutParams:
     range_bars: int = 12              # consolidation lookback (12 x 5m = 1 hour)
     range_max_atr: float = 2.5        # range is "tight" if its height <= this many ATRs
     atr_period: int = 14
+    session_open: time = time(9, 15)
     first_signal_after: time = time(9, 30)
     no_signal_after: time = time(14, 45)
 
@@ -65,7 +77,8 @@ class BreakoutDetector:
         if len(candles) < 3:
             return []
         df = candles.reset_index(drop=True)
-        t = pd.to_datetime(df["time"])
+        t = ist_times(df["time"])
+        df = df.assign(time=t)
         last_t = t.iloc[-1]
         bar_close_time = (last_t + pd.Timedelta(minutes=5)).time()
         if not (p.first_signal_after <= bar_close_time <= p.no_signal_after):
@@ -86,7 +99,10 @@ class BreakoutDetector:
             if level is not None and c < level - buf and prev_c >= level - buf and self._once(last_t.date(), kind, "DOWN"):
                 out.append(Breakout(last_t.to_pydatetime(), self.underlying, "DOWN", kind, level, c, a, level + p.stop_atr * a))
 
-        orb = ind.opening_range(today.assign(time=pd.to_datetime(today["time"])), p.orb_minutes)
+        # the opening range needs the day's first candles (09:15 onwards); without them it would be the range of
+        # whatever came first after a late start, so it is skipped
+        first = today["time"].min()
+        orb = ind.opening_range(today, p.orb_minutes) if first.time() <= p.session_open else None
         if orb:
             up("ORB", orb[0])
             down("ORB", orb[1])

@@ -40,12 +40,27 @@ def parse(text: str, source: str) -> pd.DataFrame:
     return pd.DataFrame(rows, columns=COLS)
 
 
+def tail_lines(path: Path, n: int, max_bytes: int = 2_000_000) -> list[str]:
+    """The last n lines of a text file, reading at most max_bytes from its end (log files can grow large)."""
+    try:
+        with open(path, "rb") as f:
+            f.seek(0, 2)
+            size = f.tell()
+            f.seek(max(0, size - max_bytes))
+            data = f.read()
+    except OSError:
+        return []
+    lines = data.decode("utf-8", errors="ignore").splitlines()
+    if size > max_bytes and lines:
+        lines = lines[1:]          # the first line is probably cut in the middle
+    return lines[-n:] if n else lines
+
+
 def load(paths: dict[str, Path], max_lines: int = 3000) -> pd.DataFrame:
     frames = []
     for source, p in paths.items():
-        try:
-            lines = Path(p).read_text(errors="ignore").splitlines()[-max_lines:]
-        except OSError:
+        lines = tail_lines(Path(p), max_lines, max_bytes=max(200_000, max_lines * 400))
+        if not lines:
             continue
         frames.append(parse("\n".join(lines), source))
     if not frames:

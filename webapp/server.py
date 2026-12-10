@@ -13,13 +13,14 @@ import subprocess
 import sys
 import threading
 from contextlib import asynccontextmanager
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
+from typing import Optional
 
 import numpy as np
 import pandas as pd
 from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -74,7 +75,7 @@ def clean(v):
         return None if math.isnan(f) or math.isinf(f) else f
     if isinstance(v, (np.bool_,)):
         return bool(v)
-    if isinstance(v, (pd.Timestamp, datetime)):
+    if isinstance(v, (pd.Timestamp, datetime, date)):
         return v.isoformat()
     if v is pd.NaT:
         return None
@@ -108,12 +109,28 @@ def prep_status() -> dict:
     return st
 
 
+def universe_view(c: dict) -> dict:
+    """What the plan covers (switches in Settings)."""
+    return {"exchange": c["universe"].get("exchange", "NSE"),
+            "include_etfs": bool(c["shares"].get("include_etfs", False)),
+            "include_sme": bool(c["shares"].get("include_sme", False)),
+            "include_bse_indices": bool(c["universe"].get("include_bse_indices", False)),
+            "commodities": bool(c["universe"].get("commodities", False))}
+
+
 def settings_view(c: dict) -> dict:
     r = c["risk"]
     return {"capital": c["capital"], "risk_per_trade_pct": r["risk_per_trade_pct"],
             "daily_max_loss_pct": r["daily_max_loss_pct"],
             "risk_per_trade": round(c["capital"] * r["risk_per_trade_pct"] / 100),
-            "daily_max_loss": round(c["capital"] * r["daily_max_loss_pct"] / 100)}
+            "daily_max_loss": round(c["capital"] * r["daily_max_loss_pct"] / 100),
+            "min_price": c["shares"].get("min_price", 20), "min_turnover_cr": c["shares"].get("min_turnover_cr", 5),
+            **universe_view(c)}
+
+
+def fast_json(obj) -> Response:
+    """Serialise with the standard library (much faster than FastAPI's encoder for a 2,000-row plan)."""
+    return Response(json.dumps(clean(obj), separators=(",", ":"), allow_nan=False), media_type="application/json")
 
 
 @app.get("/")
@@ -130,23 +147,53 @@ def status():
     pid = backend.running_pid()
     cstate = read_json(data_dir() / "collector_state.json") if pid else {}
     last = logview.load({"Collector": backend.LOG}, max_lines=60)
+    now = now_ist()
+    al = s.query("SELECT COUNT(*) AS n, MAX(time) AS last FROM signals WHERE time >= ?", (now.date().isoformat(),))
+    latest = s.query("SELECT underlying, action, trading_symbol, entry, time FROM signals WHERE time >= ? "
+                     "ORDER BY time DESC LIMIT 1", (now.date().isoformat(),))
     return clean({
-        "now": now_ist().isoformat(), "market_open": is_market_open(c),
+        "now": now.isoformat(), "market_open": is_market_open(c, now),
         "collector": {"running": bool(pid), "pid": pid, **cstate},
         "plan": {**prep_status(), "plan_date": meta["plan_date"].iloc[0] if not meta.empty else None,
                  "built_at": meta["built_at"].iloc[0] if not meta.empty else None},
+        "alerts": {"today": int(al["n"].iloc[0]) if not al.empty else 0,
+                   "last": records(latest)[0] if not latest.empty else None},
         "settings": settings_view(c),
         "last_log": last.iloc[0].to_dict() if not last.empty else None,
     })
 
 
 # ---- next-day plan -------------------------------------------------------------------------
-def _sparks(s: Store, symbols: list[str], n: int = 40) -> dict[str, list[float]]:
-    if not symbols:
-        return {}
-    df = s.query("SELECT symbol, date, close FROM daily_candles WHERE date >= date('now', '-90 days') ORDER BY date")
-    df = df[df["symbol"].isin(set(symbols))]
-    return {k: [round(float(x), 2) for x in g["close"].tail(n)] for k, g in df.groupby("symbol")}
+_spark_cache: dict = {}
+
+
+def _sparks(s: Store, built_at, n: int = 30) -> dict[str, list[float]]:
+    """Last n daily closes per symbol, for the cards' mini charts (cached per plan build)."""
+    key = (id(s), built_at)
+    if key in _spark_cache:
+        return _spark_cache[key]
+    since = (now_ist().date() - pd.Timedelta(days=75)).isoformat()
+    df = s.query("SELECT symbol, close FROM daily_candles WHERE date >= ? ORDER BY symbol, date", (since,))
+    out = {k: [round(float(x), 2) for x in g["close"].tail(n)] for k, g in df.groupby("symbol", sort=False)}
+    _spark_cache.clear()
+    _spark_cache[key] = out
+    return out
+
+
+def _visible(fno: pd.DataFrame, shares: pd.DataFrame, com: pd.DataFrame, c: dict):
+    """Apply the current Settings switches to a saved plan (switching something off hides it at once;
+    switching something on needs a rebuild to download it)."""
+    u = universe_view(c)
+    if not u["include_bse_indices"] and not fno.empty and "underlying" in fno:
+        fno = fno[~fno["underlying"].isin(["SENSEX", "BANKEX"])]
+    if not shares.empty:
+        if not u["include_etfs"] and "type" in shares:
+            shares = shares[shares["type"] != "ETF"]
+        if not u["include_sme"] and "sme" in shares:
+            shares = shares[~shares["sme"].fillna(False).astype(bool)]
+    if not u["commodities"]:
+        com = pd.DataFrame()
+    return fno, shares, com
 
 
 @app.get("/api/plan")
@@ -157,10 +204,12 @@ def plan():
     s = store()
     pdate, built, fno, shares, track = s.latest_plan()
     fno, shares = resize_plan(fno, shares, c)
-    com = s.plan_table("plan_commodities")
+    n_fno, n_stock = len(fno), int((shares["type"] != "ETF").sum()) if "type" in shares else len(shares)
+    fno, shares, com = _visible(fno, shares, s.plan_table("plan_commodities"), c)
+    hidden = {"fno": n_fno - len(fno),          # switched off in Settings since the build (SENSEX, SME ...)
+              "stocks": n_stock - (int((shares["type"] != "ETF").sum()) if "type" in shares else len(shares))}
     mood = s.latest_mood()
-    syms = list(fno.get("underlying", [])) + list(shares.get("symbol", []))
-    sp = _sparks(s, syms)
+    sp = _sparks(s, built)
     f = records(fno)
     for r in f:
         r["spark"] = sp.get(r["underlying"], [])
@@ -168,9 +217,12 @@ def plan():
     sh = records(shares)
     for r in sh:
         r["spark"] = sp.get(r["symbol"], [])
-    return {"plan_date": pdate, "built_at": built, "mood": clean(mood), "fno": f, "shares": sh,
-            "commodities": records(com), "track": records(track), "settings": settings_view(c),
-            "backtest_days": c["shares"]["backtest_days"]}
+    sk = s.plan_table("plan_skips")
+    skips = records(sk[["symbol", "stage", "reason"]]) if not sk.empty else []
+    return fast_json({"plan_date": pdate, "built_at": built, "mood": mood, "fno": f, "shares": sh,
+                      "commodities": records(com), "track": records(track), "settings": settings_view(c),
+                      "universe": universe_view(c), "skips": skips, "hidden": hidden,
+                      "backtest_days": c["shares"]["backtest_days"]})
 
 
 @app.post("/api/plan/build")
@@ -180,8 +232,9 @@ def build_plan():
         return {"started": False, "message": "A plan build is already running."}
     d = data_dir()
     d.mkdir(parents=True, exist_ok=True)
-    p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.prep"], cwd=str(config.CODE),
-                         stdout=open(d / "prep.log", "w"), stderr=subprocess.STDOUT, start_new_session=True)
+    with open(d / "prep.log", "w") as out:
+        p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.prep"], cwd=str(config.CODE),
+                             stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
     (d / "prep_status.json").write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": p.pid,
                                                     "updated": now_ist().isoformat()}))
     return {"started": True, "pid": p.pid}
@@ -230,34 +283,64 @@ def symbol(sym: str):
                  "WHERE underlying=? AND ts=(SELECT MAX(ts) FROM chain_rows WHERE underlying=?) ORDER BY strike",
                  (sym, sym))
     out["chain"] = records(cr)
-    today = now_ist().date().isoformat()
-    m1 = s.query("SELECT start, open, high, low, close FROM candles_1m WHERE symbol=? AND substr(start,1,10)=? "
-                 "ORDER BY start", (sym, today))
+    # 1-minute candles of today's session, or of the latest earlier session when today has none yet
+    last = s.query("SELECT MAX(start) AS m FROM candles_1m WHERE symbol=?", (sym,))
+    lv = last["m"].iloc[0] if not last.empty else None
+    day = str(lv)[:10] if lv else now_ist().date().isoformat()
+    m1 = s.query("SELECT start, open, high, low, close FROM candles_1m WHERE symbol=? AND start >= ? "
+                 "ORDER BY start", (sym, day))
     out["intraday"] = records(m1)
+    out["intraday_session"] = day
+    out["intraday_is_today"] = day == now_ist().date().isoformat()
     sig = s.query("SELECT * FROM signals WHERE underlying=? ORDER BY time DESC LIMIT 20", (sym,))
     out["signals"] = records(sig)
+    sk = s.plan_table("plan_skips")
+    if not sk.empty and "symbol" in sk and (sk["symbol"] == sym).any():
+        out["skip"] = records(sk[sk["symbol"] == sym][["stage", "reason"]])[0]
     if not (out["daily"] or out.get("fno") or out.get("share") or out.get("commodity") or out["chain"]):
-        raise HTTPException(404, f"No data for {sym} yet.")
+        why = out.get("skip", {}).get("reason")
+        raise HTTPException(404, f"{sym} is not in the plan: {why}." if why else
+                            f"No data for {sym}. It isn't an NSE stock or F&O symbol in Groww's list, or the plan "
+                            "hasn't been built since it was listed.")
     return clean(out)
 
 
 # ---- live market ----------------------------------------------------------------------------
+def _session_day(s: Store, today: date, market_open: bool) -> date:
+    """The session the Live page shows: today while the market is open or once today has data; otherwise the
+    latest earlier session that has data (so evenings, weekends and early mornings show the last session)."""
+    if market_open:
+        return today
+    nxt = (today + timedelta(days=1)).isoformat()
+    m = s.query("SELECT MAX(x) AS m FROM (SELECT MAX(start) AS x FROM candles_1m WHERE start < ? "
+                "UNION ALL SELECT MAX(time) AS x FROM signals WHERE time < ?)", (nxt, nxt))
+    v = m["m"].iloc[0] if not m.empty else None
+    try:
+        return date.fromisoformat(str(v)[:10]) if v else today
+    except ValueError:
+        return today
+
+
 @app.get("/api/live")
 def live():
     s = store()
-    today = now_ist().date().isoformat()
-    sig = s.query("SELECT * FROM signals WHERE substr(time,1,10)=? ORDER BY time DESC", (today,))
+    now = now_ist()
+    open_ = is_market_open(cfg(), now)
+    day = _session_day(s, now.date(), open_)
+    lo, hi = day.isoformat(), (day + timedelta(days=1)).isoformat()
+    sig = s.query("SELECT * FROM signals WHERE time >= ? AND time < ? ORDER BY time DESC", (lo, hi))
     latest = s.query("SELECT * FROM chain_summary WHERE rowid IN "
-                     "(SELECT MAX(rowid) FROM chain_summary WHERE substr(ts,1,10)=? GROUP BY underlying)", (today,))
-    last_px = s.query("SELECT symbol, close, start FROM candles_1m WHERE rowid IN "
-                      "(SELECT MAX(rowid) FROM candles_1m WHERE substr(start,1,10)=? GROUP BY symbol)", (today,))
-    first_px = s.query("SELECT symbol, open FROM candles_1m WHERE rowid IN "
-                       "(SELECT MIN(rowid) FROM candles_1m WHERE substr(start,1,10)=? GROUP BY symbol)", (today,))
-    px = last_px.merge(first_px, on="symbol", how="left") if not last_px.empty else last_px
+                     "(SELECT MAX(rowid) FROM chain_summary WHERE ts >= ? AND ts < ? GROUP BY underlying)", (lo, hi))
+    px = s.query("SELECT l.symbol, l.close, l.start, f.open FROM "
+                 "(SELECT c.symbol, c.close, c.start FROM candles_1m c JOIN (SELECT symbol, MAX(start) AS s FROM candles_1m "
+                 "  WHERE start >= ? AND start < ? GROUP BY symbol) m ON c.symbol = m.symbol AND c.start = m.s) l JOIN "
+                 "(SELECT c.symbol, c.open FROM candles_1m c JOIN (SELECT symbol, MIN(start) AS s FROM candles_1m "
+                 "  WHERE start >= ? AND start < ? GROUP BY symbol) m ON c.symbol = m.symbol AND c.start = m.s) f "
+                 "ON l.symbol = f.symbol", (lo, hi, lo, hi))
     if not px.empty:
         px["change_pct"] = (px["close"] / px["open"] - 1) * 100
-    return {"market_open": is_market_open(cfg()), "signals": records(sig), "scanner": records(latest),
-            "prices": records(px)}
+    return {"market_open": open_, "session": lo, "is_today": day == now.date(), "signals": records(sig),
+            "scanner": records(latest), "prices": records(px)}
 
 
 # ---- logs --------------------------------------------------------------------------------------
@@ -269,20 +352,32 @@ def logs(limit: int = 400):
 
 # ---- settings / collector ---------------------------------------------------------------------
 class Settings(BaseModel):
-    capital: float = Field(gt=0)
+    capital: float = Field(gt=0, le=1e12)
     risk_per_trade_pct: float = Field(gt=0, le=100)
     daily_max_loss_pct: float = Field(gt=0, le=100)
+    include_etfs: Optional[bool] = None
+    include_sme: Optional[bool] = None
+    include_bse_indices: Optional[bool] = None
+    commodities: Optional[bool] = None
+
+
+UNIVERSE_KEYS = ("include_etfs", "include_sme", "include_bse_indices", "commodities")
 
 
 @app.post("/api/settings")
 def save_settings(s: Settings):
-    config.save_settings(s.capital, s.risk_per_trade_pct, s.daily_max_loss_pct)
+    before = universe_view(cfg())
+    toggles = {k: getattr(s, k) for k in UNIVERSE_KEYS if getattr(s, k) is not None}
+    config.save_settings(s.capital, s.risk_per_trade_pct, s.daily_max_loss_pct, **toggles)
+    after = universe_view(cfg())
+    added = [k for k in UNIVERSE_KEYS if after[k] and not before[k]]
     restarted = False
-    if backend.running_pid():   # live alerts read the settings at start
+    if backend.running_pid():   # live alerts and the F&O list read the settings at start
         backend.stop()
         backend.start()
         restarted = True
-    return {"saved": True, "restarted": restarted, "settings": settings_view(cfg())}
+    return {"saved": True, "restarted": restarted, "settings": settings_view(cfg()),
+            "universe_changed": before != after, "needs_rebuild": bool(added)}
 
 
 @app.post("/api/collector/{action}")

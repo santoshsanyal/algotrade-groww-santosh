@@ -209,3 +209,11 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 .toast.ok { border-color: var(--green); } .toast.err { border-color: var(--red); }
 .skeleton { background: linear-gradient(90deg, var(--panel) 0%, var(--panel2) 50%, var(--panel) 100%); background-size: 200% 100%; animation: sk 1.2s infinite; border-radius: var(--radius); height: 180px; }
 @keyframes sk { to { background-position: -200% 0; } }
+
+/* settings switches, flags */
+.switches { border: 1px solid var(--line); border-radius: 10px; padding: 10px 12px 12px; margin: 12px 0; }
+.switches legend { padding: 0 6px; font-weight: 600; }
+.modal label.switch { flex-direction: row; gap: 10px; align-items: flex-start; margin: 6px 0; cursor: pointer; font-size: 13px; color: var(--text); }
+.modal label.switch input { width: 16px; min-width: 0; height: 16px; padding: 0; margin: 2px 0 0; accent-color: var(--blue); flex: none; }
+.amber { color: var(--amber); }
+.toast .btn { margin-left: 8px; }

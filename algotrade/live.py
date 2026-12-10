@@ -1,168 +1,186 @@
-"""Phase 1 live collector (READ-ONLY: this module never places orders).
+"""Live collector (READ-ONLY: this module never places orders).
 
-- Streams index values and F&O stock prices through GrowwFeed, builds 1-min candles.
-- Polls option chains for the whole F&O universe round-robin, within rate limits.
-- Stores everything in SQLite for the dashboard and, later, the signal engine.
+- Streams index values and F&O stock prices through GrowwFeed, and polls the REST API for any symbol the feed
+  hasn't updated recently, so prices keep flowing even if the feed is quiet. Builds 1-minute and 5-minute
+  candles and turns breakouts into BUY CE / BUY PE cards (guidance only).
+- Refreshes option chains for the whole F&O universe round-robin, within its own share of the rate limit, so
+  prices and alerts always have room.
+- Builds the next-day plan after the close.
+- Starts afresh every morning at 06:05 IST: Groww tokens expire at 06:00, and the fresh start also loads the new
+  day's instrument list and option expiries.
 
 Run:  python -m algotrade.live
 """
 from __future__ import annotations
 
 import logging
+import os
+import queue
+import sys
 import threading
 import time
-
-from datetime import timedelta
+from datetime import date, datetime, timedelta
+from datetime import time as dtime
 
 import pandas as pd
 
 from .access import ForbiddenGate
 from .auth import get_client
 from .breakout import BreakoutDetector, make_card
-from .candles import CandleBuilder, ts_from_millis
+from .candles import Candle, CandleBuilder, ts_from_millis
 from .config import ROOT, load_config
 from .instruments import fno_universe
 from .optionchain import chain_to_frame, summary, window
 from .ratelimit import RateLimiter
 from .storage import Store
-from .timeutil import is_market_open, now_ist
+from .timeutil import IST, is_market_open, is_trading_day, now_ist, parse_hhmm
 
 log = logging.getLogger("algotrade.live")
 FEED_LIMIT = 1000
+RESTART_AT = dtime(6, 5)       # daily fresh start (Groww tokens expire at 06:00 IST)
+ROWS_EVERY_S = 900             # full option-chain rows stored at most every 15 min per underlying (summary every poll)
+STALE_AFTER_S = 15.0           # poll a symbol's price when the feed hasn't updated it for this long
+LOG_ROTATE_BYTES = 5_000_000
+
+
+def next_restart(after: datetime) -> datetime:
+    t = after.replace(hour=RESTART_AT.hour, minute=RESTART_AT.minute, second=0, microsecond=0)
+    return t if t > after else t + timedelta(days=1)
+
+
+def rotate_log_if_big(limit: int = LOG_ROTATE_BYTES) -> bool:
+    """If this process writes to data/collector.log (started from the dashboard) and it has grown past `limit`,
+    move it to collector.log.1 and continue in a fresh file."""
+    from .backend import LOG
+
+    try:
+        out, cur = os.fstat(1), os.stat(LOG)
+        if (out.st_ino, out.st_dev) != (cur.st_ino, cur.st_dev) or cur.st_size < limit:
+            return False
+        os.replace(LOG, LOG.parent / (LOG.name + ".1"))
+        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o644)
+        os.dup2(fd, 1)
+        os.dup2(fd, 2)
+        os.close(fd)
+        return True
+    except OSError:
+        return False
 
 
 class Collector:
     def __init__(self, cfg: dict):
         self.cfg = cfg
+        self.started = now_ist()
         log.info("Starting the collector. Logging in to Groww ...")
         self.groww = get_client()
         log.info("Logged in to Groww.")
         self.store = Store(ROOT / cfg["storage"]["sqlite_path"])
+        try:
+            gone = self.store.prune(self.started.date().isoformat())
+            if any(gone.values()):
+                log.info("Tidied the database: removed %d old option-chain and candle rows.", sum(gone.values()))
+        except Exception as e:
+            log.warning("Could not tidy the database (%s); carrying on.", e)
         rl = cfg["rate_limits"]
-        self.limiter = RateLimiter(rl["live_data_per_sec"], rl["live_data_per_min"])
+        per_s, per_m = int(rl["live_data_per_sec"]), int(rl["live_data_per_min"])
+        share = min(90, max(10, float(rl.get("chain_share_pct", 45)))) / 100
+        self.limiter = RateLimiter(per_s, per_m)                          # everything goes through this one
+        self.chain_limiter = RateLimiter(max(1, int(per_s * share)), max(1, int(per_m * share)))   # + this for chains
         log.info("Downloading Groww's instrument list ...")
         instruments = self.groww.get_all_instruments()
-        self.universe = fno_universe(instruments, cfg)
+        self.universe = fno_universe(instruments, cfg, today=self.started.date())
+        if self.universe.empty:
+            raise RuntimeError("Groww's instrument list had no option contracts (download problem?)")
         log.info("Loaded the F&O list: %d symbols with options (%d indices, %d stocks).", len(self.universe),
                  int(self.universe["is_index"].sum()), int((~self.universe["is_index"]).sum()))
         self.token_to_symbol: dict[tuple[str, str], str] = {}
         for e, t, u in zip(self.universe["exchange"], self.universe["underlying_exchange_token"], self.universe["underlying"]):
             self.token_to_symbol[(str(e), str(t))] = u
             self.token_to_symbol[(str(e), str(u))] = u          # NSE indices stream under their name ("NIFTY")
-        self.last_tick: dict[str, float] = {}                    # symbol -> time.time() of the last price
-        self.feed_ok = False
+        self.info = self.universe.set_index("underlying").to_dict("index")
+        self.lock = threading.RLock()       # candle builders and detectors are used by several threads
+        self.stop = threading.Event()
+        self.gate = ForbiddenGate()
+        self.last_tick: dict[str, float] = {}     # symbol -> time.time() of its last price (feed or polling)
+        self.last_ts: dict[str, object] = {}      # symbol -> feed timestamp already processed (skips repeats)
+        self.feed_last = 0.0                      # time.time() of the last price that came from the feed
+        self.feed_started = False
+        self.feed = None
+        self.feed_dirty = threading.Event()
         self.polled = 0
+        self.ltp_misses: dict[str, int] = {}
+        self.bad_ltp: set[str] = set()
+        self.ticks = 0
+        self.tick_symbols: set[str] = set()
         self.builders: dict[str, CandleBuilder] = {}
         self.builders5: dict[str, CandleBuilder] = {}
         self.detectors: dict[str, BreakoutDetector] = {}
-        self.info = self.universe.set_index("underlying").to_dict("index")
-        self.stop = threading.Event()
-        self.gate = ForbiddenGate()
-        self.ticks = 0
-        self.tick_symbols: set[str] = set()
+        self.backfill_queued: set[str] = set()
+        self.jobs: queue.Queue = queue.Queue()    # ("backfill" | "check", symbol), one worker, in order
+        self.rows_saved: dict[str, float] = {}
+        self.building = False
+        self.restart_at = next_restart(self.started)
+        self._exec = os.execv
 
-    # ---- streaming prices -------------------------------------------------
-    def _on_price(self, symbol: str, ts_ms, price) -> None:
-        if price is None:
-            return
+    # ---- prices --------------------------------------------------------------------------------
+    def _session_bounds(self, d: date) -> tuple[datetime, datetime]:
+        s = self.cfg["session"]
+        return (datetime.combine(d, parse_hhmm(s["market_open"]), IST),
+                datetime.combine(d, parse_hhmm(s["market_close"]), IST) + timedelta(seconds=59))
+
+    def _on_price(self, symbol: str, ts_ms, price, from_feed: bool = False) -> None:
         try:
-            ts = ts_from_millis(float(ts_ms)) if ts_ms else now_ist()
+            price = float(price)
         except (TypeError, ValueError):
-            ts = now_ist()
-        self.ticks += 1
-        self.tick_symbols.add(symbol)
-        self.last_tick[symbol] = time.time()
-        b = self.builders.setdefault(symbol, CandleBuilder(1))
-        closed = b.add(ts, float(price))
+            return
+        if not price > 0:
+            return
+        closed = closed5 = None
+        backfill = False
+        with self.lock:
+            if ts_ms:
+                if self.last_ts.get(symbol) == ts_ms:
+                    return          # the feed snapshot repeats symbols that haven't traded since
+                self.last_ts[symbol] = ts_ms
+                try:
+                    ts = ts_from_millis(float(ts_ms))
+                except (TypeError, ValueError, OverflowError, OSError):
+                    ts = now_ist()
+            else:
+                ts = now_ist()
+            t = time.time()
+            self.ticks += 1
+            self.tick_symbols.add(symbol)
+            self.last_tick[symbol] = t
+            if from_feed:
+                self.feed_last = t
+            o, c = self._session_bounds(ts.date())
+            if not (o <= ts <= c) or not is_trading_day(ts.date(), self.cfg):
+                return              # pre-open and after-hours prices don't make session candles
+            closed = self.builders.setdefault(symbol, CandleBuilder(1)).add(ts, price)
+            closed5 = self.builders5.setdefault(symbol, CandleBuilder(5)).add(ts, price)
+            if symbol not in self.backfill_queued:
+                self.backfill_queued.add(symbol)
+                backfill = True
+        if backfill:
+            self.jobs.put(("backfill", symbol))
         if closed:
-            self.store.candle(symbol, closed)
-        b5 = self.builders5.get(symbol)
-        if b5 is None:
-            b5 = self.builders5[symbol] = CandleBuilder(5)
-            self._backfill(symbol, b5)
-        if b5.add(ts, float(price)):
-            threading.Thread(target=self._check_breakout, args=(symbol,), daemon=True).start()
-
-    # ---- breakout signals (guidance only) --------------------------------
-    def _hist(self, symbol: str, start, end, interval: str) -> pd.DataFrame:
-        from .candles import historical_to_frame
-
-        self.limiter.acquire()
-        resp = self.groww.get_historical_candles(
-            exchange=self.info.get(symbol, {}).get("exchange", "NSE"), segment="CASH",
-            groww_symbol=self.info.get(symbol, {}).get("groww_symbol") or f"NSE-{symbol}",
-            start_time=start.strftime("%Y-%m-%d %H:%M:%S"), end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
-            candle_interval=interval)
-        return historical_to_frame(resp)
-
-    def _backfill(self, symbol: str, b5: CandleBuilder) -> None:
-        """Load previous-day high/low and today's earlier 5-min candles (for ORB after a restart)."""
-        from .candles import Candle
-
-        det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
-        now = now_ist()
-        if not self.gate.ok("historical"):
-            return
-        try:
-            daily = self._hist(symbol, now - timedelta(days=10), now, "1day")
-            daily = daily[daily["time"].dt.date < now.date()]
-            if not daily.empty:
-                det.prev_day_high, det.prev_day_low = float(daily["high"].iloc[-1]), float(daily["low"].iloc[-1])
-            intraday = self._hist(symbol, now.replace(hour=9, minute=15, second=0, microsecond=0), now, "5minute")
-            for r in intraday.itertuples():
-                if r.time.to_pydatetime() + timedelta(minutes=5) <= now:
-                    b5.done.append(Candle(r.time.to_pydatetime(), r.open, r.high, r.low, r.close))
-        except Exception as e:
-            if not self.gate.hit("historical", e):
-                log.warning("backfill %s failed: %s", symbol, e)
-
-    def heartbeat(self) -> None:
-        """Every 5 minutes, say in plain words what is happening."""
-        while not self.stop.wait(300):
-            if is_market_open(self.cfg):
-                log.info("Live prices: %d updates for %d symbols in the last 5 minutes.", self.ticks, len(self.tick_symbols))
-                if self.ticks == 0:
-                    log.warning("No live price updates in 5 minutes (feed and polling both quiet). "
-                                "Run the Health check in the dashboard.")
-            self.ticks, self.tick_symbols = 0, set()
-
-    def _check_breakout(self, symbol: str) -> None:
-        det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
-        candles = pd.DataFrame([c.__dict__ for c in self.builders5[symbol].done]).rename(columns={"start": "time"})
-        if not self.gate.ok("option chain"):
-            for b in det.check(candles):   # still tell the user about the breakout itself
-                log.warning("BREAKOUT: %s broke %s the %s level %.2f (now %.2f). Option details unavailable: no option-chain access.",
-                            b.underlying, "above" if b.direction == "UP" else "below", b.kind, b.level, b.close)
-            return
-        for b in det.check(candles):
             try:
-                info = self.info[symbol]
-                self.limiter.acquire()
-                resp = self.groww.get_option_chain(exchange=info.get("exchange", "NSE"), underlying=symbol,
-                                                   expiry_date=info["nearest_expiry"].isoformat())
-                spot, chain = chain_to_frame(resp)
-                card = make_card(b, chain, int(info["lot_size"]), self.cfg)
-                if card:
-                    self.store.signal(card.as_dict())
-                    log.warning("SIGNAL: %s %s near ₹%.2f, stop-loss ₹%.2f, target ₹%.2f, %d lot(s), exit by %s. %s %s",
-                                card.action, card.trading_symbol, card.entry, card.stop_loss, card.target,
-                                card.lots, card.exit_by, "" if card.status == "TAKE" else f"[{card.status}]",
-                                card.reason)
+                self.store.candle(symbol, closed)
             except Exception as e:
-                if not self.gate.hit("option chain", e):
-                    log.warning("breakout card %s failed: %s", symbol, e)
+                log.warning("Could not save a candle for %s: %s", symbol, e)
+        if closed5:
+            self.jobs.put(("check", symbol))
 
-    def _walk(self, data, value_key: str) -> None:
-        """Parse GrowwFeed data. Documented shapes:
-        get_ltp()         -> {"ltp": {exchange: {segment: {token: {"tsInMillis": .., "ltp": ..}}}}}
-        get_index_value() -> {exchange: {segment: {token: {"tsInMillis": .., "value": ..}}}}
-        Parsed defensively (any depth, either key), so a small format change doesn't silence the feed."""
+    def _walk(self, data, value_key: str, from_feed: bool = False) -> int:
+        """Parse GrowwFeed data: {exchange: {segment: {token: {"tsInMillis": .., "ltp" | "value": ..}}}}, possibly
+        wrapped as {"ltp": {...}} (as in Groww's docs). Parsed defensively, so a small format change doesn't
+        silence the feed. Returns the number of prices handed on."""
         if not isinstance(data, dict):
-            return
-        if set(data) <= {"ltp", "index_value", "value"} and data:     # unwrap {"ltp": {...}}
-            for v in data.values():
-                self._walk(v, value_key)
-            return
+            return 0
+        if data and set(data) <= {"ltp", "index_value", "value"}:     # unwrap {"ltp": {...}}
+            return sum(self._walk(v, value_key, from_feed) for v in data.values())
+        n = 0
         for exch, segs in data.items():
             if not isinstance(segs, dict):
                 continue
@@ -174,8 +192,10 @@ class Collector:
                         continue
                     sym = self.token_to_symbol.get((str(exch), str(tok)))
                     price = d.get(value_key, d.get("ltp", d.get("value")))
-                    if sym:
-                        self._on_price(sym, d.get("tsInMillis"), price)
+                    if sym and price is not None:
+                        self._on_price(sym, d.get("tsInMillis"), price, from_feed)
+                        n += 1
+        return n
 
     def feed_instruments(self) -> tuple[list[dict], list[dict]]:
         idx = self.universe[self.universe["is_index"]]
@@ -188,53 +208,106 @@ class Collector:
         return idx_list, stk_list
 
     def start_feed(self) -> None:
-        """Start the streaming feed. Never raises: if it fails, prices come from polling instead."""
+        """Start the streaming feed. Never raises: if it fails, prices come from polling instead.
+        The SDK calls back on its network thread for every update; the callback only flags 'new data', and
+        pump_feed_once() reads the prices in another thread (keeps the network thread free and the CPU low)."""
         try:
             from growwapi import GrowwFeed
 
             feed = GrowwFeed(self.groww)
             idx_list, stk_list = self.feed_instruments()
+            dirty = self.feed_dirty
             if idx_list:
-                feed.subscribe_index_value(idx_list, on_data_received=lambda meta: self._walk(feed.get_index_value(), "value"))
+                feed.subscribe_index_value(idx_list, on_data_received=lambda meta=None: dirty.set())
             if stk_list:
-                feed.subscribe_ltp(stk_list, on_data_received=lambda meta: self._walk(feed.get_ltp(), "ltp"))
+                feed.subscribe_ltp(stk_list, on_data_received=lambda meta=None: dirty.set())
+            self.feed, self.feed_has = feed, (bool(idx_list), bool(stk_list))
 
             def consume():
                 try:
                     feed.consume()
                 except Exception as e:
                     log.warning("Live price feed stopped (%s). Prices now come from polling every few seconds.", e)
-                self.feed_ok = False
 
             threading.Thread(target=consume, daemon=True).start()
-            self.feed_ok = True
+            threading.Thread(target=self.feed_pump, daemon=True).start()
+            self.feed_started = True
             log.info("Live price feed connected: %d indices and %d stocks.", len(idx_list), len(stk_list))
         except Exception as e:
-            self.feed_ok = False
+            self.feed_started = False
             log.warning("Live price feed could not start (%s: %s). Prices will come from polling every few seconds "
                         "instead, so alerts still work.", type(e).__name__, e)
 
-    def poll_prices_once(self, stale_after: float = 15.0) -> int:
+    def pump_feed_once(self) -> int:
+        """Hand the feed's latest prices to the candle builders (repeats of unchanged symbols are skipped)."""
+        feed = self.feed
+        if feed is None:
+            return 0
+        n = 0
+        has_idx, has_stk = getattr(self, "feed_has", (True, True))
+        for on, get, key in ((has_idx, "get_index_value", "value"), (has_stk, "get_ltp", "ltp")):
+            if not on:
+                continue
+            try:
+                n += self._walk(getattr(feed, get)(), key, from_feed=True)
+            except Exception as e:
+                log.debug("feed read failed: %s", e)
+        return n
+
+    def feed_pump(self, min_gap: float = 0.5) -> None:
+        while not self.stop.is_set():
+            if self.feed_dirty.wait(1.0):
+                self.feed_dirty.clear()
+                self.pump_feed_once()
+                self.stop.wait(min_gap)
+
+    def _ltp(self, keys: list[str]) -> dict:
+        """get_ltp for a batch; if Groww rejects the batch, split it to find and skip the bad symbol(s)."""
+        from .prep import classify_error
+
+        self.limiter.acquire()
+        try:
+            return self.groww.get_ltp(segment="CASH", exchange_trading_symbols=tuple(keys)) or {}
+        except Exception as e:
+            if self.gate.hit("live prices", e):
+                return {}
+            kind = classify_error(e)
+            if kind in ("rate_limit", "timeout", "network"):
+                log.warning("Price polling: %s; trying again shortly.", kind.replace("_", " "))
+                return {}
+            if len(keys) == 1:
+                if kind in ("bad_request", "no_data"):
+                    self.bad_ltp.add(keys[0])
+                    log.warning("Groww has no live price for %s; it is skipped from now on.", keys[0])
+                return {}
+            mid = len(keys) // 2
+            return {**self._ltp(keys[:mid]), **self._ltp(keys[mid:])}
+
+    def poll_prices_once(self, stale_after: float = STALE_AFTER_S) -> int:
         """Fetch LTPs with the REST API for every symbol the feed hasn't updated recently. Returns symbols updated."""
         now = time.time()
+        with self.lock:
+            last = dict(self.last_tick)
         stale = [r for r in self.universe[["underlying", "exchange"]].itertuples(index=False)
-                 if now - self.last_tick.get(r.underlying, 0) > stale_after]
+                 if now - last.get(r.underlying, 0) > stale_after and f"{r.exchange}_{r.underlying}" not in self.bad_ltp]
         got = 0
         for i in range(0, len(stale), 50):
-            batch = stale[i:i + 50]
-            keys = {f"{r.exchange}_{r.underlying}": r.underlying for r in batch}
-            self.limiter.acquire()
-            try:
-                resp = self.groww.get_ltp(segment="CASH", exchange_trading_symbols=tuple(keys))
-            except Exception as e:
-                if not self.gate.hit("live prices", e):
-                    log.warning("Price polling failed for %d symbols: %s", len(batch), e)
-                continue
-            for k, v in (resp or {}).items():
+            if self.stop.is_set():
+                break
+            keys = {f"{r.exchange}_{r.underlying}": r.underlying for r in stale[i:i + 50]}
+            resp = self._ltp(list(keys))
+            for k, sym in keys.items():
+                v = resp.get(k)
                 v = v.get("ltp") if isinstance(v, dict) else v
-                if k in keys and v is not None:
-                    self._on_price(keys[k], None, v)
-                    got += 1
+                if v is None:
+                    self.ltp_misses[k] = self.ltp_misses.get(k, 0) + 1
+                    if self.ltp_misses[k] == 40 and resp:
+                        self.bad_ltp.add(k)
+                        log.warning("Groww returns no live price for %s; it is skipped from now on.", k)
+                    continue
+                self.ltp_misses.pop(k, None)
+                self._on_price(sym, None, v)
+                got += 1
         self.polled += got
         return got
 
@@ -242,19 +315,186 @@ class Collector:
         announced = False
         while not self.stop.is_set():
             if is_market_open(self.cfg) and self.gate.ok("live prices"):
-                n = self.poll_prices_once()
+                try:
+                    n = self.poll_prices_once()
+                except Exception as e:
+                    n = 0
+                    log.warning("Price polling error: %s", e)
                 if n and not announced:
                     log.info("Getting prices by polling for %d symbols (the streaming feed is not sending them).", n)
                     announced = True
             self.stop.wait(every)
 
+    # ---- breakout signals (guidance only) -------------------------------------------------------
+    def _hist(self, symbol: str, start, end, interval: str) -> pd.DataFrame:
+        from .candles import historical_to_frame
+
+        self.limiter.acquire()
+        resp = self.groww.get_historical_candles(
+            exchange=self.info.get(symbol, {}).get("exchange", "NSE"), segment="CASH",
+            groww_symbol=self.info.get(symbol, {}).get("groww_symbol") or f"NSE-{symbol}",
+            start_time=start.strftime("%Y-%m-%d %H:%M:%S"), end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
+            candle_interval=interval)
+        return historical_to_frame(resp)
+
+    def _today_5m_from_store(self, symbol: str, d: date) -> list[Candle]:
+        """Today's 5-minute candles rebuilt from the 1-minute candles this collector stored earlier today."""
+        m1 = self.store.query("SELECT start, open, high, low, close FROM candles_1m WHERE symbol=? AND start >= ? "
+                              "AND start < ? ORDER BY start", (symbol, d.isoformat(), (d + timedelta(days=1)).isoformat()))
+        if m1.empty:
+            return []
+        out: dict[datetime, Candle] = {}
+        for r in m1.itertuples(index=False):
+            try:
+                t = datetime.fromisoformat(r.start).astimezone(IST)
+            except (TypeError, ValueError):
+                continue
+            b = t.replace(minute=t.minute // 5 * 5, second=0, microsecond=0)
+            c = out.get(b)
+            if c is None:
+                out[b] = Candle(b, r.open, r.high, r.low, r.close)
+            else:
+                c.high, c.low, c.close = max(c.high, r.high), min(c.low, r.low), r.close
+        return sorted(out.values(), key=lambda c: c.start)
+
+    def _backfill(self, symbol: str) -> None:
+        """Previous-day high/low and today's earlier 5-minute candles (for the opening range after a late start or
+        a restart). Uses the local database when it has them (the plan build caches daily candles, this collector
+        stores 1-minute candles), and asks Groww only for what is missing."""
+        with self.lock:
+            det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
+        now = now_ist()
+        today = now.date()
+        try:
+            daily = self.store.load_daily(symbol)
+            prev = daily[daily["time"].dt.date < today] if not daily.empty else daily
+            if (prev.empty or (today - prev["time"].iloc[-1].date()).days > 7) and self.gate.ok("historical"):
+                d = self._hist(symbol, now - timedelta(days=10), now, "1day")
+                prev = d[d["time"].dt.date < today] if not d.empty else d
+            if not prev.empty:
+                with self.lock:
+                    det.prev_day_high, det.prev_day_low = float(prev["high"].iloc[-1]), float(prev["low"].iloc[-1])
+        except Exception as e:
+            if not self.gate.hit("historical", e):
+                log.warning("Previous-day levels for %s unavailable: %s", symbol, e)
+        o, _c = self._session_bounds(today)
+        if now < o + timedelta(minutes=5) or not is_trading_day(today, self.cfg):
+            return                              # nothing earlier today to fill in
+        hist = self._today_5m_from_store(symbol, today)
+        if (not hist or hist[0].start > o) and self.gate.ok("historical"):
+            try:
+                api = self._hist(symbol, o, now, "5minute")
+                hist = [Candle(r.time.to_pydatetime().astimezone(IST), r.open, r.high, r.low, r.close)
+                        for r in api.itertuples()]
+            except Exception as e:
+                if not self.gate.hit("historical", e):
+                    log.warning("Earlier 5-minute candles for %s unavailable: %s", symbol, e)
+        if not hist:
+            return
+        with self.lock:
+            b5 = self.builders5.setdefault(symbol, CandleBuilder(5))
+            cur = b5.current.start if b5.current else None
+            have = {c.start: c for c in b5.done}
+            for c in hist:
+                if (cur is not None and c.start >= cur) or c.start + timedelta(minutes=5) > now:
+                    continue                    # still forming: the live builder owns it
+                have[c.start] = c               # history saw the whole 5 minutes; a live one may be partial
+            b5.done = sorted(have.values(), key=lambda c: c.start)
+
+    def _expiry_for_cards(self, info: dict, today: date) -> tuple[date, str]:
+        exp, nxt = info.get("nearest_expiry"), info.get("next_expiry")
+        if exp == today and isinstance(nxt, date):
+            return nxt, (" Uses the next expiry: today's contracts expire at 3:30 PM and lose value very fast.")
+        return exp, ""
+
+    def _check_breakout(self, symbol: str) -> None:
+        with self.lock:
+            det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
+            done = list(self.builders5[symbol].done) if symbol in self.builders5 else []
+        if len(done) < 3:
+            return
+        candles = pd.DataFrame([c.__dict__ for c in done]).rename(columns={"start": "time"})
+        found = det.check(candles)
+        if not found:
+            return
+        if not self.gate.ok("option chain"):
+            for b in found:   # still tell the user about the breakout itself
+                log.warning("BREAKOUT: %s broke %s the %s level %.2f (now %.2f). Option details unavailable: no option-chain access.",
+                            b.underlying, "above" if b.direction == "UP" else "below", b.kind, b.level, b.close)
+            return
+        for b in found:
+            try:
+                info = self.info[symbol]
+                exp, note = self._expiry_for_cards(info, now_ist().date())
+                self.limiter.acquire()
+                resp = self.groww.get_option_chain(exchange=info.get("exchange", "NSE"), underlying=symbol,
+                                                   expiry_date=exp.isoformat())
+                spot, chain = chain_to_frame(resp)
+                card = make_card(b, chain, int(info["lot_size"]), self.cfg)
+                if card:
+                    card.reason += note
+                    self.store.signal(card.as_dict())
+                    log.warning("SIGNAL: %s %s near ₹%.2f, stop-loss ₹%.2f, target ₹%.2f, %d lot(s), exit by %s. %s %s",
+                                card.action, card.trading_symbol, card.entry, card.stop_loss, card.target,
+                                card.lots, card.exit_by, "" if card.status == "TAKE" else f"[{card.status}]",
+                                card.reason)
+            except Exception as e:
+                if not self.gate.hit("option chain", e):
+                    log.warning("breakout card %s failed: %s", symbol, e)
+
+    def run_job(self, job: tuple[str, str]) -> None:
+        kind, symbol = job
+        try:
+            (self._backfill if kind == "backfill" else self._check_breakout)(symbol)
+        except Exception as e:
+            log.warning("%s %s failed: %s: %s", kind, symbol, type(e).__name__, e)
+
+    def drain(self) -> int:
+        """Run every queued job now (tests and shutdown)."""
+        n = 0
+        while True:
+            try:
+                job = self.jobs.get_nowait()
+            except queue.Empty:
+                return n
+            self.run_job(job)
+            n += 1
+
+    def worker(self) -> None:
+        """Backfills and breakout checks, in arrival order (a symbol's backfill always runs before its first check)."""
+        while not self.stop.is_set():
+            try:
+                job = self.jobs.get(timeout=1.0)
+            except queue.Empty:
+                continue
+            self.run_job(job)
+
+    # ---- housekeeping ------------------------------------------------------------------------
+    def heartbeat(self) -> None:
+        """Every 5 minutes, say in plain words what is happening."""
+        while not self.stop.wait(300):
+            if is_market_open(self.cfg):
+                feed = "streaming feed" if time.time() - self.feed_last < 60 else "polling (feed quiet)"
+                log.info("Live prices: %d updates for %d symbols in the last 5 minutes (%s).", self.ticks,
+                         len(self.tick_symbols), feed)
+                if self.ticks == 0:
+                    log.warning("No live price updates in 5 minutes (feed and polling both quiet). "
+                                "Run the Health check in the dashboard.")
+            self.ticks, self.tick_symbols = 0, set()
+
     def state(self) -> dict:
         now = time.time()
-        fresh = [s for s, t in self.last_tick.items() if now - t < 60]
-        return {"updated": now_ist().isoformat(), "pid": __import__("os").getpid(), "feed_ok": self.feed_ok,
-                "symbols": int(len(self.universe)), "symbols_live": len(fresh), "polled_total": self.polled,
-                "last_price_age_s": round(now - max(self.last_tick.values()), 1) if self.last_tick else None,
-                "market_open": is_market_open(self.cfg), "chain_ok": self.gate.ok("option chain")}
+        with self.lock:
+            ticks = list(self.last_tick.values())
+        feed_age = now - self.feed_last if self.feed_last else None
+        return {"updated": now_ist().isoformat(), "pid": os.getpid(), "started": self.started.isoformat(),
+                "feed_started": self.feed_started, "feed_ok": bool(feed_age is not None and feed_age < 60),
+                "feed_age_s": round(feed_age, 1) if feed_age is not None else None,
+                "symbols": int(len(self.universe)), "symbols_live": sum(1 for t in ticks if now - t < 60),
+                "polled_total": self.polled, "last_price_age_s": round(now - max(ticks), 1) if ticks else None,
+                "market_open": is_market_open(self.cfg), "chain_ok": self.gate.ok("option chain"),
+                "building_plan": self.building, "restart_at": self.restart_at.isoformat(),
+                "no_price_symbols": sorted(self.bad_ltp)[:20]}
 
     def state_loop(self) -> None:
         """Every 10 s write data/collector_state.json for the dashboard's status bar."""
@@ -264,9 +504,11 @@ class Collector:
         while not self.stop.is_set():
             try:
                 path.parent.mkdir(parents=True, exist_ok=True)
-                path.write_text(json.dumps(self.state()))
-            except Exception:
-                pass
+                tmp = path.with_suffix(".tmp")
+                tmp.write_text(json.dumps(self.state()))
+                os.replace(tmp, path)
+            except Exception as e:
+                log.debug("state file: %s", e)
             self.stop.wait(10)
 
     def plan_loop(self) -> None:
@@ -278,14 +520,46 @@ class Collector:
                 log.error("Next-day plan scheduler error: %s", e)
             self.stop.wait(60)
 
-    # ---- option chains ----------------------------------------------------
+    def maybe_restart(self) -> bool:
+        """Groww tokens expire at 06:00 IST, so start afresh once a day (never mid plan build)."""
+        if now_ist() >= self.restart_at and not self.building:
+            self.restart("daily fresh start: new Groww login, instrument list and option expiries")
+            return True
+        return False
+
+    def restart_loop(self) -> None:
+        while not self.stop.wait(30):
+            if self.maybe_restart():
+                return
+
+    def restart(self, why: str) -> None:
+        log.info("Restarting the collector (%s) ...", why)
+        self.stop.set()
+        rotate_log_if_big()
+        for h in logging.getLogger().handlers:
+            try:
+                h.flush()
+            except Exception:
+                pass
+        sys.stdout.flush()
+        sys.stderr.flush()
+        self._exec(sys.executable, [sys.executable, "-u", "-m", "algotrade.live"])
+
+    # ---- option chains ----------------------------------------------------------------------
     def poll_chain(self, underlying: str, expiry) -> None:
+        self.chain_limiter.acquire()
         self.limiter.acquire()
-        resp = self.groww.get_option_chain(exchange=self.info.get(underlying, {}).get("exchange", "NSE"), underlying=underlying,
-                                           expiry_date=expiry.isoformat())
+        resp = self.groww.get_option_chain(exchange=self.info.get(underlying, {}).get("exchange", "NSE"),
+                                           underlying=underlying, expiry_date=expiry.isoformat())
         spot, df = chain_to_frame(resp)
         df = window(df, spot, self.cfg["universe"]["strikes_around_atm"])
-        self.store.chain(now_ist().isoformat(), underlying, expiry.isoformat(), summary(df, spot), df)
+        t = time.time()
+        now = now_ist()
+        near_close = now.time() >= dtime(15, 20)
+        save_rows = near_close or t - self.rows_saved.get(underlying, 0) >= ROWS_EVERY_S
+        self.store.chain(now.isoformat(), underlying, expiry.isoformat(), summary(df, spot), df, save_rows=save_rows)
+        if save_rows:
+            self.rows_saved[underlying] = t
 
     def chain_loop(self) -> None:
         rows = list(self.universe[["underlying", "nearest_expiry", "is_index"]].itertuples(index=False))
@@ -295,18 +569,18 @@ class Collector:
             is_open = is_market_open(self.cfg)
             if is_open != was_open:
                 log.info("Market is open. Watching prices and option chains." if is_open else
-                         "Market is closed (opens 09:15 IST on weekdays). Waiting; the next-day plan is built after 15:35.")
+                         "Market is closed (opens 09:15 IST on trading days). Waiting; the next-day plan is built after 15:35.")
                 was_open = is_open
             if not is_open:
-                time.sleep(30)
+                self.stop.wait(30)
                 continue
             if not self.gate.ok("option chain"):
-                time.sleep(60)   # no access: don't hammer the API; restart after fixing the plan
+                self.stop.wait(60)   # no access: don't hammer the API; restart after fixing the plan
                 continue
             cycle += 1
             t0, ok, failed = time.time(), 0, 0
             for r in rows:
-                if self.stop.is_set() or not self.gate.ok("option chain"):
+                if self.stop.is_set() or not self.gate.ok("option chain") or not is_market_open(self.cfg):
                     break
                 try:
                     self.poll_chain(r.underlying, r.nearest_expiry)
@@ -318,20 +592,19 @@ class Collector:
             if ok:
                 log.info("Option chains refreshed (round %d): %d symbols in %.0f s%s.", cycle, ok, time.time() - t0,
                          f", {failed} failed" if failed else "")
+            elif failed:
+                self.stop.wait(30)   # everything failed (network?): pause before the next round
 
     def maybe_build_plan(self) -> None:
-        """After the close (from 15:35 IST, or any time on a non-trading day), build tomorrow's plan.
+        """After the close (from 15:35 IST, or any time on a non-trading day), build the next trading day's plan.
         Retries a failed build up to 3 times, 10 minutes apart. A plan built during market hours (with
         incomplete data) is rebuilt after the close."""
-        from datetime import datetime as _dt
-        from datetime import time as dtime
-
         from .prep import plan_date_for, run as build
 
         now = now_ist()
-        if now.weekday() < 5 and dtime(9, 0) <= now.time() < dtime(15, 35):
+        if is_trading_day(now.date(), self.cfg) and dtime(9, 0) <= now.time() < dtime(15, 35):
             return
-        pdate = plan_date_for(now).isoformat()
+        pdate = plan_date_for(now, self.cfg).isoformat()
         tries = getattr(self, "_plan_tries", {})
         self._plan_tries = tries
         n, last = tries.get(pdate, (0, 0.0))
@@ -340,21 +613,26 @@ class Collector:
         have = self.store.query("SELECT built_at FROM plan_meta WHERE plan_date=?", (pdate,))
         if not have.empty:
             try:
-                built = _dt.fromisoformat(str(have["built_at"].iloc[0]))
-                stale = built.weekday() < 5 and built.time() < dtime(15, 30) and built.date() == now.date()
+                built = datetime.fromisoformat(str(have["built_at"].iloc[0]))
+                stale = (is_trading_day(built.date(), self.cfg) and built.time() < dtime(15, 30)
+                         and built.date() == now.date())
             except Exception:
                 stale = False
             if not stale:
                 return
         tries[pdate] = (n + 1, time.time())
         log.info("Market closed: building the next-day plan for %s (takes a few minutes) ...", pdate)
+        self.building = True
         try:
             build(self.groww, self.store, self.cfg, self.limiter)
         except Exception as e:
             log.error("Next-day plan failed (attempt %d of 3): %s", n + 1, e)
+        finally:
+            self.building = False
 
     def run(self) -> None:
-        for target in (self.heartbeat, self.plan_loop, self.price_poll_loop, self.state_loop):
+        for target in (self.heartbeat, self.plan_loop, self.price_poll_loop, self.state_loop, self.worker,
+                       self.restart_loop):
             threading.Thread(target=target, daemon=True).start()
         self.start_feed()
         self.chain_loop()

@@ -30,6 +30,27 @@ def test_plan_date():
     assert plan_date_for(datetime(2026, 12, 10, 16, 0, tzinfo=IST)).isoformat() == "2026-12-11"
     assert plan_date_for(datetime(2026, 12, 11, 16, 0, tzinfo=IST)).isoformat() == "2026-12-14"
     assert plan_date_for(datetime(2026, 12, 14, 8, 0, tzinfo=IST)).isoformat() == "2026-12-14"
+    # NSE holidays are skipped: Christmas (Fri 25 Dec 2026) -> the plan after Thursday is for Monday
+    assert plan_date_for(datetime(2026, 12, 24, 16, 0, tzinfo=IST)).isoformat() == "2026-12-28"
+    assert plan_date_for(datetime(2026, 12, 25, 10, 0, tzinfo=IST)).isoformat() == "2026-12-28"
+    # a holiday added in config.yaml (session.holidays) counts too
+    cfg = {**CFG, "session": {**CFG["session"], "holidays": ["2026-12-11"]}}
+    assert plan_date_for(datetime(2026, 12, 10, 16, 0, tzinfo=IST), cfg).isoformat() == "2026-12-14"
+
+
+def test_trading_calendar_and_settled_close():
+    from datetime import date
+
+    from algotrade.timeutil import is_trading_day, last_settled_close, next_trading_day, prev_trading_day
+    assert not is_trading_day(date(2026, 12, 25)) and not is_trading_day(date(2026, 12, 12))   # holiday, Saturday
+    assert next_trading_day(date(2026, 12, 24)) == date(2026, 12, 28)
+    assert prev_trading_day(date(2026, 12, 28)) == date(2026, 12, 24)
+    at = lambda *a: datetime(*a, tzinfo=IST)  # noqa: E731
+    # the latest finished session: today only once it has closed
+    assert last_settled_close(at(2026, 12, 10, 15, 36)).date() == date(2026, 12, 10)
+    assert last_settled_close(at(2026, 12, 10, 11, 0)).date() == date(2026, 12, 9)
+    assert last_settled_close(at(2026, 12, 12, 11, 0)).date() == date(2026, 12, 11)    # Saturday -> Friday
+    assert last_settled_close(at(2026, 12, 28, 8, 0)).date() == date(2026, 12, 24)     # Monday after Christmas
 
 
 def test_analyse_uptrend_vs_downtrend():
@@ -147,7 +168,9 @@ def test_prep_run_end_to_end(monkeypatch, tmp_path):
     assert set(fno["underlying"]) == {"NIFTY", "ABC"}
     assert fno["pcr"].notna().all() and fno["call_oi_wall"].notna().all()       # OI fetched after hours
     assert fno["oi_view"].str.contains("end-of-day").all()
-    assert "PENNY" not in set(shares.get("symbol", []))          # price filter
+    sh = shares.set_index("symbol")
+    assert "PENNY" in sh.index and bool(sh.loc["PENNY", "penny"])   # every stock is rated; cheap ones are flagged
+    assert not bool(sh.loc["ABC", "penny"])
     assert "NIFTY" not in set(shares.get("symbol", []))          # indices are not shares
     assert not track.empty
     # second run uses the cache and still works
@@ -166,6 +189,46 @@ def test_prep_run_forbidden(monkeypatch, tmp_path):
 def test_share_universe_filters_eq():
     u = share_universe(FakeGroww().get_all_instruments())
     assert set(u["symbol"]) == {"ABC", "XYZ", "PENNY"}
+
+
+def _cash(sym, series_, itype="EQ", lot="1", name=None):
+    return dict(exchange="NSE", segment="CASH", instrument_type=itype, underlying_symbol=None, lot_size=lot,
+                expiry_date=None, exchange_token=str(abs(hash(sym)) % 99999), series=series_, groww_symbol=f"NSE-{sym}",
+                trading_symbol=sym, name=name or sym)
+
+
+def test_share_universe_covers_every_nse_series_and_switches():
+    inst = pd.DataFrame([_cash("RELIANCE", "EQ"), _cash("TTF", "BE"), _cash("ZCAT", "BZ"), _cash("SMEONE", "SM", lot="1200"),
+                         _cash("NIFTYBEES", "EQ"), _cash("EMBASSY", "RR"), _cash("GOI2033", "GS"),
+                         _cash("NIFTY", None, itype="IDX"), _cash("INDIAVIX", None, itype="IDX"),
+                         {**_cash("RELIANCE", "EQ"), "exchange": "BSE", "groww_symbol": "BSE-RELIANCE"}])
+    base = share_universe(inst, include_etfs=False)
+    assert set(base["symbol"]) == {"RELIANCE", "TTF", "ZCAT"}          # NSE main board only; no REIT, bond, index
+    every = share_universe(inst, include_etfs=True, include_sme=True).set_index("symbol")
+    assert set(every.index) == {"RELIANCE", "TTF", "ZCAT", "SMEONE", "NIFTYBEES"}
+    assert bool(every.loc["NIFTYBEES", "is_etf"]) and int(every.loc["SMEONE", "lot_size"]) == 1200
+    assert every.loc["TTF", "series"] == "BE"
+
+
+def test_share_qty_whole_lots_and_bad_numbers():
+    budget = CFG["capital"] * CFG["risk"]["risk_per_trade_pct"] / 100
+    q = share_qty(100, 99, CFG, lot=1200)
+    assert q % 1200 == 0 and q >= 1200                                  # SME stocks trade in lots
+    assert share_qty(100, 99, CFG) == int(budget // 1)
+    for bad in ((float("nan"), 99), (100, 100), (None, 99), (100, float("inf"))):
+        assert share_qty(*bad, CFG) == 0                                # "can't size", never a crash
+
+
+def test_share_row_flags():
+    a = analyse(series(drift=-0.004, seed=3, start=8))
+    a["setup"] = "SHORT"
+    row = build_share_row("CHEAP", a, False, CFG, series="BE")
+    assert row["penny"] and row["t2t"] and row["action"].startswith("Watch")   # no intraday shorting of T2T stocks
+    assert "delivery only" in row["reasons"]
+    a2 = analyse(series(drift=0.004, seed=2))
+    a2["turnover_cr"] = 0.01
+    row2 = build_share_row("THIN", a2, False, CFG, series="SM", lot=1200)
+    assert row2["sme"] and row2["low_liquidity"] and row2["lot"] == 1200 and row2["qty"] % 1200 == 0
 
 
 def test_expensive_share_is_sized_not_hidden():
@@ -251,16 +314,6 @@ def test_one_bad_symbol_does_not_stop_the_plan(monkeypatch, tmp_path):
     run(FakeGroww(), store, cfg, RateLimiter(10**6, 10**7))
     assert json.loads((tmp_path / "data" / "prep_status.json").read_text())["state"] == "done"
     assert "XYZ" not in set(store.latest_plan()[3].get("symbol", []))
-
-
-def test_price_filter_keeps_unknown_prices():
-    from algotrade.prep import price_filter
-
-    class G:
-        def get_ltp(self, segment, exchange_trading_symbols):
-            return {"NSE_A": 5.0, "NSE_B": 500.0}          # C missing from the response
-    kept = price_filter(G(), ["A", "B", "C"], CFG, RateLimiter(10**6, 10**7))
-    assert kept == {"B", "C"}
 
 
 def test_every_share_gets_a_row():

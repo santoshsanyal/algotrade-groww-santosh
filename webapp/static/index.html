@@ -71,6 +71,15 @@
     <label>Suggested daily stop (% of capital)<input name="daily_max_loss_pct" type="number" min="0.1" max="100" step="0.1" required></label>
     <p class="muted" id="settings-calc"></p>
     <p class="muted small">Quantities are sized so a stop-loss costs about your risk per trade. Changes apply at once; the collector restarts by itself.</p>
+    <fieldset class="switches">
+      <legend>What the plan covers</legend>
+      <p class="muted small" style="margin:0 0 8px">Always included: <b>every NSE stock</b> and <b>every NSE index and stock option</b>. Add more:</p>
+      <label class="switch"><input type="checkbox" name="include_etfs"> <span><b>ETFs</b> <span class="muted">NIFTYBEES, GOLDBEES and other funds</span></span></label>
+      <label class="switch"><input type="checkbox" name="include_sme"> <span><b>SME stocks</b> <span class="muted">NSE Emerge, trade in lots</span></span></label>
+      <label class="switch"><input type="checkbox" name="include_bse_indices"> <span><b>SENSEX and BANKEX options</b> <span class="muted">BSE</span></span></label>
+      <label class="switch"><input type="checkbox" name="commodities"> <span><b>MCX commodities</b> <span class="muted">guidance only; place orders in the Groww app</span></span></label>
+      <p class="muted small" style="margin:6px 0 0">Switching something on rebuilds the plan to download it (a few minutes). Switching off hides it at once.</p>
+    </fieldset>
     <div class="row end"><button class="btn ghost" value="cancel" formnovalidate>Cancel</button><button class="btn primary" id="settings-save" value="save">Save</button></div>
   </form>
 </dialog>

@@ -1,5 +1,6 @@
-# All money values in rupees. Edit these to match your account.
-capital: 100000            # your trading capital (change it any time in the dashboard's Settings)
+# All money values in rupees. Capital, risk and what the plan covers can also be changed in the dashboard's
+# ⚙ Settings (saved in data/settings.json, which overrides this file).
+capital: 100000            # your trading capital
 
 mode: signals_only         # the tool only GUIDES you; it never places orders
 
@@ -16,27 +17,31 @@ session:                   # IST
   market_close: "15:30"
   no_new_trades_after: "14:45"
   square_off_by: "15:10"      # exit any open position by this time
+  holidays: []                # extra NSE holidays (YYYY-MM-DD) on top of the built-in list in algotrade/timeutil.py
 
 universe:
-  exchange: NSE              # main exchange for shares
-  exchanges: [NSE, BSE]      # F&O: all NSE index + stock options, and BSE index options (SENSEX, BANKEX)
-  bse_indices_only: true
-  commodities: true          # MCX commodities in the next-day plan, if Groww serves their data
-  indices: [NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY]
+  exchange: NSE              # the plan covers NSE: every NSE stock and every NSE index / stock with options
+  include_bse_indices: false # also SENSEX and BANKEX options (BSE): switch on in Settings
+  commodities: false         # also MCX commodity futures (guidance only): switch on in Settings
+  indices: [NIFTY, BANKNIFTY, FINNIFTY, MIDCPNIFTY, NIFTYNXT50]
   include_all_fno_stocks: true
-  strikes_around_atm: 10   # strikes each side of ATM to keep from the option chain
+  strikes_around_atm: 10     # strikes each side of ATM kept from the option chain
 
-shares:                    # next-day plan for cash-market shares
-  universe: all            # all = every NSE EQ share; fno = only F&O stocks
-  min_price: 20            # skip penny stocks
-  min_turnover_cr: 5       # average daily traded value (₹ crore) over 20 days; skips illiquid shares
-  max_symbols: 2500
+shares:                    # next-day plan for NSE shares
+  universe: all            # all = every NSE stock (EQ, BE and BZ series); fno = only F&O stocks
+  include_etfs: false      # ETFs (NIFTYBEES, GOLDBEES ...) are funds, not stocks: switch on in Settings
+  include_sme: false       # NSE Emerge (SME) stocks: switch on in Settings
+  min_price: 20            # below this a stock is flagged "penny" (still listed, never in Top picks)
+  min_turnover_cr: 5       # average daily traded value (₹ crore, 20 days) below this is flagged "low liquidity"
+  max_symbols: 5000        # safety cap; NSE has about 2,300 stocks
   backtest_symbols: 60     # most liquid symbols used for the setup track record
   backtest_days: 60
 
-rate_limits:               # Groww live-data limit is 10/sec and 300/min; keep headroom
+rate_limits:               # Groww's live-data limit is 10/sec and 300/min; keep headroom
   live_data_per_sec: 4
   live_data_per_min: 240
+  chain_share_pct: 45      # the live collector's background option-chain refresh may use at most this share,
+                           # so prices and breakout alerts always have room
 
 storage:
   sqlite_path: data/market.db

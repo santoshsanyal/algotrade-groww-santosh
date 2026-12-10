@@ -11,35 +11,77 @@ CODE = Path(__file__).resolve().parent.parent            # where the code lives
 ROOT = Path(os.environ.get("ALGOTRADE_HOME") or CODE)     # config.yaml, .env and data/ (normally the same folder)
 
 
-SETTINGS = "data/settings.json"   # dashboard overrides (capital, risk %), relative to ROOT
+SETTINGS = "data/settings.json"   # dashboard overrides (capital, risk %, what the plan covers), relative to ROOT
+
+def _bool(v) -> bool:
+    if isinstance(v, str):
+        return v.strip().lower() in ("1", "true", "yes", "on")
+    return bool(v)
 
 
-def load_config(path: str | Path | None = None) -> dict:
-    """config.yaml, with capital / risk overrides saved from the dashboard (data/settings.json)."""
-    path = Path(path) if path else ROOT / "config.yaml"
-    with open(path, "r", encoding="utf-8") as f:
-        cfg = yaml.safe_load(f)
+# settings.json key -> (config section or None for top level, key, type)
+SETTING_KEYS = {
+    "capital": (None, "capital", float),
+    "risk_per_trade_pct": ("risk", "risk_per_trade_pct", float),
+    "daily_max_loss_pct": ("risk", "daily_max_loss_pct", float),
+    "include_etfs": ("shares", "include_etfs", _bool),
+    "include_sme": ("shares", "include_sme", _bool),
+    "include_bse_indices": ("universe", "include_bse_indices", _bool),
+    "commodities": ("universe", "commodities", _bool),
+}
+
+
+def read_settings() -> dict:
+    import json
+
     try:
-        import json
-
         o = json.loads((ROOT / SETTINGS).read_text())
-        if o.get("capital"):
-            cfg["capital"] = float(o["capital"])
-        for k in ("risk_per_trade_pct", "daily_max_loss_pct"):
-            if o.get(k):
-                cfg["risk"][k] = float(o[k])
+        return o if isinstance(o, dict) else {}
     except (OSError, ValueError):
-        pass
+        return {}
+
+
+def apply_settings(cfg: dict, o: dict) -> dict:
+    """Overlay dashboard settings on a config dict (bad or missing values are ignored)."""
+    for name, (section, key, typ) in SETTING_KEYS.items():
+        if name not in o or o[name] is None:
+            continue
+        try:
+            v = typ(o[name])
+        except (TypeError, ValueError):
+            continue
+        if typ is float and not (v > 0 and v < float("inf")):
+            continue
+        (cfg.setdefault(section, {}) if section else cfg)[key] = v
     return cfg
 
 
-def save_settings(capital: float, risk_per_trade_pct: float, daily_max_loss_pct: float) -> None:
-    import json
+def load_config(path: str | Path | None = None) -> dict:
+    """config.yaml, with the overrides saved from the dashboard's Settings (data/settings.json)."""
+    path = Path(path) if path else ROOT / "config.yaml"
+    with open(path, "r", encoding="utf-8") as f:
+        cfg = yaml.safe_load(f)
+    return apply_settings(cfg, read_settings())
 
+
+def save_settings(capital: float | None = None, risk_per_trade_pct: float | None = None,
+                  daily_max_loss_pct: float | None = None, **toggles) -> dict:
+    """Merge new values into data/settings.json (written atomically). Returns the saved settings."""
+    import json
+    import os
+
+    o = read_settings()
+    vals = {"capital": capital, "risk_per_trade_pct": risk_per_trade_pct, "daily_max_loss_pct": daily_max_loss_pct,
+            **toggles}
+    for k, v in vals.items():
+        if k in SETTING_KEYS and v is not None:
+            o[k] = SETTING_KEYS[k][2](v)
     p = ROOT / SETTINGS
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps({"capital": capital, "risk_per_trade_pct": risk_per_trade_pct,
-                             "daily_max_loss_pct": daily_max_loss_pct}))
+    tmp = p.with_suffix(".tmp")
+    tmp.write_text(json.dumps(o, indent=1))
+    os.replace(tmp, p)
+    return o
 
 
 @dataclass(frozen=True)

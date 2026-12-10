@@ -30,9 +30,11 @@ class CandleBuilder:
         return ts.replace(hour=m // 60, minute=m % 60, second=0, microsecond=0)
 
     def add(self, ts: datetime, price: float) -> Candle | None:
-        """Add a tick. Returns a candle when one closes."""
+        """Add a tick. Returns a candle when one closes. A late tick for an earlier candle is ignored."""
         b = self._bucket(ts)
         closed = None
+        if self.current is not None and b < self.current.start:
+            return None
         if self.current is None or b > self.current.start:
             if self.current is not None:
                 closed = self.current

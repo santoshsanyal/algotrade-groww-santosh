@@ -96,18 +96,56 @@ def run_checks(groww=None, cfg: dict | None = None, feed_seconds: float = 8.0, f
         out.append(_row("Option chain (OI, PCR, option prices)", False, _err(e),
                         PLAN_HELP if is_forbidden(e) else "Alerts will show the breakout without option details."))
 
-    # 6. streaming feed
-    if universe is not None and not universe.empty:
-        out.append(_check_feed(groww, universe, feed_seconds, is_market_open(cfg), feed_cls))
-
-    # 7. collector + plan state
+    # 6. streaming feed (the collector's own feed when it runs: a second connection could disturb it)
     from . import backend
 
     pid = backend.running_pid()
+    if pid:
+        out.append(_collector_feed(cfg))
+    elif universe is not None and not universe.empty:
+        out.append(_check_feed(groww, universe, feed_seconds, is_market_open(cfg), feed_cls))
+
+    # 7. collector + plan state
     out.append(_row("Background collector", bool(pid) or None,
                     f"Running (process {pid})." if pid else "Not running.",
                     "" if pid else "Click Start in the top bar. It watches prices and builds the plan after 3:35 PM."))
     return out
+
+
+def _collector_feed(cfg: dict) -> dict:
+    """Feed status as the running collector reports it (data/collector_state.json)."""
+    import json
+
+    from .config import ROOT
+    from .timeutil import is_market_open
+
+    name = "Streaming price feed"
+    try:
+        st = json.loads((ROOT / "data" / "collector_state.json").read_text())
+    except (OSError, ValueError):
+        return _row(name, None, "The collector is starting; run the check again in a minute.")
+    if not is_market_open(cfg):
+        return _row(name, True if st.get("feed_started") else None,
+                    "Connected (the collector's feed); quiet because the market is closed." if st.get("feed_started")
+                    else "The collector couldn't open the feed; it will poll prices every 5 seconds instead.")
+    live, total = st.get("symbols_live", 0), st.get("symbols", 0)
+    if st.get("feed_ok"):
+        return _row(name, True, f"Streaming: {live} of {total} symbols have prices from the last minute.")
+    return _row(name, None, f"The feed is quiet; prices come from polling instead ({live} of {total} symbols fresh).",
+                "Not a problem: polling every 5 seconds keeps alerts working.")
+
+
+def close_feed(feed) -> None:
+    """Best-effort close of a GrowwFeed connection (the SDK has no public close)."""
+    try:
+        import asyncio
+
+        nc = feed._nats_client
+        asyncio.run_coroutine_threadsafe(nc._socket.close(), nc._loop).result(timeout=5)
+        nc._loop.call_soon_threadsafe(nc._loop.stop)
+        type(feed)._nats_clients.pop(feed._client_key, None)
+    except Exception:
+        pass
 
 
 def _check_feed(groww, universe, seconds: float, market_open: bool, feed_cls=None) -> dict:
@@ -130,10 +168,7 @@ def _check_feed(groww, universe, seconds: float, market_open: bool, feed_cls=Non
         t0 = time.time()
         while time.time() - t0 < seconds and got["n"] == 0:
             time.sleep(0.2)
-        try:
-            feed.unsubscribe_ltp  # noqa: B018  (best effort, the SDK may not have it)
-        except Exception:
-            pass
+        close_feed(feed)
         if got["n"]:
             return _row(name, True, f"{got['n']} price updates in {time.time() - t0:.0f} s.")
         if not market_open:

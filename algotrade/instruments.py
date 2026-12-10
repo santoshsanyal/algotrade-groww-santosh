@@ -31,15 +31,25 @@ def options_frame(instruments: pd.DataFrame, exchange: str = "NSE") -> pd.DataFr
 
 
 def _exchanges(cfg: dict) -> list[str]:
+    """NSE always; BSE (SENSEX, BANKEX options) only when switched on in Settings."""
     u = cfg["universe"]
-    return list(u.get("exchanges") or [u.get("exchange", "NSE")])
+    ex = [u.get("exchange", "NSE")]
+    if u.get("include_bse_indices") and "BSE" not in ex:
+        ex.append("BSE")
+    return ex
+
+
+def _today() -> date:
+    from .timeutil import now_ist
+
+    return now_ist().date()
 
 
 def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None) -> pd.DataFrame:
-    """One row per underlying that has options, across the configured exchanges (NSE, and BSE indices
-    such as SENSEX / BANKEX): nearest option expiry, lot size, underlying token and groww_symbol, and the
-    nearest futures contract (for futures analysis)."""
-    today = today or date.today()
+    """One row per underlying that has options, across the configured exchanges (NSE, plus BSE indices
+    SENSEX / BANKEX when switched on): nearest option expiry on or after `today` (and the one after it), lot size,
+    underlying token and groww_symbol, and the nearest futures contract (for futures analysis)."""
+    today = today or _today()
     u = cfg["universe"]
     rows = []
     for ex in _exchanges(cfg):
@@ -48,7 +58,7 @@ def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None
         if ex != "NSE" and u.get("bse_indices_only", True):
             opts = opts[opts["underlying_symbol"].isin(INDEX_NAMES)]
         if not u.get("include_all_fno_stocks", True):
-            opts = opts[opts["underlying_symbol"].isin(u["indices"] + ["SENSEX", "BANKEX"])]
+            opts = opts[opts["underlying_symbol"].isin(list(u.get("indices") or []) + ["SENSEX", "BANKEX"])]
         cash = instruments[(instruments["exchange"] == ex) & (instruments["segment"] == "CASH")]
         tok2gs = (dict(zip(cash["exchange_token"].map(tok), cash["groww_symbol"]))
                   if {"groww_symbol", "exchange_token"} <= set(cash.columns) else {})
@@ -61,7 +71,8 @@ def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None
         for sym, g in opts.groupby("underlying_symbol"):
             if sym in seen:
                 continue
-            exp = g["expiry_date"].min()
+            exps = sorted(g["expiry_date"].unique())
+            exp = exps[0]
             near = g[g["expiry_date"] == exp]
             utok = tok(near["underlying_exchange_token"].iloc[0])
             f = futs[futs["underlying_symbol"] == sym].sort_values("expiry_date") if not futs.empty else futs
@@ -69,6 +80,7 @@ def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None
                 "underlying": sym, "exchange": ex,
                 "is_index": sym in INDEX_NAMES,
                 "nearest_expiry": exp,
+                "next_expiry": exps[1] if len(exps) > 1 else None,
                 "lot_size": int(near["lot_size"].dropna().iloc[0]) if near["lot_size"].notna().any() else None,
                 "underlying_exchange_token": utok,
                 "groww_symbol": tok2gs.get(utok) or f"{ex}-{sym}",
@@ -83,6 +95,6 @@ def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None
 
 
 def expiries_for(instruments: pd.DataFrame, underlying: str, exchange: str = "NSE", today: date | None = None) -> list[date]:
-    today = today or date.today()
+    today = today or _today()
     o = options_frame(instruments, exchange)
     return sorted(e for e in o[o["underlying_symbol"] == underlying]["expiry_date"].unique() if e >= today)

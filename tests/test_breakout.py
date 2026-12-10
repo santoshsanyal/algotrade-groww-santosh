@@ -69,3 +69,33 @@ def test_card_sizing_for_10k():
         assert (card.entry - card.stop_loss) * 65 * card.lots <= budget + 1e-6
     big = make_card(s, ch, lot_size=500, cfg=cfg)      # never skipped: 1 lot, with a note about the risk
     assert big.status == "TAKE" and big.lots == 1 and "per-trade risk setting" in big.reason
+
+
+def test_no_opening_range_after_a_late_start():
+    """Without the 09:15 candle the 'opening range' would be whatever came first, so it is not used."""
+    closes = [24500, 24505, 24495, 24500, 24502, 24498, 24501, 24540]
+    late = bars(closes, start="2026-12-10 10:00")
+    assert [s for s in BreakoutDetector("NIFTY").check(late) if s.kind == "ORB"] == []
+
+
+def test_mixed_time_zones_from_database_and_feed():
+    """Candles rebuilt from the database carry a fixed +05:30 offset, live ones the Asia/Kolkata zone."""
+    from datetime import timezone
+
+    closes = [24500, 24505, 24495, 24500, 24502, 24498, 24501, 24540]
+    df = bars(closes)
+    fixed = timezone(timedelta(hours=5, minutes=30))
+    df["time"] = [t.to_pydatetime().astimezone(fixed) if i < 4 else t.to_pydatetime() for i, t in enumerate(df["time"])]
+    sig = BreakoutDetector("NIFTY").check(df)
+    assert [s.kind for s in sig if s.direction == "UP"][:1] == ["ORB"]
+
+
+def test_candle_builder_ignores_late_ticks():
+    from algotrade.candles import CandleBuilder
+
+    b = CandleBuilder(5)
+    t = datetime(2026, 12, 10, 9, 15, tzinfo=IST)
+    b.add(t, 100)
+    b.add(t + timedelta(minutes=5), 101)                    # closes the 09:15 candle
+    assert b.add(t + timedelta(minutes=2), 50) is None      # a late tick for the closed candle
+    assert b.done[0].low == 100 and b.current.low == 101

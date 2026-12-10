@@ -1,6 +1,6 @@
 # AlgoTrade (Groww options and shares signal tool)
 
-Live NSE/BSE market data from the Groww Trade API, turned into trade **guidance**: what to buy (CE/PE or shares),
+Live NSE market data from the Groww Trade API, turned into trade **guidance**: what to buy (CE/PE or shares),
 when, at what price, with stop-loss, target and size. **You place every trade yourself in the Groww app. This tool
 never places orders.**
 
@@ -8,20 +8,30 @@ never places orders.**
 
 ## It does two jobs
 
-1. **During market hours: live breakout alerts.** It watches NIFTY, BANKNIFTY, SENSEX and every F&O stock. When one
+1. **During market hours: live breakout alerts.** It watches every NSE index with options (NIFTY, BANKNIFTY,
+   FINNIFTY, MIDCPNIFTY, NIFTYNXT50) and every NSE F&O stock. When one
    closes a 5-minute candle beyond its opening range (9:15–9:30), yesterday's high or low, or a tight 1-hour range,
    you get a card with the exact CE (up) or PE (down) to buy, the premium to buy near, a premium stop-loss, a 2× target,
    lots and the exit time. Alerts fire 9:30 AM–2:45 PM, once per level per day.
-2. **After 3:35 PM: the next-day plan.** It scores every F&O underlying, every liquid NSE share and ETF, and MCX
-   commodities on trend, momentum, volatility, volume and OI, and gives entry, stop-loss and target levels, a
-   quantity sized to your risk per trade, and a plain-English "why" and "what could go wrong".
+2. **After 3:35 PM: the next-day plan.** It scores every F&O underlying and **every NSE stock** (series EQ, BE and
+   BZ, about 2,000+) on trend, momentum, volatility, volume and OI, and gives entry, stop-loss and target levels, a
+   quantity sized to your risk per trade, and a plain-English "why" and "what could go wrong". Nothing is dropped
+   for being cheap or thinly traded: those are flagged (💧 low liquidity under ₹5 cr a day, penny under ₹20,
+   T2T = delivery only). The plan lists every symbol it could not rate and why (new listing, suspended, no data).
 
-Both run in the **background collector**, which starts by itself when you open the dashboard.
+**What the plan covers** is set in ⚙ Settings: NSE stocks and NSE F&O always; ETFs, SME (Emerge) stocks,
+SENSEX/BANKEX (BSE) and MCX commodities are switches, off by default. Switching one off hides it at once; switching
+one on rebuilds the plan to download it.
+
+Both run in the **background collector**, which starts by itself when you open the dashboard. It knows the NSE
+holiday calendar (2026 from NSE's circular; add others under `session.holidays` in `config.yaml`), and restarts
+itself at 6:05 AM every day because Groww logins expire at 6:00 AM.
 Prices come from Groww's streaming feed; if the feed is quiet or fails, the collector polls prices every 5 seconds,
 so alerts keep working. The plan has its own scheduler and retries a failed build up to 3 times.
 
 ## Setup (macOS / Windows / Linux)
 Works with **Python 3.9 to 3.12** (the Mac's built-in Python 3.9 is fine; avoid 3.13, a `growwapi` dependency fails to build there).
+`./start.sh` creates the virtual environment and installs everything the first time; by hand it is:
 
 ```bash
 python3 -m venv .venv
@@ -36,6 +46,7 @@ historical candles. Create an API key with TOTP at Groww Cloud > API Keys and pu
 ## Run
 ```bash
 ./start.sh                         # opens the dashboard at http://localhost:8501 and starts the collector
+                                   # (running it again just reopens the page; a busy port moves to the next one)
 ```
 Then click **🩺 Health check**: it tests login, the instrument list, live prices, daily candles, the option chain,
 the streaming feed and the collector on your account, and says exactly what to fix.
@@ -48,18 +59,22 @@ python -m algotrade.prep           # build the next-day plan now
 python -m pytest -q                # tests, incl. end-to-end runs against a fake Groww (tests/mockgroww.py)
 python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUTOSTART=1 python -m webapp
                                    # the dashboard on demo data, no Groww account needed
+                                   # (--extras switches everything on; --stocks 2000 --fno 200 = a full-size market)
 ```
 
 ## The dashboard
-- **⚡ Live market**: breakout alert cards (copy the option symbol in one click), today's movers, option-chain
-  scanner (PCR, max pain, OI walls), and a status line showing how many symbols have fresh prices and from where.
-- **🗓 Tomorrow's plan**: market mood gauge, plan summary with past win rate, ⭐ Top picks, and every F&O / stock /
-  ETF idea as cards or a sortable table, with filters for direction, grade and symbol.
+- **⚡ Live market**: breakout alert cards (copy the option symbol in one click, optional sound and desktop
+  notification), today's movers, option-chain scanner (PCR, max pain, OI walls), and a status line showing how many
+  symbols have fresh prices and from where. Outside market hours it shows the last session.
+- **🗓 Tomorrow's plan**: market mood gauge, plan summary with past win rate, ⭐ Top picks (liquid stocks only), and
+  every F&O / stock idea as cards or a sortable, paged table, with filters for direction, grade, liquidity and
+  symbol. Search finds any symbol, including ones the plan could not rate (with the reason).
 - **Click any card** for the full breakdown: step-by-step plan, interactive candlestick chart (EMA 20/50, volume,
   entry / stop / target / support / resistance lines, today's 1-minute chart), why it's recommended and what could
   go wrong, open interest by strike, futures buildup, the lower-cost spread alternative, and every indicator.
 - **🛢 Commodities**, **🧪 Track record**, **📜 Logs** (filter by level, source, search), **🩺 Health check**.
-- **⚙ Settings**: capital and risk per trade. Quantities update immediately; the collector restarts by itself.
+- **⚙ Settings**: capital and risk per trade (quantities update immediately; the collector restarts by itself),
+  and what the plan covers (ETFs, SME, BSE indices, MCX).
 
 ## Analysis
 - Trend: EMA 20/50/200, weekly trend, ADX(14), Supertrend(10,3), Donchian 20-day breakout, MACD direction
@@ -71,7 +86,8 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
 - Market mood (0 Extreme Fear … 100 Extreme Greed): NIFTY vs its averages, momentum, VIX, PCR, breadth, new highs/lows
 - Score −100…+100 and grade A (strong) / B / C / weak; track record of the same setups on recent history
 
-Sizing: shares are sized so a stop-loss costs about your risk per trade (`capital × risk %`, at least 1 share);
+Sizing: shares are sized so a stop-loss costs about your risk per trade (`capital × risk %`, at least 1 share, or
+one lot for SME stocks);
 options show lots from the same rule and the cost of one lot. Nothing is hidden or filtered for cost.
 Trade types: buying CE/PE and defined-risk debit spreads only (no naked option selling).
 Not available from Groww's API, so not used: delivery %, sector data, FII/DII flows. MCX is guidance only (Groww's
@@ -91,5 +107,8 @@ API doesn't support MCX trading).
 
 ## Safety
 - Secrets live only in `.env` (gitignored). The token cache `.token_cache.json` is gitignored too.
-- Groww rate limits (live data 10/s, 300/min) are respected with headroom (`config.yaml`).
+- Groww rate limits (live data 10/s, 300/min) are respected with headroom (`config.yaml`); option-chain polling
+  gets at most 45% of it so live prices and alerts are never starved.
+- The local database (`data/`, SQLite in WAL mode) keeps 3 days of option-chain rows and ticks and 30 days of
+  1-minute candles and summaries; older rows are removed at each daily start. Logs rotate at 5 MB.
 - No order-placing code exists, by design: signals only. The dashboard listens on localhost only.

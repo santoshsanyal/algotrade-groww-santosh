@@ -25,15 +25,30 @@ CREATE TABLE IF NOT EXISTS plan_meta (plan_date TEXT PRIMARY KEY, built_at TEXT)
 CREATE TABLE IF NOT EXISTS daily_candles (symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL,
   volume REAL, PRIMARY KEY(symbol, date));
 CREATE TABLE IF NOT EXISTS iv_history (underlying TEXT, date TEXT, atm_iv REAL, PRIMARY KEY(underlying, date));
+CREATE TABLE IF NOT EXISTS daily_fetch (symbol TEXT PRIMARY KEY, fetched_at TEXT);
+CREATE INDEX IF NOT EXISTS ix_cs_ts ON chain_summary(ts);
+CREATE INDEX IF NOT EXISTS ix_cr_ts ON chain_rows(ts);
+CREATE INDEX IF NOT EXISTS ix_c1_start ON candles_1m(start);
+CREATE INDEX IF NOT EXISTS ix_sig_time ON signals(time);
 """
 
 
 class Store:
+    """One SQLite file shared by the dashboard, the collector and the plan builder (separate processes).
+    WAL mode lets the dashboard read while the collector writes; the busy timeout waits out short locks
+    instead of failing with 'database is locked'."""
+
     def __init__(self, path: str | Path):
         Path(path).parent.mkdir(parents=True, exist_ok=True)
-        self.conn = sqlite3.connect(str(path), check_same_thread=False)
+        self.conn = sqlite3.connect(str(path), check_same_thread=False, timeout=30)
+        self.lock = threading.RLock()
+        try:
+            self.conn.execute("PRAGMA journal_mode=WAL")
+            self.conn.execute("PRAGMA synchronous=NORMAL")
+        except sqlite3.DatabaseError:
+            pass   # e.g. a network drive without WAL support: the default mode still works
+        self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.executescript(SCHEMA)
-        self.lock = threading.Lock()
 
     def tick(self, ts: str, symbol: str, price: float) -> None:
         with self.lock:
@@ -48,14 +63,15 @@ class Store:
             )
             self.conn.commit()
 
-    def chain(self, ts: str, underlying: str, expiry: str, summary: dict, rows: pd.DataFrame) -> None:
+    def chain(self, ts: str, underlying: str, expiry: str, summary: dict, rows: pd.DataFrame,
+              save_rows: bool = True) -> None:
         with self.lock:
             self.conn.execute(
                 "INSERT INTO chain_summary VALUES (?,?,?,?,?,?,?,?,?)",
                 (ts, underlying, expiry, summary.get("spot"), summary.get("atm"), summary.get("pcr"),
                  summary.get("max_pain"), summary.get("support"), summary.get("resistance")),
             )
-            if not rows.empty:
+            if save_rows and not rows.empty:
                 r = rows.assign(ts=ts, underlying=underlying, expiry=expiry)[
                     ["ts", "underlying", "expiry", "strike", "side", "trading_symbol", "ltp", "oi", "volume",
                      "delta", "gamma", "theta", "vega", "rho", "iv"]]
@@ -79,6 +95,25 @@ class Store:
         with self.lock:
             self.conn.executemany("INSERT OR REPLACE INTO daily_candles VALUES (?,?,?,?,?,?,?)", rows)
             self.conn.commit()
+
+    def delete_daily(self, symbol: str) -> None:
+        with self.lock:
+            self.conn.execute("DELETE FROM daily_candles WHERE symbol=?", (symbol,))
+            self.conn.execute("DELETE FROM daily_fetch WHERE symbol=?", (symbol,))
+            self.conn.commit()
+
+    def mark_fetched(self, symbol: str, when: str) -> None:
+        with self.lock:
+            self.conn.execute("INSERT OR REPLACE INTO daily_fetch VALUES (?,?)", (symbol, when))
+            self.conn.commit()
+
+    def fetched_at(self, symbol: str) -> str | None:
+        r = self.query("SELECT fetched_at FROM daily_fetch WHERE symbol=?", (symbol,))
+        return r["fetched_at"].iloc[0] if not r.empty else None
+
+    def daily_count(self, symbol: str) -> int:
+        r = self.query("SELECT COUNT(*) AS n FROM daily_candles WHERE symbol=?", (symbol,))
+        return int(r["n"].iloc[0]) if not r.empty else 0
 
     def load_daily(self, symbol: str) -> pd.DataFrame:
         df = self.query("SELECT date AS time, open, high, low, close, volume FROM daily_candles WHERE symbol=? ORDER BY date",
@@ -157,3 +192,19 @@ class Store:
     def query(self, sql: str, params: tuple = ()) -> pd.DataFrame:
         with self.lock:
             return pd.read_sql_query(sql, self.conn, params=params)
+
+    def prune(self, today: str) -> dict:
+        """Keep the database small: option-chain rows for 3 days, chain summaries and 1-minute candles for
+        30 days (the dashboard and the plan only use recent data). Returns rows deleted per table."""
+        import datetime as _dt
+
+        d = _dt.date.fromisoformat(today)
+        cut = {"chain_rows": ("ts", d - _dt.timedelta(days=3)), "chain_summary": ("ts", d - _dt.timedelta(days=30)),
+               "candles_1m": ("start", d - _dt.timedelta(days=30)), "ticks": ("ts", d - _dt.timedelta(days=3))}
+        out = {}
+        with self.lock:
+            for table, (col, day) in cut.items():
+                cur = self.conn.execute(f"DELETE FROM {table} WHERE {col} < ?", (day.isoformat(),))
+                out[table] = cur.rowcount
+            self.conn.commit()
+        return out

@@ -7,11 +7,12 @@ time window, with OI for F&O), option chains with Greeks/OI, and failure modes (
 from __future__ import annotations
 
 from datetime import datetime, timedelta
+from datetime import time as dtime
 
 import numpy as np
 import pandas as pd
 
-from algotrade.timeutil import IST
+from algotrade.timeutil import IST, is_trading_day, prev_trading_day
 
 
 class Forbidden(Exception):
@@ -26,6 +27,10 @@ class NotFound(Exception):
     code = "404"
 
 
+class BadRequest(Exception):
+    code = "400"
+
+
 STOCKS = {  # symbol: (start price, daily drift, in F&O, lot size)
     "RELIANCE": (1300, 0.002, True, 500), "TCS": (3500, -0.002, True, 175), "HDFCBANK": (1700, 0.0015, True, 550),
     "INFY": (1500, 0.0, True, 400), "SBIN": (800, 0.0025, True, 750), "TATASTEEL": (150, -0.0025, True, 5500),
@@ -33,8 +38,13 @@ STOCKS = {  # symbol: (start price, daily drift, in F&O, lot size)
     "ETERNAL": (250, 0.002, True, 2425),
     "SMALLCO": (450, 0.003, False, 1), "MIDCO": (900, -0.003, False, 1), "NEWLIST": (120, 0.004, False, 1),
     "ILLIQUID": (300, 0.002, False, 1), "PENNY": (4, 0.0, False, 1),
+    "BRANDNEW": (500, 0.003, False, 1), "SUSPENDED": (80, -0.002, False, 1), "TTFSTOCK": (60, -0.004, False, 1),
+    "SMEONE": (110, 0.003, False, 1200), "EMBASSY": (380, 0.0005, False, 1),
     "NIFTYBEES": (270, 0.001, False, 1), "GOLDBEES": (75, 0.002, False, 1), "BANKBETA": (66, 0.002, False, 1),
 }
+SERIES = {"TTFSTOCK": "BE", "SMEONE": "SM", "EMBASSY": "RR"}       # trade-for-trade, NSE Emerge SME, a REIT
+HISTORY = {"NEWLIST": 70, "BRANDNEW": 30}                          # recent listings (trading days of data)
+STOPPED_DAYS_AGO = {"SUSPENDED": 30}                               # no trades for the last 30 sessions
 INDICES = {"NIFTY": ("NSE", 24500, 0.0008, 65, "26000"), "BANKNIFTY": ("NSE", 52000, 0.001, 30, "26009"),
            "SENSEX": ("BSE", 81000, 0.0008, 20, "1")}
 MCX = {"CRUDEOIL": (6000, 0.002, 100, True), "GOLD": (76000, 0.001, 1, True), "SILVERMIC": (90000, -0.002, 1, False)}
@@ -55,23 +65,43 @@ class MockGroww:
     SEGMENT_CASH, SEGMENT_FNO = "CASH", "FNO"
 
     def __init__(self, today: datetime | None = None, forbid_market_data=False, forbid_chain=False,
-                 rate_limit_every=0, mcx=True, zero_candles=False):
+                 rate_limit_every=0, mcx=True, zero_candles=False, extra_stocks=0, extra_fno=0, bad_ltp=()):
         self.today = today or datetime.now(IST)
         self.forbid_market_data = forbid_market_data
         self.forbid_chain = forbid_chain
         self.rate_limit_every = rate_limit_every
         self.mcx = mcx
         self.zero_candles = zero_candles   # Groww-style placeholder candles with 0 prices for stocks
+        self.bad_ltp = set(bad_ltp)        # symbols whose LTP request Groww rejects (400)
         self.calls = {"hist": 0, "chain": 0, "ltp": 0}
-        days = pd.bdate_range(end=self.today.date(), periods=420)
-        self.days = [pd.Timestamp(d).tz_localize(IST) + pd.Timedelta(hours=9, minutes=15) for d in days]
+        # like the real market: NSE trading days only (no weekends or holidays), ending with the latest session
+        # that has opened (so a build just after midnight does not see a candle for a session still to come)
+        d = self.today.date()
+        if not (is_trading_day(d) and self.today.time() >= dtime(9, 15)):
+            d = prev_trading_day(d)
+        days = [d]
+        while len(days) < 420:
+            days.append(prev_trading_day(days[-1]))
+        self.days = [pd.Timestamp(x).tz_localize(IST) + pd.Timedelta(hours=9, minutes=15) for x in reversed(days)]
         self.series: dict[str, pd.DataFrame] = {}
+        self.stocks = dict(STOCKS)
+        self.series_of = dict(SERIES)
+        rng = np.random.default_rng(42)
+        for i in range(extra_stocks):       # a whole market for stress tests: STK0001 ... with realistic variety
+            sym = f"STK{i + 1:04d}"
+            price = float(rng.choice([8, 15, 45, 120, 350, 900, 2400, 6000]) * rng.uniform(0.6, 1.6))
+            fno = i < extra_fno
+            self.stocks[sym] = (price, float(rng.normal(0, 0.002)), fno, int(rng.choice([250, 500, 1000, 1500])) if fno else 1)
+            if i % 37 == 5:
+                self.series_of[sym] = "BE"
         seed = 1
-        for sym, (p, d, *_r) in STOCKS.items():
-            n = 70 if sym == "NEWLIST" else len(self.days)
-            self.series[sym] = self._frame(_walk(p, d, n, seed), self.days[-n:])
-            if sym == "ILLIQUID":
-                self.series[sym]["volume"] = 100.0          # tiny traded value
+        for sym, (p, d, *_r) in self.stocks.items():
+            n = HISTORY.get(sym, len(self.days))
+            stop = STOPPED_DAYS_AGO.get(sym, 0)
+            days_ = self.days[-n:] if not stop else self.days[-n:-stop]
+            self.series[sym] = self._frame(_walk(p, d, len(days_), seed), days_)
+            if sym == "ILLIQUID" or (sym.startswith("STK") and seed % 3 == 0):
+                self.series[sym]["volume"] = self.series[sym]["volume"] / (1000 if sym == "ILLIQUID" else 400)   # thin
             seed += 1
         for sym, (_ex, p, d, _lot, _tok) in INDICES.items():
             self.series[sym] = self._frame(_walk(p, d, len(self.days), seed, 0.009), self.days).assign(volume=np.nan)
@@ -102,10 +132,11 @@ class MockGroww:
             rows.append(base)
 
         tok = 1000
-        for sym, (p, _d, fno, lot) in STOCKS.items():
+        for sym, (p, _d, fno, lot) in self.stocks.items():
             tok += 1
             name = f"{sym} LIMITED" if not sym.endswith(("BEES", "BETA")) else f"{sym} EXCHANGE TRADED FUND"
-            add(exchange_token=str(tok), trading_symbol=sym, groww_symbol=f"NSE-{sym}", name=name)
+            add(exchange_token=str(tok), trading_symbol=sym, groww_symbol=f"NSE-{sym}", name=name,
+                series=self.series_of.get(sym, "EQ"), lot_size=str(lot if self.series_of.get(sym) == "SM" else 1))
             if fno:
                 for k in (-2, -1, 0, 1, 2):
                     strike = round(p * (1 + 0.02 * k))
@@ -132,6 +163,7 @@ class MockGroww:
                 underlying_exchange_token=itok, lot_size=str(lot), expiry_date=fut_exp)
         add(exchange_token="26017", trading_symbol="INDIA VIX", groww_symbol="NSE-INDIAVIX", instrument_type="IDX",
             series=None)
+        add(exchange_token="9001", trading_symbol="GOI2033", groww_symbol="NSE-GOI2033", name="GOVT BOND", series="GS")
         if self.mcx:
             for sym, (_p, _d, lot, has_opt) in MCX.items():
                 add(exchange="MCX", exchange_token=f"M{sym}", trading_symbol=f"{sym}FUT", groww_symbol=f"MCX-{sym}-FUT",
@@ -153,6 +185,8 @@ class MockGroww:
 
     def get_ltp(self, segment, exchange_trading_symbols, timeout=None):
         self._guard("ltp")
+        if self.bad_ltp & set(exchange_trading_symbols):
+            raise BadRequest("invalid symbol in request")
         out = {}
         for s in exchange_trading_symbols:
             sym = s.split("_", 1)[1]
@@ -176,7 +210,9 @@ class MockGroww:
             return {"candles": []}
         d = df[(df["time"] >= st.normalize()) & (df["time"] <= en)]
         fut = groww_symbol.endswith("FUT")
-        if self.zero_candles and segment == "CASH" and key in STOCKS:
+        if d.empty:
+            return {"candles": []}
+        if self.zero_candles and segment == "CASH" and key in self.stocks:
             rows = [[int(r.time.timestamp()), r.open, r.high, r.low, r.close, r.volume, None] for r in d.itertuples()]
             if len(rows) > 30:
                 rows[-12] = [rows[-12][0], 0, 0, 0, 0, 0, None]     # a zero candle inside the history

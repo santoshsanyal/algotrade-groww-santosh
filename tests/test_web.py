@@ -12,18 +12,29 @@ from test_e2e import home  # noqa: E402,F401  (fixture)
 from fastapi.testclient import TestClient  # noqa: E402
 
 
+def _clock(monkeypatch, at):
+    """Pin the dashboard's clock (the demo pretends to be inside its latest session)."""
+    import algotrade.timeutil as tu
+    from webapp import server
+    monkeypatch.setattr(server, "now_ist", lambda: at)
+    monkeypatch.setattr(tu, "now_ist", lambda: at)
+
+
 @pytest.fixture
 def client(home, monkeypatch):  # noqa: F811
+    """Dashboard on a demo plan with everything switched on (ETFs, SME, BSE indices, MCX)."""
     import demo_home
 
     monkeypatch.setenv("ALGOTRADE_HOME", str(home))
     monkeypatch.setenv("ALGOTRADE_NO_AUTOSTART", "1")
     text = (home / "config.yaml").read_text()
-    demo_home.build(home, fast=True)
+    at = demo_home.build(home, fast=True, extras=True)
     (home / "config.yaml").write_text(text)
     from webapp import server
+    _clock(monkeypatch, at)
     server._stores.clear()
     with TestClient(server.app) as c:
+        c.demo_at = at
         yield c
     server._stores.clear()
 
@@ -38,6 +49,7 @@ def test_pages_served(client):
 def test_status(client):
     s = client.get("/api/status").json()
     assert s["plan"]["plan_date"] and s["collector"]["running"] is False
+    assert s["alerts"]["today"] == 2 and s["alerts"]["last"]["underlying"] == "NIFTY"
     assert s["settings"]["risk_per_trade"] == round(s["settings"]["capital"] * s["settings"]["risk_per_trade_pct"] / 100)
 
 
@@ -54,6 +66,26 @@ def test_plan_has_everything_and_no_affordability_labels(client):
     text = json.dumps(p)
     assert "fits_capital" not in text and "more than your capital" not in text
     assert len(p["commodities"]) == 3 and p["track"] and p["mood"]["value"] is not None
+    assert p["universe"]["exchange"] == "NSE" and p["universe"]["include_sme"] is True
+    assert {k["symbol"] for k in p["skips"]} == {"BRANDNEW", "SUSPENDED"}
+    sme = next(r for r in p["shares"] if r["symbol"] == "SMEONE")
+    assert sme["sme"] and sme["qty"] % 1200 == 0
+
+
+def test_switching_off_hides_at_once_and_on_asks_for_a_rebuild(client):
+    body = {"capital": 100000, "risk_per_trade_pct": 1, "daily_max_loss_pct": 3}
+    r = client.post("/api/settings", json={**body, "include_etfs": False, "include_sme": False,
+                                           "include_bse_indices": False, "commodities": False}).json()
+    assert r["universe_changed"] and not r["needs_rebuild"]
+    p = client.get("/api/plan").json()
+    assert "SENSEX" not in {x["underlying"] for x in p["fno"]} and p["commodities"] == []
+    assert {x["type"] for x in p["shares"]} == {"Stock"} and not any(x["sme"] for x in p["shares"])
+    assert p["hidden"] == {"fno": 1, "stocks": 1}                         # SENSEX and SMEONE, for the counts shown
+    r = client.post("/api/settings", json={**body, "include_etfs": True}).json()
+    assert r["needs_rebuild"] and r["settings"]["include_etfs"] is True
+    assert "ETF" in {x["type"] for x in client.get("/api/plan").json()["shares"]}
+    # omitted switches keep their value
+    assert client.post("/api/settings", json=body).json()["settings"]["include_sme"] is False
 
 
 def test_symbol_drilldown(client):
@@ -64,13 +96,29 @@ def test_symbol_drilldown(client):
     assert s["share"]["symbol"] == "RELIANCE" and s["fno"]
     c = client.get("/api/symbol/CRUDEOIL").json()
     assert c["commodity"] and len(c["daily"]) > 50
-    assert client.get("/api/symbol/NOPE").status_code == 404
+    nope = client.get("/api/symbol/NOPE")
+    assert nope.status_code == 404 and "No data for NOPE" in nope.json()["detail"]
+    b = client.get("/api/symbol/BRANDNEW").json()      # listed recently: has a chart, says why it isn't rated
+    assert b["skip"]["stage"] == "history" and "price history" in b["skip"]["reason"] and b["daily"]
 
 
 def test_live(client):
     L = client.get("/api/live").json()
-    assert len(L["signals"]) == 2 and {s["action"] for s in L["signals"]} == {"BUY CE", "BUY PE"}
+    assert L["is_today"] and len(L["signals"]) == 2 and {s["action"] for s in L["signals"]} == {"BUY CE", "BUY PE"}
     assert len(L["scanner"]) >= 7 and all(p["change_pct"] is not None for p in L["prices"])
+
+
+def test_live_shows_the_last_session_when_the_market_is_closed(client, monkeypatch):
+    from algotrade.timeutil import next_trading_day
+    at = client.demo_at
+    d = next_trading_day(at.date())
+    _clock(monkeypatch, at.replace(year=d.year, month=d.month, day=d.day, hour=8, minute=0))   # next morning
+    L = client.get("/api/live").json()
+    assert not L["market_open"] and L["is_today"] is False and L["session"] == at.date().isoformat()
+    assert len(L["signals"]) == 2 and L["prices"]
+    assert client.get("/api/status").json()["alerts"]["today"] == 0        # no new-alert sound for old alerts
+    n = client.get("/api/symbol/NIFTY").json()
+    assert n["intraday"] and n["intraday_is_today"] is False
 
 
 def test_settings_resize_plan_and_restart(client, monkeypatch):
@@ -84,7 +132,9 @@ def test_settings_resize_plan_and_restart(client, monkeypatch):
     assert r["saved"] and r["restarted"] and calls == ["stop", "start"] and r["settings"]["risk_per_trade"] == 5000
     after = {x["symbol"]: x for x in client.get("/api/plan").json()["shares"]}
     assert sum(x["qty"] for x in after.values()) > 3 * sum(before.values())
-    assert all(x["risk_rupees"] <= 5000 + x["risk_per_share"] or x["qty"] == 1 for x in after.values())
+    over = [x["symbol"] for x in after.values()
+            if not (x["risk_rupees"] <= 5000 + x["risk_per_share"] * x.get("lot", 1) or x["qty"] == x.get("lot", 1))]
+    assert not over, over       # only a single share (or one SME lot) may risk more than the budget
     assert client.post("/api/settings", json={"capital": -1, "risk_per_trade_pct": 1, "daily_max_loss_pct": 3}).status_code == 422
 
 

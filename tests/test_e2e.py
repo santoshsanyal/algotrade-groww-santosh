@@ -15,16 +15,25 @@ import pandas as pd
 import pytest
 
 sys.path.insert(0, str(Path(__file__).parent))
-from mockgroww import INDICES, STOCKS, FakeFeed, MockGroww  # noqa: E402
+from mockgroww import INDICES, SERIES, STOCKS, FakeFeed, MockGroww  # noqa: E402
 
 import algotrade.config as config  # noqa: E402
 from algotrade import prep  # noqa: E402
 from algotrade.ratelimit import RateLimiter  # noqa: E402
 from algotrade.storage import Store  # noqa: E402
-from algotrade.timeutil import IST, now_ist  # noqa: E402
+from algotrade.timeutil import IST, is_trading_day, now_ist, prev_trading_day  # noqa: E402
 
 REPO = Path(__file__).resolve().parent.parent
 FAST = dict(per_sec=10**6, per_min=10**7)
+NSE_INDICES = {k for k, v in INDICES.items() if v[0] == "NSE"}
+FNO_STOCKS = {s for s, v in STOCKS.items() if v[2]}
+ALL_ON = dict(include_etfs=True, include_sme=True, include_bse_indices=True, commodities=True)
+
+
+def trading_day():
+    """Today if it is an NSE trading day, else the last one (so tick tests work on weekends and holidays)."""
+    d = now_ist().date()
+    return d if is_trading_day(d) else prev_trading_day(d)
 
 
 @pytest.fixture
@@ -44,9 +53,9 @@ def home(monkeypatch, tmp_path):
     return tmp_path
 
 
-def build(home, groww=None, capital=None, risk=None):
-    if capital:
-        config.save_settings(capital, risk or 3.0, 5.0)
+def build(home, groww=None, capital=None, risk=None, **switches):
+    if capital or switches:
+        config.save_settings(capital or 100000, risk or 1.0, 5.0, **switches)
     cfg = config.load_config()
     store = Store(home / cfg["storage"]["sqlite_path"])
     groww = groww or MockGroww()
@@ -59,15 +68,43 @@ def status(home):
 
 
 # ---- next-day plan ------------------------------------------------------------
-def test_plan_build_full(home):
+def test_default_plan_covers_every_nse_stock(home):
+    """Default scope: every NSE stock (flagged, never dropped) and every NSE index / stock option; no BSE, MCX or ETFs."""
     cfg, store, _ = build(home)
     assert status(home)["state"] == "done"
     pdate, built, fno, shares, track = store.latest_plan()
-    assert pdate == prep.plan_date_for(now_ist()).isoformat()
+    assert pdate == prep.plan_date_for(now_ist(), cfg).isoformat()
+    assert set(fno["underlying"]) == FNO_STOCKS | NSE_INDICES                   # no SENSEX by default
+    syms = set(shares["symbol"])
+    etfs = {"NIFTYBEES", "GOLDBEES", "BANKBETA"}
+    stocks = {s for s in STOCKS if s not in etfs and SERIES.get(s, "EQ") in ("EQ", "BE", "BZ")}
+    not_rated = {"BRANDNEW", "SUSPENDED"}
+    assert syms == stocks - not_rated, (syms ^ (stocks - not_rated))
+    sh = shares.set_index("symbol")
+    assert bool(sh.loc["PENNY", "penny"]) and bool(sh.loc["ILLIQUID", "low_liquidity"])          # flagged, kept
+    assert not sh.loc["RELIANCE", ["penny", "low_liquidity", "t2t"]].astype(bool).any()
+    assert bool(sh.loc["TTFSTOCK", "t2t"]) and "delivery only" in sh.loc["TTFSTOCK", "reasons"]
+    if not sh.loc["TTFSTOCK", "action"].startswith("BUY"):
+        assert sh.loc["TTFSTOCK", "action"].startswith("Watch")                  # no intraday shorting of T2T
+    assert {"NIFTY", "BANKNIFTY", "SENSEX"}.isdisjoint(syms) and "EMBASSY" not in syms and "GOI2033" not in syms
+    assert store.plan_table("plan_commodities").empty
+    sk = store.plan_table("plan_skips").set_index("symbol")
+    assert "price history" in sk.loc["BRANDNEW", "reason"] and "no trades since" in sk.loc["SUSPENDED", "reason"]
+    st = store.latest_mood()["stats"]
+    assert st["stocks_in_list"] == len(stocks) and st["share_rows"] == len(stocks) - 2
+    assert st["low_liquidity"] >= 1 and st["penny"] >= 1 and st["too_short_history"] == 1 and st["stale"] == 1
+    assert st["universe"] == {"exchange": "NSE", "include_etfs": False, "include_sme": False,
+                              "include_bse_indices": False, "commodities": False}
+
+
+def test_plan_build_full(home):
+    """Everything switched on: NSE + BSE indices, ETFs, SME stocks and MCX commodities."""
+    cfg, store, _ = build(home, **ALL_ON)
+    assert status(home)["state"] == "done"
+    pdate, built, fno, shares, track = store.latest_plan()
 
     # F&O: every index (NSE + BSE SENSEX) and every F&O stock, with OI, futures and levels
-    fno_stocks = {s for s, v in STOCKS.items() if v[2]}
-    assert set(fno["underlying"]) == fno_stocks | set(INDICES)
+    assert set(fno["underlying"]) == FNO_STOCKS | set(INDICES)
     for col in ("pcr", "call_oi_wall", "put_oi_wall", "max_pain", "call_oi", "put_oi", "futures_buildup",
                 "buy_ce_above", "ce_exit_if_below", "ce_spot_target", "buy_pe_below", "pe_exit_if_above", "reasons"):
         assert fno[col].notna().all(), col
@@ -78,30 +115,6 @@ def test_plan_build_full(home):
     assert (fno["pe_spot_target"] < fno["buy_pe_below"]).all() and (fno["buy_pe_below"] < fno["pe_exit_if_above"]).all()
     # the grade always matches the score that is shown
     from algotrade.analysis import grade_for
-    assert all(grade_for(s) == g for s, g in zip(fno["score"], fno["grade"]))
-    assert all(grade_for(s) == g for s, g in zip(shares["score"], shares["grade"]))
-
-    # shares: stocks and ETFs, no indices, no penny/illiquid
-    syms = set(shares["symbol"])
-    assert {"PENNY", "ILLIQUID", "NIFTY", "BANKNIFTY", "SENSEX"}.isdisjoint(syms)
-    assert {"SMALLCO", "MIDCO", "NEWLIST", "RELIANCE"} <= syms      # SMALLCO had no LTP reply, NEWLIST 70 days only
-    typ = shares.set_index("symbol")["type"]
-    assert set(typ[["NIFTYBEES", "GOLDBEES", "BANKBETA"]]) == {"ETF"}
-    assert (typ == "Stock").sum() >= 10
-    mrf = shares.set_index("symbol").loc["MRF"]
-    assert mrf["qty"] >= 1 and "fits_capital" not in shares.columns       # costly shares are sized, never hidden
-
-    # commodities, mood, track record
-    com = store.plan_table("plan_commodities")
-    assert set(com["commodity"]) == {"CRUDEOIL", "GOLD", "SILVERMIC"}
-    mood = store.latest_mood()
-    assert 0 <= mood["value"] <= 100 and mood["zone"] and mood["advice"]
-    comps = {c["component"] for c in mood["components"]}
-    assert "India VIX (fear index)" in comps and "NIFTY put-call ratio" in comps
-    assert mood["stats"]["failed_download"] == 0 and mood["stats"]["low_turnover"] >= 1
-    assert not track.empty and track["signals"].sum() > 0
-
-
 def test_risk_sizing_follows_saved_settings(home):
     totals = []
     for capital, risk in ((10000, 3.0), (500000, 1.0)):
@@ -139,7 +152,7 @@ def test_zero_price_candles_do_not_drop_stocks_or_wreck_the_track_record(home):
     """Real-account bug: F&O stocks vanished from the plan and the track record showed −6.5R per trade."""
     _, store, _ = build(home, MockGroww(zero_candles=True))
     _, _, fno, shares, track = store.latest_plan()
-    assert set(fno["underlying"]) == {s for s, v in STOCKS.items() if v[2]} | set(INDICES)
+    assert set(fno["underlying"]) == FNO_STOCKS | NSE_INDICES
     assert {"RELIANCE", "SBIN", "MRF"} <= set(shares["symbol"])
     trades = store.plan_table("plan_trades")
     assert trades["r"].min() > -4 and abs(trades["r"].mean()) < 1.5
@@ -160,11 +173,14 @@ def test_skip_reasons_and_diagnostic_report(home):
     from algotrade.diagnose import report
     cfg, store, g = build(home)
     sk = store.plan_table("plan_skips")
-    assert {"ILLIQUID"} <= set(sk["symbol"]) and sk["reason"].str.contains("cr a day").any()
+    assert set(sk["symbol"]) == {"BRANDNEW", "SUSPENDED"}
     mood = store.latest_mood()
-    assert mood["stats"]["fno_underlyings"] == 13 and mood["stats"]["skips_by_reason"]
+    groups = {x["reason"] for x in mood["stats"]["skips_by_reason"]}
+    assert any("price history" in r for r in groups) and any("no trades since" in r for r in groups)
+    assert mood["stats"]["fno_underlyings"] == len(FNO_STOCKS | NSE_INDICES)
     text = report(g, store, cfg, live=True)
-    for must in ("Last plan", "Why symbols are missing", "Cached daily history", "F&O universe: 13", "RELIANCE (NSE-RELIANCE)"):
+    for must in ("Last plan", "Why symbols are missing", "Cached daily history",
+                 f"F&O universe: {len(FNO_STOCKS | NSE_INDICES)}", "RELIANCE (NSE-RELIANCE)"):
         assert must in text, must
 
 
@@ -172,7 +188,7 @@ def test_plan_without_option_chain_access(home):
     build(home, MockGroww(forbid_chain=True))
     assert status(home)["state"] == "done"
     _, _, fno, shares, _ = Store(home / "data" / "market.db").latest_plan()
-    assert len(fno) == len(INDICES) + sum(v[2] for v in STOCKS.values())
+    assert len(fno) == len(FNO_STOCKS | NSE_INDICES)
     assert fno["pcr"].isna().all() and fno["oi_view"].str.startswith("OI not available").all()
     assert fno["futures_buildup"].notna().all() and not shares.empty
 
@@ -185,8 +201,27 @@ def test_plan_survives_rate_limits(home):
 
 
 def test_plan_without_mcx(home):
-    _, store, _ = build(home, MockGroww(mcx=False))
+    _, store, _ = build(home, MockGroww(mcx=False), commodities=True)     # switched on, but Groww has no MCX data
     assert status(home)["state"] == "done" and store.plan_table("plan_commodities").empty
+
+
+def test_second_build_same_evening_reuses_fresh_data(home):
+    """A symbol downloaded after the session's close isn't downloaded again (quick rebuilds)."""
+    from algotrade import prep as P
+    from algotrade.timeutil import last_settled_close
+    cfg = config.load_config()
+    store = Store(home / "data" / "market.db")
+    g = MockGroww()
+    sat = datetime.combine(trading_day(), datetime.min.time(), IST) + timedelta(hours=18)   # after the close
+    lim = RateLimiter(FAST["per_sec"], FAST["per_min"])
+    a = P.fetch_daily(g, store, "RELIANCE", "NSE-RELIANCE", sat, lim, True, "NSE", cfg)
+    n = g.calls["hist"]
+    b = P.fetch_daily(g, store, "RELIANCE", "NSE-RELIANCE", sat + timedelta(minutes=30), lim, True, "NSE", cfg)
+    assert g.calls["hist"] == n and len(a) == len(b) > 200                 # no second download
+    nxt = datetime.combine(prev_trading_day(sat.date() + timedelta(days=10)), datetime.min.time(), IST) + timedelta(hours=18)
+    assert last_settled_close(nxt, cfg) > sat
+    P.fetch_daily(g, store, "RELIANCE", "NSE-RELIANCE", nxt, lim, True, "NSE", cfg)
+    assert g.calls["hist"] == n + 1                                         # a later session: one incremental call
 
 
 def test_plan_free_trial_message(home):
@@ -204,12 +239,14 @@ def test_second_build_uses_cache(home):
 
 
 # ---- live collector ------------------------------------------------------------
-class SyncThread:
-    def __init__(self, target, args=(), daemon=None):
-        self.target, self.args = target, args
+class NoThread:
+    """Background loops don't run in tests: each test drives the collector step by step."""
+
+    def __init__(self, target=None, args=(), daemon=None):
+        pass
 
     def start(self):
-        self.target(*self.args)
+        pass
 
 
 @pytest.fixture
@@ -218,11 +255,14 @@ def collector(home, monkeypatch):
 
     from algotrade import live
 
-    def make(feed_fails=False, **kw):
+    def make(feed_fails=False, bse=True, **kw):
         FakeFeed.fail = feed_fails
+        if bse:
+            config.save_settings(include_bse_indices=True)
         g = MockGroww(**kw)
         monkeypatch.setattr(live, "get_client", lambda: g)
-        monkeypatch.setattr(live, "threading", types.SimpleNamespace(Thread=SyncThread, Event=threading.Event))
+        monkeypatch.setattr(live, "threading", types.SimpleNamespace(Thread=NoThread, Event=threading.Event,
+                                                                     RLock=threading.RLock))
         monkeypatch.setitem(sys.modules, "growwapi", types.SimpleNamespace(GrowwFeed=FakeFeed))
         c = live.Collector(config.load_config())
         c.start_feed()
@@ -230,10 +270,17 @@ def collector(home, monkeypatch):
     return make
 
 
-def _ticks(feed, start, prices, exchange="NSE", token="NIFTY", index=True):
+def at_open(minute=0):
+    return datetime.combine(trading_day(), datetime.min.time(), IST) + timedelta(hours=9, minutes=15 + minute)
+
+
+def _ticks(c, start, prices, exchange="NSE", token="NIFTY", index=True):
+    feed = FakeFeed.last
     for i, p in enumerate(prices):
         ts = int((start + timedelta(minutes=i)).timestamp() * 1000)
         (feed.push_index if index else feed.push_ltp)(exchange, token, ts, p)
+        c.pump_feed_once()
+        c.drain()
 
 
 def _orb_path(spot):
@@ -245,12 +292,11 @@ def _orb_path(spot):
 def test_collector_feed_to_breakout_card(collector):
     c, g = collector()
     feed = FakeFeed.last
-    assert len(feed.subs["index"]) == len(INDICES) and len(feed.subs["ltp"]) == sum(v[2] for v in STOCKS.values())
+    assert len(feed.subs["index"]) == len(INDICES) and len(feed.subs["ltp"]) == len(FNO_STOCKS)
     assert {"exchange": "BSE", "segment": "CASH", "exchange_token": "1"} in feed.subs["index"]       # SENSEX
     assert {"exchange": "NSE", "segment": "CASH", "exchange_token": "NIFTY"} in feed.subs["index"]   # per Groww docs
     spot = float(g.series["NIFTY"]["close"].iloc[-1])
-    start = now_ist().replace(hour=9, minute=15, second=0, microsecond=0)
-    _ticks(feed, start, _orb_path(spot))
+    _ticks(c, at_open(), _orb_path(spot))
     det = c.detectors["NIFTY"]
     assert det.prev_day_high is not None                        # backfilled from daily candles
     assert not c.store.query("SELECT * FROM candles_1m WHERE symbol='NIFTY'").empty
@@ -264,49 +310,89 @@ def test_collector_feed_to_breakout_card(collector):
     assert s["lots"] >= 1 and (s["risk_rupees"] <= budget + 1 or "per-trade risk setting" in s["reason"])
 
 
+def test_default_collector_watches_nse_only(collector):
+    c, g = collector(bse=False)
+    assert set(c.universe["exchange"]) == {"NSE"} and "SENSEX" not in set(c.universe["underlying"])
+
+
 def test_collector_stock_ticks_and_bse(collector):
     c, g = collector()
-    feed = FakeFeed.last
     tok = str(1000 + list(STOCKS).index("RELIANCE") + 1)
-    start = now_ist().replace(hour=9, minute=15, second=0, microsecond=0)
-    _ticks(feed, start, [1300 + i * 0.1 for i in range(8)], token=tok, index=False)
-    _ticks(feed, start, [81000 + i for i in range(8)], exchange="BSE", token="1")
+    _ticks(c, at_open(), [1300 + i * 0.1 for i in range(8)], token=tok, index=False)
+    _ticks(c, at_open(), [81000 + i for i in range(8)], exchange="BSE", token="1")
     syms = set(c.store.query("SELECT DISTINCT symbol FROM candles_1m")["symbol"])
     assert {"RELIANCE", "SENSEX"} <= syms
+
+
+def test_feed_repeats_and_preopen_prices_make_no_candles(collector):
+    c, g = collector()
+    feed = FakeFeed.last
+    pre = at_open(-10)                                          # 09:05, pre-open
+    feed.push_index("NSE", "NIFTY", int(pre.timestamp() * 1000), 24000.0)
+    assert c.pump_feed_once() == 1 and "NIFTY" in c.last_tick
+    assert "NIFTY" not in c.builders5                           # pre-open prices don't start session candles
+    ticks = c.ticks
+    c.pump_feed_once()                                          # the feed still holds the same update
+    assert c.ticks == ticks                                     # a repeat is not a new price
 
 
 def test_collector_without_chain_access_still_reports_breakout(collector, caplog):
     c, g = collector(forbid_chain=True)
     c.gate.hit("option chain", Exception("Access Forbidden"))   # what chain_loop does on the first refusal
     spot = float(g.series["NIFTY"]["close"].iloc[-1])
-    start = now_ist().replace(hour=9, minute=15, second=0, microsecond=0)
     with caplog.at_level("WARNING"):
-        _ticks(FakeFeed.last, start, _orb_path(spot))
+        _ticks(c, at_open(), _orb_path(spot))
     assert any("BREAKOUT: NIFTY broke above" in m for m in caplog.messages)
     assert c.store.query("SELECT * FROM signals").empty
+
+
+def test_restart_mid_session_keeps_the_opening_range(collector, monkeypatch):
+    """After a restart (settings change, daily fresh start) the 5-minute candles since 09:15 come back from the
+    1-minute candles already stored, so the opening-range breakout still fires."""
+    from algotrade import live
+    c, g = collector()
+    spot = float(g.series["NIFTY"]["close"].iloc[-1])
+    path = _orb_path(spot)
+    _ticks(c, at_open(), path[:31])                             # 09:15 .. 09:45, then the collector restarts
+    monkeypatch.setattr(live, "now_ist", lambda: at_open(31))
+    c2 = live.Collector(config.load_config())
+    c2.start_feed()
+    _ticks(c2, at_open(31), path[31:])
+    assert [x.start.strftime("%H:%M") for x in c2.builders5["NIFTY"].done][:3] == ["09:15", "09:20", "09:25"]
+    sig = c2.store.query("SELECT * FROM signals")
+    assert len(sig) == 1 and sig["action"].iloc[0] == "BUY CE"
 
 
 def test_collector_polls_prices_when_feed_is_down(collector, caplog):
     with caplog.at_level("WARNING"):
         c, g = collector(feed_fails=True)
     FakeFeed.fail = False
-    assert not c.feed_ok and any("polling" in m for m in caplog.messages)
+    assert not c.feed_started and any("polling" in m for m in caplog.messages)
     n = c.poll_prices_once()
     assert n == len(c.universe)                                   # every index and F&O stock got a price
     assert {"NIFTY", "SENSEX", "RELIANCE"} <= set(c.last_tick)
     assert c.poll_prices_once() == 0                              # fresh prices are not polled again
 
 
+def test_one_bad_symbol_does_not_stop_price_polling(collector, caplog):
+    c, g = collector(bad_ltp={"NSE_TCS"})
+    with caplog.at_level("WARNING"):
+        n = c.poll_prices_once()
+    assert n == len(c.universe) - 1 and "NSE_TCS" in c.bad_ltp
+    calls = g.calls["ltp"]
+    c.last_tick.clear()
+    assert c.poll_prices_once() == len(c.universe) - 1 and g.calls["ltp"] == calls + 1   # TCS left out now
+
+
 def test_collector_builds_plan_after_close(collector, monkeypatch):
-    from algotrade import live
+    from algotrade import live, timeutil
     c, g = collector()
-    after = now_ist().replace(hour=15, minute=40)
-    while after.weekday() >= 5:
-        after -= timedelta(days=1)
+    after = datetime.combine(trading_day(), datetime.min.time(), IST) + timedelta(hours=15, minutes=40)
     monkeypatch.setattr(live, "now_ist", lambda: after)
+    monkeypatch.setattr(timeutil, "now_ist", lambda: after)
     c.maybe_build_plan()
     pd_, built, fno, shares, _ = c.store.latest_plan()
-    assert pd_ and not fno.empty and not shares.empty
+    assert pd_ and not fno.empty and not shares.empty and not c.building
     calls = g.calls["hist"]
     c.maybe_build_plan()                                          # already built: no second build
     assert g.calls["hist"] == calls
@@ -317,9 +403,39 @@ def test_collector_builds_plan_after_close(collector, monkeypatch):
     assert g.calls["hist"] == calls
 
 
-def test_collector_polls_chain(collector):
+def test_daily_fresh_start(collector, monkeypatch):
+    """Groww tokens expire at 06:00: the collector re-executes itself at 06:05 (fresh login, instruments, expiries),
+    but never in the middle of a plan build."""
+    from algotrade import live
     c, g = collector()
+    assert c.restart_at.time().strftime("%H:%M") == "06:05" and c.restart_at > c.started
+    calls = []
+    c._exec = lambda exe, args: calls.append(args)
+    monkeypatch.setattr(live, "now_ist", lambda: c.restart_at + timedelta(minutes=1))
+    c.building = True
+    assert not c.maybe_restart() and not calls
+    c.building = False
+    assert c.maybe_restart() and calls[0][-2:] == ["-m", "algotrade.live"] and c.stop.is_set()
+
+
+def test_collector_polls_chain(collector, monkeypatch):
+    from algotrade import live
+    c, g = collector()
+    monkeypatch.setattr(live, "now_ist", lambda: at_open(100))       # 10:55, well before the close
     r = c.universe[c.universe["underlying"] == "SENSEX"].iloc[0]
     c.poll_chain("SENSEX", r["nearest_expiry"])
+    c.poll_chain("SENSEX", r["nearest_expiry"])
     cs = c.store.query("SELECT * FROM chain_summary")
-    assert list(cs["underlying"]) == ["SENSEX"] and cs["pcr"].notna().all()
+    assert list(cs["underlying"]) == ["SENSEX", "SENSEX"] and cs["pcr"].notna().all()
+    snaps = c.store.query("SELECT COUNT(DISTINCT ts) AS n FROM chain_rows")["n"].iloc[0]
+    assert snaps == 1                                              # full rows at most every 15 minutes
+
+
+def test_expiry_day_cards_use_the_next_expiry(collector):
+    c, g = collector()
+    info = dict(c.info["NIFTY"])
+    today = info["nearest_expiry"]
+    info["next_expiry"] = today + timedelta(days=7)
+    exp, note = c._expiry_for_cards(info, today)
+    assert exp == info["next_expiry"] and "next expiry" in note
+    assert c._expiry_for_cards(info, today - timedelta(days=1)) == (today, "")

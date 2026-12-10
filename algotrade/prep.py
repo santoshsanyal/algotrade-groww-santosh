@@ -1,13 +1,14 @@
 """Next-day plan (after market hours). Guidance only; nothing here places orders.
 
-For every F&O underlying and every liquid NSE share it runs the full analysis in analysis.py
-(multi-timeframe trend, ADX, momentum, relative strength vs NIFTY, volatility squeeze,
-accumulation/distribution, support/resistance, candlestick patterns) and builds:
+For every NSE stock and every NSE index / stock with options (plus, when switched on in Settings, ETFs, SME
+stocks, SENSEX / BANKEX and MCX commodities) it runs the full analysis in analysis.py (multi-timeframe trend, ADX,
+momentum, relative strength vs NIFTY, volatility squeeze, accumulation/distribution, support/resistance,
+candlestick patterns) and builds:
 
 - F&O setups: BUY CE above / BUY PE below levels, plus today's OI/PCR behaviour, ATM IV and
   IV percentile, one-lot cost, and a defined-risk spread when a single option is too costly.
 - Share setups: buy-above (or intraday sell-below) levels with stop, target and quantity sized
-  to your capital and risk per trade.
+  to your capital and risk per trade. No stock is left out for being illiquid or cheap: those are flagged.
 - Track record: how these setups did on past data (backtest_daily.py).
 
 Run:  python -m algotrade.prep        (the collector also builds it automatically after 15:35 IST)
@@ -24,35 +25,61 @@ from .analysis import analyse, grade_for
 
 log = logging.getLogger("algotrade.prep")
 INDEX_NAMES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"}
+MAINBOARD_SERIES = {"EQ", "BE", "BZ"}     # BE / BZ = trade-for-trade (delivery only)
+SME_SERIES = {"SM", "ST"}                 # NSE Emerge
+T2T_SERIES = {"BE", "BZ"}
+MIN_HISTORY = 60                          # trading days analyse() needs
+STALE_DAYS = 7                            # no candle for this long = suspended / delisted
 
 
-def plan_date_for(now: datetime) -> date:
-    """Trading day the plan is for: today if before the open on a weekday, else the next weekday.
-    (Exchange holidays are not handled.)"""
+def plan_date_for(now: datetime, cfg: dict | None = None) -> date:
+    """Trading day the plan is for: today if before the open on a trading day, else the next trading day
+    (weekends and NSE holidays skipped)."""
+    from .timeutil import is_trading_day, next_trading_day
+
     d = now.date()
-    if now.weekday() < 5 and now.time() < time(9, 15):
+    if is_trading_day(d, cfg) and now.time() < time(9, 15):
         return d
-    d += timedelta(days=1)
-    while d.weekday() >= 5:
-        d += timedelta(days=1)
-    return d
+    return next_trading_day(d, cfg)
 
 
 # ---- universes ----------------------------------------------------------------
-def share_universe(instruments: pd.DataFrame, exchange: str = "NSE") -> pd.DataFrame:
+def _col(df: pd.DataFrame, name: str, default="") -> pd.Series:
+    return df[name] if name in df.columns else pd.Series([default] * len(df), index=df.index)
+
+
+def share_universe(instruments: pd.DataFrame, exchange: str = "NSE", include_etfs: bool = True,
+                   include_sme: bool = False) -> pd.DataFrame:
+    """Every stock on the exchange from Groww's instrument list: equity series EQ, BE and BZ (plus SME series
+    when asked), never indices. ETFs are marked (and dropped unless include_etfs). Falls back to instrument_type
+    EQ, then to every cash instrument, if the file's series column looks different from what we expect."""
     df = instruments[(instruments["exchange"] == exchange) & (instruments["segment"] == "CASH")].copy()
+    if df.empty:
+        return pd.DataFrame(columns=["symbol", "groww_symbol", "exchange_token", "is_etf", "series", "lot_size", "name"])
     full = df
-    if "series" in df.columns and (df["series"].astype(str).str.upper() == "EQ").sum() >= max(10, len(df) // 10):
-        df = df[df["series"].astype(str).str.upper() == "EQ"]
-    elif "instrument_type" in df.columns and (df["instrument_type"].astype(str).str.upper() == "EQ").any():
-        df = df[df["instrument_type"].astype(str).str.upper() == "EQ"]
+    series = _col(df, "series").astype(str).str.strip().str.upper()
+    itype = _col(df, "instrument_type").astype(str).str.strip().str.upper()
+    keep_series = MAINBOARD_SERIES | (SME_SERIES if include_sme else set())
+    if series.isin(MAINBOARD_SERIES).any():
+        df = df[series.isin(keep_series)]
+    elif (itype == "EQ").any():
+        df = df[itype == "EQ"]
     if df.empty:   # unknown format: fall back to every cash instrument
         df = full
-    df = df[~df["trading_symbol"].isin(INDEX_NAMES)]
-    names = df["name"].astype(str) if "name" in df.columns else pd.Series([""] * len(df), index=df.index)
-    df = df.assign(is_etf=[is_etf(sym, nm) for sym, nm in zip(df["trading_symbol"].astype(str), names)])
-    return df[["trading_symbol", "groww_symbol", "exchange_token", "is_etf"]] \
-        .rename(columns={"trading_symbol": "symbol"}).drop_duplicates("symbol").reset_index(drop=True)
+    sym = df["trading_symbol"].astype(str).str.strip()
+    is_index = sym.isin(INDEX_NAMES) | sym.str.replace(" ", "").str.upper().isin({"INDIAVIX"}) | \
+        _col(df, "instrument_type").astype(str).str.upper().isin({"IDX", "INDEX"})
+    df = df[~is_index]
+    names = _col(df, "name").astype(str)
+    df = df.assign(symbol=df["trading_symbol"].astype(str).str.strip(),
+                   is_etf=[is_etf(s_, nm) for s_, nm in zip(df["trading_symbol"].astype(str), names)],
+                   series=_col(df, "series").astype(str).str.strip().str.upper().replace({"NONE": "", "NAN": ""}),
+                   lot_size=pd.to_numeric(_col(df, "lot_size", 1), errors="coerce").fillna(1).clip(lower=1).astype(int),
+                   name=names)
+    if not include_etfs:
+        df = df[~df["is_etf"]]
+    return df[["symbol", "groww_symbol", "exchange_token", "is_etf", "series", "lot_size", "name"]] \
+        .drop_duplicates("symbol").reset_index(drop=True)
 
 
 ETF_SUFFIXES = ("BEES", "ETF", "IETF", "BETA")
@@ -67,25 +94,35 @@ def is_etf(symbol: str, name: str = "") -> bool:
 
 
 # ---- sizing / F&O helpers -------------------------------------------------------
-def share_qty(entry: float, stop: float, cfg: dict) -> int:
-    """Shares so that hitting the stop-loss costs about your per-trade risk (at least 1). No capital cap."""
+def share_qty(entry: float, stop: float, cfg: dict, lot: int = 1) -> int:
+    """Shares so that hitting the stop-loss costs about your per-trade risk (at least one lot). No capital cap.
+    SME stocks trade in lots, so the quantity is a whole number of lots."""
+    try:
+        entry, stop = float(entry), float(stop)
+        lot = int(lot) if lot is not None and lot == lot and float(lot) >= 1 else 1
+    except (TypeError, ValueError, OverflowError):
+        return 0
     risk = abs(entry - stop)
-    if risk <= 0 or entry <= 0:
+    if not (risk > 0 and entry > 0) or math.isinf(risk):
         return 0
     budget = cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100
-    return max(1, int(budget // risk))
+    return max(lot, int(budget // (risk * lot)) * lot)
 
 
-def share_sizing(entry: float, stop: float, cfg: dict) -> dict:
+def share_sizing(entry: float, stop: float, cfg: dict, lot: int = 1) -> dict:
     """Quantity and rupee figures for one share idea under the given risk settings."""
-    qty = share_qty(entry, stop, cfg)
-    return {"qty": qty, "capital_used": round(qty * entry), "risk_rupees": round(qty * abs(entry - stop))}
+    qty = share_qty(entry, stop, cfg, lot)
+    try:
+        return {"qty": qty, "capital_used": round(qty * float(entry)), "risk_rupees": round(qty * abs(float(entry) - float(stop)))}
+    except (TypeError, ValueError):
+        return {"qty": 0, "capital_used": 0, "risk_rupees": 0}
 
 
 def resize_plan(fno: pd.DataFrame, shares: pd.DataFrame, cfg: dict) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Re-apply the *current* risk settings to a saved plan, so a settings change shows at once without a rebuild."""
     if not shares.empty and {"entry", "stop_loss"} <= set(shares.columns):
-        sized = pd.DataFrame([share_sizing(float(e), float(s), cfg) for e, s in zip(shares["entry"], shares["stop_loss"])],
+        lots = shares["lot"] if "lot" in shares.columns else pd.Series([1] * len(shares), index=shares.index)
+        sized = pd.DataFrame([share_sizing(e, s_, cfg, lt) for e, s_, lt in zip(shares["entry"], shares["stop_loss"], lots)],
                              index=shares.index)
         shares = shares.assign(**{c: sized[c] for c in sized.columns})
         shares = shares.drop(columns=[c for c in ("fits_capital", "note") if c in shares.columns])
@@ -201,8 +238,13 @@ def build_fno_row(sym: str, a: dict, ctx: dict, lot: int | None, atm_prem: float
     }
 
 
-def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict, etf: bool = False) -> dict:
-    """Every analysed share gets a row. Setups below the threshold are marked 'Watch' with their levels."""
+def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict, etf: bool = False, series: str = "EQ",
+                    lot: int = 1) -> dict:
+    """Every analysed stock gets a row, whatever its price or liquidity. Setups below the threshold are marked
+    'Watch' with their levels; illiquid, penny and trade-for-trade (delivery-only) stocks are flagged."""
+    sc = cfg["shares"]
+    series = (series or "EQ").upper()
+    t2t = series in T2T_SERIES
     side = "LONG" if a["score"] >= 0 else "SHORT"
     if side == "LONG":
         entry, stop, target = a["long_entry"], a["long_stop"], a["long_target"]
@@ -210,18 +252,33 @@ def build_share_row(sym: str, a: dict, in_fno: bool, cfg: dict, etf: bool = Fals
     else:
         entry, stop, target = a["short_entry"], a["short_stop"], a["short_target"]
         action = "SELL below (intraday only)"
-    if a["setup"] == "NONE":
+    reasons = a["reasons"]
+    if a["setup"] == "NONE" or (t2t and side == "SHORT"):
         action = "Watch: " + action
+    if t2t:
+        reasons += ("\n• trade-for-trade stock (series " + series + "): delivery only, so you can't sell it the same day "
+                    "and can't short it; the stop and target apply from the next session")
+    turnover = a.get("turnover_cr")
+    low_liq = turnover is not None and not (isinstance(turnover, float) and math.isnan(turnover)) and \
+        turnover < sc["min_turnover_cr"]
+    penny = bool(a["close"] < sc["min_price"])
+    if low_liq:
+        reasons += f"\n• thinly traded (about ₹{turnover:,.1f} cr a day): orders may fill at worse prices"
+    if penny:
+        reasons += f"\n• penny stock (under ₹{sc['min_price']:g}): moves are erratic and easy to manipulate"
     return {
         "symbol": sym, "grade": a["grade"], "score": a["score"], "action": action, "close": a["close"],
-        "entry": entry, "stop_loss": stop, "target": target, **share_sizing(entry, stop, cfg),
+        "change_pct": round(a["change_pct"], 2) if a.get("change_pct") is not None else None,
+        "entry": entry, "stop_loss": stop, "target": target, **share_sizing(entry, stop, cfg, lot),
         "capital_for_1_share": round(entry, 2),
         "risk_per_share": round(abs(entry - stop), 2),
         "trend": f"{a['trend_daily']} / wk {a['trend_weekly']}", "rsi": round(a["rsi"], 1),
         "rs_vs_nifty_20d": round(a["rs20"], 1) if a["rs20"] is not None else None,
-        "turnover_cr": round(a["turnover_cr"], 1) if a["turnover_cr"] else None,
+        "turnover_cr": round(turnover, 1) if turnover is not None and turnover == turnover else None,
         "support": a["support"], "resistance": a["resistance"], "patterns": a["patterns"],
-        "in_fno": "yes" if in_fno else "no", "type": "ETF" if etf else "Stock", "reasons": a["reasons"],
+        "in_fno": "yes" if in_fno else "no", "type": "ETF" if etf else "Stock", "series": series, "lot": int(lot or 1),
+        "low_liquidity": bool(low_liq), "penny": penny, "t2t": bool(t2t), "sme": series in SME_SERIES,
+        "reasons": reasons,
     }
 
 
@@ -313,16 +370,16 @@ def fetch_chain_now(groww, store, sym: str, info: dict, now: datetime, limiter, 
 
     try:
         limiter.acquire()
-        resp = groww.get_option_chain(exchange=info.get("exchange", "NSE"), underlying=sym,
-                                      expiry_date=pd.Timestamp(info["nearest_expiry"]).date().isoformat())
+        exp = pd.Timestamp(info["nearest_expiry"]).date().isoformat()
+        resp = groww.get_option_chain(exchange=info.get("exchange", "NSE"), underlying=sym, expiry_date=exp)
         spot, df = chain_to_frame(resp)
         df = window(df, spot, cfg["universe"]["strikes_around_atm"])
         summ = summary(df, spot)
         ts = now.isoformat()
-        store.chain(ts, sym, str(info["nearest_expiry"]), summ, df)
+        store.chain(ts, sym, exp, summ, df)
         state["fails"] = 0
-        return (pd.DataFrame([{"ts": ts, "underlying": sym, **summ}]),
-                df.assign(ts=ts, underlying=sym))
+        return (pd.DataFrame([{"ts": ts, "underlying": sym, "expiry": exp, **summ}]),
+                df.assign(ts=ts, underlying=sym, expiry=exp))
     except Exception as e:
         state["fails"] += 1
         if is_forbidden(e) or state["fails"] >= 5:
@@ -472,18 +529,25 @@ def _other_build_running() -> int | None:
     return None
 
 
-def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep: bool, exchange: str) -> pd.DataFrame:
-    """Daily candles with a local cache: first time ~180 days (or ~360 if deep), then only recent days."""
+def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep: bool, exchange: str,
+                cfg: dict | None = None) -> pd.DataFrame:
+    """Daily candles with a local cache: first time ~180 days (or ~360 if deep), then only recent days.
+    A symbol already downloaded after the latest session's close is not downloaded again (so a second build
+    the same evening is quick). A short or corrupt cache is refetched in full."""
     from .candles import historical_to_frame
+    from .timeutil import is_market_open, last_settled_close
 
     last = store.last_daily_date(sym)
-    if last:   # heal a short or corrupt cache (interrupted first download, bad dates): refetch the full history
-        n = len(store.load_daily(sym))
-        bad_date = last > (now.date() + timedelta(days=1)).isoformat()
-        if n < (200 if deep else 100) or bad_date:
-            if bad_date:
-                store.conn.execute("DELETE FROM daily_candles WHERE symbol=?", (sym,))
-            last = None
+    if last and last > (now.date() + timedelta(days=1)).isoformat():   # dates in the future: corrupt cache
+        store.delete_daily(sym)
+        last = None
+    short = bool(last) and store.daily_count(sym) < (200 if deep else 100)   # interrupted first download
+    if last and not short and cfg is not None and not is_market_open(cfg, now):
+        fa = store.fetched_at(sym)
+        if fa and fa >= last_settled_close(now, cfg).isoformat():
+            return store.load_daily(sym)
+    if short:
+        last = None
     if last and (now.date() - date.fromisoformat(last)).days < 150:
         windows = [(datetime.fromisoformat(last).replace(tzinfo=now.tzinfo) - timedelta(days=3), now)]
     else:
@@ -502,32 +566,8 @@ def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep:
                 return groww.get_historical_candles(**kw)
 
         store.save_daily(sym, historical_to_frame(with_retry(call)))
+    store.mark_fetched(sym, now.isoformat())
     return store.load_daily(sym)
-
-
-def price_filter(groww, symbols: list[str], cfg: dict, limiter) -> set[str]:
-    sc = cfg["shares"]
-    lo, hi = sc["min_price"], float("inf")
-    keep = set()
-    for i in range(0, len(symbols), 50):
-        batch = symbols[i:i + 50]
-        limiter.acquire()
-        try:
-            resp = groww.get_ltp(segment="CASH", exchange_trading_symbols=tuple(f"NSE_{s}" for s in batch))
-        except Exception as e:
-            log.warning("Price check failed for a batch: %s", e)
-            keep.update(batch)
-            continue
-        for s in batch:
-            v = resp.get(f"NSE_{s}")
-            v = v.get("ltp") if isinstance(v, dict) else v
-            try:
-                price = float(v) if v is not None else None
-            except (TypeError, ValueError):
-                price = None
-            if price is None or lo <= price <= hi:   # unknown price: keep it, later filters decide
-                keep.add(s)
-    return keep
 
 
 def run(groww=None, store=None, cfg=None, limiter=None) -> date:
@@ -543,7 +583,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
     if other:
         log.warning("A plan build is already running (process %s). Not starting a second one, "
                     "because two at once would exceed Groww's rate limit.", other)
-        return plan_date_for(now_ist())
+        return plan_date_for(now_ist(), cfg)
     try:
         cfg = cfg or load_config()
         _status("running", "Logging in to Groww ...")
@@ -555,22 +595,27 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         rl = cfg["rate_limits"]
         limiter = limiter or RateLimiter(rl["live_data_per_sec"], rl["live_data_per_min"])
         ex = cfg["universe"]["exchange"]
+        sc = cfg["shares"]
         now = now_ist()
-        pdate = plan_date_for(now)
+        pdate = plan_date_for(now, cfg)
 
         _status("running", "Loading instrument lists ...")
         inst = groww.get_all_instruments()
-        fno = fno_universe(inst, cfg)
-        fno_syms = set(fno["underlying"])
-        shares = share_universe(inst, ex)
-        if cfg["shares"]["universe"] == "fno":
+        fno = fno_universe(inst, cfg, today=pdate)      # option contracts still trading on the plan date
+        fno_syms = set(fno["underlying"]) if not fno.empty else set()
+        shares = share_universe(inst, ex, include_etfs=bool(sc.get("include_etfs", False)),
+                                include_sme=bool(sc.get("include_sme", False)))
+        if sc["universe"] == "fno":
             shares = shares[shares["symbol"].isin(fno_syms)]
-        log.info("Universe: %d F&O underlyings, %d NSE shares before filters.", len(fno), len(shares))
-
-        _status("running", "Checking share prices (skipping penny stocks under ₹20) ...")
-        ok_price = price_filter(groww, [s for s in shares["symbol"] if s not in fno_syms], cfg, limiter)
-        shares = shares[shares["symbol"].isin(ok_price | fno_syms)].head(cfg["shares"]["max_symbols"])
-        log.info("%d shares pass the price filter (₹%s and above).", len(shares), cfg["shares"]["min_price"])
+        if len(shares) > sc["max_symbols"]:
+            log.warning("%d stocks in Groww's list; only the first %d are analysed (shares: max_symbols in "
+                        "config.yaml).", len(shares), sc["max_symbols"])
+            shares = shares.head(sc["max_symbols"])
+        n_etf = int(shares["is_etf"].sum()) if not shares.empty else 0
+        log.info("Universe: %d F&O underlyings (%d indices) and %d %s stocks%s. Every stock is analysed; illiquid "
+                 "and penny stocks are flagged, not dropped.", len(fno), int(fno["is_index"].sum()) if not fno.empty else 0,
+                 len(shares) - n_etf, ex, f" plus {n_etf} ETFs" if n_etf else "")
+        info_sh = shares.set_index("symbol")[["is_etf", "series", "lot_size"]].to_dict("index") if not shares.empty else {}
 
         targets = [(r.underlying, r.groww_symbol, True, getattr(r, "exchange", ex)) for r in fno.itertuples(index=False)]
         targets += [(r.symbol, r.groww_symbol, False, ex) for r in shares.itertuples(index=False) if r.symbol not in fno_syms]
@@ -578,13 +623,15 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                        inst["trading_symbol"].astype(str).str.replace(" ", "").str.upper().isin(["INDIAVIX"])]
         vix_gsym = vix_row["groww_symbol"].iloc[0] if not vix_row.empty else f"{ex}-INDIAVIX"
         total = len(targets)
+        if not total:
+            raise RuntimeError("Groww's instrument list has no NSE stocks or F&O contracts. Try again in a few minutes.")
         log.info("Downloading daily candles for %d symbols (first run takes longer; later runs use the cache) ...", total)
         daily, failed = {}, {}   # failed: sym -> (kind, target)
 
         def get(t):
             sym, gsym, deep, tex = t
             try:
-                daily[sym] = fetch_daily(groww, store, sym, gsym or f"{tex}-{sym}", now, limiter, deep, tex)
+                daily[sym] = fetch_daily(groww, store, sym, gsym or f"{tex}-{sym}", now, limiter, deep, tex, cfg)
                 failed.pop(sym, None)
             except Exception as e:
                 if is_forbidden(e):
@@ -607,7 +654,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                 log.info("Daily data %d/%d (%d not downloaded yet)", i, total, len(failed))
 
         try:  # India VIX is optional (used only for the market mood)
-            vix = fetch_daily(groww, store, "INDIAVIX", vix_gsym, now, limiter, True, ex)
+            vix = fetch_daily(groww, store, "INDIAVIX", vix_gsym, now, limiter, True, ex, cfg)
         except Exception as e:
             vix = store.load_daily("INDIAVIX")
             log.info("India VIX data not available from Groww (%s); the market mood uses the other readings.",
@@ -633,18 +680,20 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         _status("running", "Analysing every symbol ...", total, total)
         bench = daily.get("NIFTY")
         today = now.date().isoformat()
-        cs = store.query("SELECT * FROM chain_summary WHERE substr(ts,1,10)=? ORDER BY ts", (today,))
-        cr = store.query("SELECT * FROM chain_rows WHERE substr(ts,1,10)=? AND "
-                         "(ts IN (SELECT MIN(ts) FROM chain_rows WHERE substr(ts,1,10)=? GROUP BY underlying) OR "
-                         " ts IN (SELECT MAX(ts) FROM chain_rows WHERE substr(ts,1,10)=? GROUP BY underlying))",
-                         (today, today, today))
+        tomorrow = (now.date() + timedelta(days=1)).isoformat()
+        cs = store.query("SELECT * FROM chain_summary WHERE ts >= ? AND ts < ? ORDER BY ts", (today, tomorrow))
+        cr = store.query("SELECT * FROM chain_rows WHERE ts >= ? AND ts < ? AND "
+                         "(ts IN (SELECT MIN(ts) FROM chain_rows WHERE ts >= ? AND ts < ? GROUP BY underlying) OR "
+                         " ts IN (SELECT MAX(ts) FROM chain_rows WHERE ts >= ? AND ts < ? GROUP BY underlying))",
+                         (today, tomorrow) * 3)
         ivh = store.query("SELECT * FROM iv_history")
         info = fno.set_index("underlying").to_dict("index")
         fno_rows, share_rows, analysed = [], [], {}
         skipped_analysis: list[str] = []
-        low_turnover = 0
+        counts = {"new_listing": 0, "stale": 0, "low_liquidity": 0, "penny": 0}
         fut_state = {"ok": True, "fails": 0}
         etf_syms = set(shares.loc[shares["is_etf"], "symbol"]) if "is_etf" in shares else set()
+        ref_day = pd.Timestamp(bench["time"].iloc[-1]).date() if bench is not None and not bench.empty else now.date()
         chain_state = {"ok": True, "fails": 0, "reason": None}
         skips: list[dict] = []   # why a symbol is not in the plan (shown in the dashboard's diagnostics)
 
@@ -654,6 +703,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         def _fno_row(sym, a):
             """F&O row for one underlying: price levels + option chain (OI) + futures."""
             s_cs, s_cr = cs[cs.underlying == sym], cr[cr.underlying == sym]
+            want_exp = str(pd.Timestamp(info[sym]["nearest_expiry"]).date())
             if s_cs.empty and chain_state["ok"]:
                 s_cs, s_cr = fetch_chain_now(groww, store, sym, info[sym], now, limiter, chain_state, cfg)
             hist = ivh[ivh.underlying == sym]["atm_iv"] if not ivh.empty else None
@@ -663,9 +713,15 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
             if ctx.get("atm_iv"):
                 store.save_iv(sym, today, ctx["atm_iv"])
             last_rows = s_cr[s_cr["ts"] == s_cr["ts"].max()] if not s_cr.empty else s_cr
+            last_cs = s_cs
+            if not s_cs.empty and str(s_cs.iloc[-1].get("expiry") or want_exp) != want_exp and chain_state["ok"]:
+                # today's snapshots are for an expiry that ends before the plan date: price on the next expiry
+                n_cs, n_cr = fetch_chain_now(groww, store, sym, info[sym], now, limiter, chain_state, cfg)
+                if not n_cr.empty:
+                    last_rows, last_cs = n_cr, n_cs
             atm_prem, spreads = None, {}
-            if not last_rows.empty and not s_cs.empty:
-                atm = s_cs.iloc[-1]["atm"]
+            if not last_rows.empty and not last_cs.empty:
+                atm = last_cs.iloc[-1]["atm"]
                 ce = last_rows[(last_rows.side == "CE") & (last_rows.strike == atm)]["ltp"]
                 atm_prem = float(ce.iloc[0]) if not ce.empty and pd.notna(ce.iloc[0]) else None
                 lot = info[sym].get("lot_size")
@@ -690,9 +746,19 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
 
         for sym, df in daily.items():
             try:
+                if df is None or df.empty:
+                    skip(sym, "download", "Groww returned no daily candles")
+                    continue
+                last_day = pd.Timestamp(df["time"].iloc[-1]).date()
+                if (ref_day - last_day).days > STALE_DAYS:
+                    counts["stale"] += 1
+                    skip(sym, "suspended", f"no trades since {last_day} (suspended, delisted or renamed)")
+                    continue
                 a = analyse(df, bench if sym != "NIFTY" else None)
                 if not a:
-                    skip(sym, "analysis", f"only {len(df)} days of price history (needs 60)")
+                    counts["new_listing"] += 1
+                    skip(sym, "history", f"only {len(df)} days of price history (needs {MIN_HISTORY}; "
+                                         "usually a recent listing)")
                     continue
                 analysed[sym] = a
                 if sym in fno_syms:
@@ -703,12 +769,12 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                         fno_rows.append(build_fno_row(sym, a, {"oi_view": f"OI not available ({type(e).__name__})"},
                                                       info[sym].get("lot_size"), None, {}, cfg, {}))
                 if sym not in INDEX_NAMES:
-                    t = a.get("turnover_cr")
-                    if t is not None and not math.isnan(t) and t < cfg["shares"]["min_turnover_cr"]:
-                        low_turnover += 1
-                        skip(sym, "liquidity", f"trades only ₹{t:.1f} cr a day (minimum {cfg['shares']['min_turnover_cr']} cr)")
-                        continue
-                    share_rows.append(build_share_row(sym, a, sym in fno_syms, cfg, sym in etf_syms))
+                    meta = info_sh.get(sym, {})
+                    row = build_share_row(sym, a, sym in fno_syms, cfg, bool(meta.get("is_etf", sym in etf_syms)),
+                                          meta.get("series") or "EQ", meta.get("lot_size") or 1)
+                    counts["low_liquidity"] += int(row["low_liquidity"])
+                    counts["penny"] += int(row["penny"])
+                    share_rows.append(row)
             except Exception as e:  # one bad symbol must never stop the whole plan
                 skipped_analysis.append(sym)
                 skip(sym, "analysis", f"{type(e).__name__}: {e}")
@@ -718,7 +784,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                         len(skipped_analysis), ", ".join(skipped_analysis[:10]))
 
         commodities = pd.DataFrame()
-        if cfg["universe"].get("commodities", True):
+        if cfg["universe"].get("commodities", False):
             _status("running", "Analysing MCX commodities ...", total, total)
             commodities = build_commodities(groww, inst, now, limiter, store)
 
@@ -767,18 +833,24 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track, extra=extra,
                         mood={"value": mood["value"], "zone": mood["zone"], "advice": advice(mood["value"]),
                               "components": mood["components"],
-                              "stats": {"shares_in_list": int(len(shares)), "downloaded": int(len(daily)),
+                              "stats": {"shares_in_list": int(len(shares)), "etfs_in_list": n_etf,
+                                        "stocks_in_list": int(len(shares) - n_etf), "downloaded": int(len(daily)),
                                         "analysed": int(len(analysed)),
-                                        "too_short_history": max(0, int(len(daily) - len(analysed) - len(skipped_analysis))),
-                                        "low_turnover": int(low_turnover), "share_rows": int(len(share_rows)),
+                                        "too_short_history": int(counts["new_listing"]), "stale": int(counts["stale"]),
+                                        "low_liquidity": int(counts["low_liquidity"]), "penny": int(counts["penny"]),
+                                        "share_rows": int(len(share_rows)),
                                         "share_setups": int(sum(not r["action"].startswith("Watch") for r in share_rows)),
                                         "failed_download": int(len(failed)),
                                         "fno_underlyings": int(len(fno)), "fno_rows": int(len(fno_df)),
+                                        "universe": {"exchange": ex,
+                                                     "include_etfs": bool(sc.get("include_etfs", False)),
+                                                     "include_sme": bool(sc.get("include_sme", False)),
+                                                     "include_bse_indices": bool(cfg["universe"].get("include_bse_indices", False)),
+                                                     "commodities": bool(cfg["universe"].get("commodities", False))},
                                         "skips_by_reason": _skip_summary(skips)}})
         n_setups = int(sum(not r["action"].startswith("Watch") for r in share_rows))
-        msg = (f"Plan for {pdate} ready: {len(fno_df)} F&O underlyings, {len(sh_df)} shares ranked "
-               f"({n_setups} with a trade setup), "
-               f"track record from {len(trades)} past setups")
+        msg = (f"Plan for {pdate} ready: {len(fno_df)} F&O underlyings, {len(sh_df)} stocks rated "
+               f"({n_setups} with a trade setup), track record from {len(trades)} past setups")
         if errors:
             msg += f" ({len(errors)} symbols had no data)"
         log.info(msg)

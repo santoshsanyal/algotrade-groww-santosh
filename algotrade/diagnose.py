@@ -29,8 +29,11 @@ def report(groww=None, store=None, cfg=None, live: bool = True) -> str:
     w = out.append
     now = now_ist()
     w(f"AlgoTrade diagnostic report · {now:%Y-%m-%d %H:%M} IST · Python {platform.python_version()} · pandas {pd.__version__}")
-    w(f"Settings: capital {cfg['capital']:,.0f}, risk {cfg['risk']['risk_per_trade_pct']}% · min turnover "
-      f"{cfg['shares']['min_turnover_cr']} cr · universe {cfg['shares']['universe']}")
+    sh, un = cfg["shares"], cfg["universe"]
+    w(f"Settings: capital {cfg['capital']:,.0f}, risk {cfg['risk']['risk_per_trade_pct']}% · flags: low liquidity "
+      f"under {sh['min_turnover_cr']} cr/day, penny under ₹{sh.get('min_price', 20)} · scope {un.get('exchange', 'NSE')} "
+      f"stocks + F&O; ETFs {'on' if sh.get('include_etfs') else 'off'}, SME {'on' if sh.get('include_sme') else 'off'}, "
+      f"BSE indices {'on' if un.get('include_bse_indices') else 'off'}, MCX {'on' if un.get('commodities') else 'off'}")
 
     # ---- the last plan ------------------------------------------------------------------
     pdate, built, fno, shares, track = store.latest_plan()

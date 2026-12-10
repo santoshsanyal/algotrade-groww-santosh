@@ -1,0 +1,55 @@
+# AlgoTrade (Groww options signal tool)
+
+Live NSE F&O market data from the Groww Trade API, turned into CE/PE trade **guidance**:
+what to buy, when, at what price, with stop-loss, target and exit time. **You place every
+trade yourself in the Groww app. This tool never places orders**, in any phase.
+
+> No strategy can guarantee profit on every trade. Every signal will come with its
+> backtested record and hard risk limits (see `config.yaml`).
+
+## Phases
+1. **Read-only live data** (this version): login, full F&O universe, live index/stock prices,
+   option chains with Greeks, OI walls, PCR, max pain, 1-min candles, dashboard.
+2. Backtester and strategies (ORB, trend + VWAP, OI/PCR confirmation, IV filter) with real costs.
+3. Live signals on the dashboard and alerts, tracked as paper trades for at least 4 weeks.
+4. Trade journal: log the trades you actually took and compare them with the signals.
+
+Trade types: buying CE/PE and defined-risk debit spreads only (no naked selling).
+Sized for a ₹10k account: trades whose one-lot cost or stop-loss risk doesn't fit are skipped.
+
+## Setup (Windows/macOS/Linux)
+Use **Python 3.11 or 3.12** (the `growwapi` package's dependency `clint` fails to build on 3.13).
+
+```bash
+python -m venv .venv
+# Windows: .venv\Scripts\activate    macOS/Linux: source .venv/bin/activate
+pip install -r requirements.txt
+cp .env.example .env      # then open .env and paste YOUR keys (never share or commit this file)
+```
+
+Keys: Groww > Trading APIs subscription must be active. Create an API key with TOTP at
+Groww Cloud > API Keys and put the API key and TOTP secret in `.env`.
+
+## Run
+```bash
+python -m algotrade.check_login    # verifies login, NIFTY LTP, F&O universe size
+python -m algotrade.live           # starts the collector (runs during market hours, 09:15–15:30 IST)
+streamlit run dashboard/app.py     # dashboard at http://localhost:8501
+pytest -q                          # unit tests
+```
+
+## Layout
+| Path | What |
+|---|---|
+| `algotrade/auth.py` | TOTP / secret login, token cached until 06:00 IST expiry |
+| `algotrade/instruments.py` | F&O universe from Groww's instruments file |
+| `algotrade/optionchain.py` | Option chain normalisation, ATM, PCR, max pain, OI walls |
+| `algotrade/live.py` | Feed subscriptions + rate-limited option-chain polling into SQLite |
+| `algotrade/candles.py`, `indicators.py` | Candle builder, EMA/RSI/ATR/VWAP/Supertrend/opening range |
+| `algotrade/risk.py` | Lot sizing from stop distance, daily loss / trade-count guard |
+| `dashboard/app.py` | Streamlit scanner, chart, option chain and OI view |
+
+## Safety
+- Secrets live only in `.env` (gitignored). The token cache `.token_cache.json` is gitignored too.
+- Groww rate limits (live data 10/s, 300/min) are respected with headroom (`config.yaml`).
+- No order-placing code exists, by design: signals only.

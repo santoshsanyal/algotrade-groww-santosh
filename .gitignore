@@ -1,0 +1,9 @@
+.env
+.token_cache.json
+data/
+*.db
+*.sqlite
+instruments.csv
+__pycache__/
+.venv/
+.pytest_cache/

@@ -772,7 +772,10 @@ function renderPrices() {
   };
   const empty = q ? `No watched symbol matches “${esc(q)}”. Live prices cover the indices and NSE F&amp;O stocks.`
     : mode === "early" ? (E.updated ? `No stock scores ${showAt} or more right now. Scores are worked out every 5 minutes for F&amp;O stocks at least 0.6% away from yesterday's close (${esc(E.status || "")}).`
-      : L.market_open ? "Early mover scores appear from 9:20 AM, once the first 5-minute candles close, and are refreshed every 5 minutes." : "Early mover scores appear during market hours.")
+      : !L.market_open ? "Early mover scores appear during market hours, from 9:20 AM."
+      : L.early == null ? "The collector isn't sending early mover scores. If you updated the app while it was running, restart it: press Ctrl+C in the Terminal, then run ./start.sh."
+      : E.status && E.status !== "starting" ? `Working on it: ${esc(E.status)}. Scores show up here as they come in, and are refreshed every 5 minutes.`
+      : "Early mover scores appear from 9:20 AM, once the first 5-minute candles close, and are refreshed every 5 minutes.")
     : "Prices appear here once the market opens and the collector is running.";
   body.innerHTML = rows.length ? rows.map((p) => `<tr data-sym="${esc(p.symbol)}" class="${p.age_s > 60 ? "muted" : ""}">
       <td><b>${esc(p.symbol)}</b>${p.is_index ? ` <span class="chip" style="padding:1px 6px;font-size:10px">Index</span>` : ""}${big(p) ? ` <span title="Big move today">⚡</span>` : ""}${badge(p)}</td>

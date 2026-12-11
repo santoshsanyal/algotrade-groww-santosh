@@ -27,12 +27,61 @@ def demo_session(now):
     return now.replace(year=d.year, month=d.month, day=d.day, hour=15, minute=0, second=0, microsecond=0)
 
 
+def early_demo(store, cfg, now, rows: list[dict], trend=None, test_days: int = 0) -> None:
+    """Score the fake market's F&O stocks the live way (every 15 minutes from 9:20 to `now`, with BEL in play),
+    put the prices and scores into `rows` like the collector's live prices file, and optionally test the score
+    on past days (Track record tab)."""
+    import threading
+    import types
+
+    from algotrade.access import ForbiddenGate
+    from algotrade.early_live import EarlyScanner
+    from algotrade.instruments import fno_universe
+    from algotrade.ratelimit import RateLimiter
+    from mockgroww import MockGroww
+
+    trend = {"BEL": 0.05, "TATASTEEL": -0.045} if trend is None else trend
+    g = MockGroww(intraday=True, today=now, trend_today=trend)
+    uni = fno_universe(g.get_all_instruments(), cfg, today=now.date())
+    c = types.SimpleNamespace(cfg=cfg, limiter=RateLimiter(10**6, 10**7), groww=g, store=store,
+                              info=uni.set_index("underlying").to_dict("index"), detectors={}, last_price={},
+                              lock=threading.RLock(), gate=ForbiddenGate(), stop=threading.Event())
+    for sym in uni["underlying"]:
+        d = g.series[sym]
+        c.detectors[sym] = types.SimpleNamespace(prev_close=float(d[d["time"].dt.date < now.date()]["close"].iloc[-1]))
+    sc = EarlyScanner(c)
+    sc.limiter = c.limiter                                   # the fake Groww has no rate limit
+    t = now.replace(hour=9, minute=20, second=30, microsecond=0)
+    while t <= now:
+        for sym in uni["underlying"]:
+            done = [p for p in (g._day_path(sym, now.date()) or []) if p[0] + timedelta(minutes=5) <= t]
+            if done:
+                c.last_price[sym] = float(done[-1][4])
+        sc.scan_once(t)
+        t += timedelta(minutes=15)
+    have = {r["symbol"] for r in rows}
+    for sym in uni["underlying"]:
+        bars = [p for p in (g._day_path(sym, now.date()) or []) if p[0] + timedelta(minutes=5) <= now]
+        if not bars or (sym in have and sym in ("NIFTY", "BANKNIFTY", "SENSEX")):
+            continue
+        pc, ltp = c.detectors[sym].prev_close, float(bars[-1][4])
+        row = {"symbol": sym, "ltp": round(ltp, 2), "prev_close": pc, "change_pct": round((ltp / pc - 1) * 100, 2),
+               "open": float(bars[0][1]), "high": max(float(b[2]) for b in bars), "low": min(float(b[3]) for b in bars),
+               "is_index": bool(c.info[sym].get("is_index")), "age_s": 0.6, "early": sc.row(sym)}
+        rows[:] = [r for r in rows if r["symbol"] != sym] + [row]
+    rows.append({"_early_summary": sc.summary()})
+    if test_days:
+        from algotrade import backtest_early
+        backtest_early.run(MockGroww(intraday=True), store, cfg, RateLimiter(10**6, 10**7), days=test_days, stocks=0)
+
+
 def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int = 0, extra_fno: int = 0,
           fast_move: bool = False,
-          alert_test: bool = False):
+          alert_test: bool = False, early: bool = False):
     """Returns the demo's 'now' (see demo_session). extras=True switches on ETFs, SME, BSE indices and MCX;
     extra_stocks/extra_fno add a generated market of that size (stress tests); alert_test=True also tests the
-    live alerts on 40 past days (Track record tab)."""
+    live alerts on 40 past days (Track record tab); early=True adds live early mover scores (BEL and TATASTEEL
+    in play) and tests the score on 20 past days."""
     import os
 
     os.environ["ALGOTRADE_HOME"] = str(home)
@@ -104,8 +153,12 @@ def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int
             b = Breakout(now - timedelta(minutes=4), sym, "UP", "MOVE", pc * 1.03, ltp, ltp * 0.003, ltp * 0.994,
                          pct=(ltp / pc - 1) * 100, ref=pc)
             store.signal(make_card(b, ch, 1425, cfg).as_dict())
+    summary = None
+    if early:
+        early_demo(store, cfg, now, rows, test_days=20)
+        summary = rows.pop()["_early_summary"]
     (home / "data" / "live_prices.json").write_text(json.dumps(
-        {"updated": now.isoformat(), "session": now.date().isoformat(), "rows": rows}))
+        {"updated": now.isoformat(), "session": now.date().isoformat(), "rows": rows, "early": summary}, default=str))
     (home / "data" / "collector.log").write_text(
         f"{now:%Y-%m-%d} 09:14:02,120 INFO Starting the collector. Logging in to Groww ...\n"
         f"{now:%Y-%m-%d} 09:14:04,511 INFO Loaded the F&O list: 13 symbols with options (3 indices, 10 stocks).\n"
@@ -129,6 +182,8 @@ if __name__ == "__main__":
     ap.add_argument("--full", action="store_true", help="full-length track record (slower)")
     ap.add_argument("--alert-test", action="store_true", help="also test the live alerts on 40 past days")
     ap.add_argument("--fast-move", action="store_true", help="add a fast-move alert (BEL up 4%)")
+    ap.add_argument("--early", action="store_true", help="add live early mover scores and their past-days test")
     a = ap.parse_args()
     print("demo ready, session at", build(Path(a.home), fast=not a.full, extras=a.extras, extra_stocks=a.stocks,
-                                         extra_fno=a.fno, alert_test=a.alert_test, fast_move=a.fast_move))
+                                         extra_fno=a.fno, alert_test=a.alert_test, fast_move=a.fast_move,
+                                         early=a.early))

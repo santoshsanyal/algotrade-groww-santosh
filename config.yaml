@@ -48,6 +48,10 @@ alert_test:                 # ⚡ live alerts tested on past data (Track record 
   slippage_pct: 0.5         # assumed worse fill on each side, % of the option premium
   brokerage_per_order: 20   # rupees (Groww F&O)
 
+early_test:                 # 🚀 early mover score tested on past days (Track record tab)
+  days: 60                  # past trading days to replay
+  stocks: 0                 # 0 = every F&O stock (otherwise the most-traded N)
+
 rate_limits:               # Groww's live-data limit is 10/sec and 300/min; keep headroom
   live_data_per_sec: 4
   live_data_per_min: 240

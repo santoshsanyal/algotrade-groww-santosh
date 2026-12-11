@@ -189,6 +189,32 @@ def day_context(daily: pd.DataFrame, hist5: pd.DataFrame | None = None, prev_clo
     return ctx
 
 
+def daily_from_5m(daily: pd.DataFrame, hist5: pd.DataFrame | None) -> pd.DataFrame:
+    """The daily chart with any later sessions that only the 5-minute candles have (e.g. yesterday, when the
+    daily chart was last saved the day before) added as daily candles."""
+    if hist5 is None or hist5.empty:
+        return daily
+    t = pd.DatetimeIndex(hist5["time"])
+    dates = np.array(t.date)
+    last = pd.Timestamp(daily["time"].iloc[-1]).date() if daily is not None and not daily.empty else None
+    extra = []
+    for d in sorted(set(dates)):
+        if last is not None and d <= last:
+            continue
+        g = hist5[dates == d]
+        extra.append({"time": pd.Timestamp(d, tz="Asia/Kolkata"), "open": float(g["open"].iloc[0]),
+                      "high": float(g["high"].max()), "low": float(g["low"].min()), "close": float(g["close"].iloc[-1]),
+                      "volume": float(pd.to_numeric(g["volume"], errors="coerce").sum())})
+    if not extra:
+        return daily
+    add = pd.DataFrame(extra)
+    if daily is None or daily.empty:
+        return add
+    if pd.DatetimeIndex(daily["time"]).tz is None:
+        add["time"] = add["time"].dt.tz_localize(None)
+    return pd.concat([daily[["time", "open", "high", "low", "close", "volume"]], add], ignore_index=True)
+
+
 def _squeeze(d: pd.DataFrame) -> tuple[bool | None, str]:
     """Coiled before today: yesterday was the narrowest range of the last 7 days (NR7), an inside day, or the
     20-day Bollinger band width is in its lowest fifth of the last 120 sessions."""

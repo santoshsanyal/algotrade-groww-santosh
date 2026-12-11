@@ -254,8 +254,9 @@ def evaluate(data: dict, checkpoints=CHECKPOINTS, cfg=None, progress=None) -> pd
                 continue
             dd = daily.get(s)
             before = dd[dd["_d"] < d].drop(columns="_d") if dd is not None else pd.DataFrame()
-            if not before.empty and pd.Timestamp(before["time"].iloc[-1]).date() < prev:
-                before = pd.DataFrame()           # the daily chart is missing yesterday: use the 5-minute candles
+            if (before.empty or pd.Timestamp(before["time"].iloc[-1]).date() < prev) and prev in byd:
+                x = byd[prev]                     # the daily chart is missing yesterday: add it from 5-minute candles
+                before = early.daily_from_5m(before, pd.DataFrame({"time": x["start"], **{c: x[c] for c in px_cols}}))
             past = [c for c in (curves[s].get(x) for x in hist_days) if c is not None]
             curve = np.median(np.vstack(past), axis=0) if len(past) >= 3 else None
             ctx = early.day_context(before, None, curve=curve)

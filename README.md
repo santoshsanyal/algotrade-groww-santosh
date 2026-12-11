@@ -20,6 +20,11 @@ safety rules, step by step with screenshots.
    3%, 5% or 7% away from yesterday's close (an index 1% or 2%), each step once a day (`momentum` in `config.yaml`).
    The **Live prices** panel shows every watched symbol's price and change from yesterday's close, refreshed every
    2 seconds, sorted by the biggest moves, with a search box.
+   **🚀 Early movers** scores every moving F&O stock 0-100 every 5 minutes from 9:20 on the signs big intraday moves
+   usually start with: volume against its usual pace for the time of day, beating NIFTY, holding VWAP, opening-range /
+   yesterday's / 20-day breakouts, a holding gap, futures OI building with the price, sector peers and a squeeze
+   before today. 🚀 = 70+ while 1-6% from yesterday's close (a pop-up the first time each day). Tested on past days
+   in Track record (`python -m algotrade.backtest_early --days 60`).
 2. **After 3:35 PM: the next-day plan.** It scores every F&O underlying and **every NSE stock** (series EQ, BE and
    BZ, about 2,000+) on trend, momentum, volatility, volume and OI, and gives entry, stop-loss and target levels, a
    quantity sized to your risk per trade, and a plain-English "why" and "what could go wrong". Nothing is dropped
@@ -79,7 +84,10 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
 - **Click any card** for the full breakdown: step-by-step plan, interactive candlestick chart (EMA 20/50, volume,
   entry / stop / target / support / resistance lines, today's 1-minute chart), why it's recommended and what could
   go wrong, open interest by strike, futures buildup, the lower-cost spread alternative, and every indicator.
-- **🧪 Track record**: **⚡ live alerts tested on past data**. One click replays the exact live alert rules on
+- **🧪 Track record**: **🚀 early mover score tested on past days**: for every past day and F&O stock, the score at
+  9:30-11:00 from only what was known then, and what happened next: how often flagged stocks kept going to 3:10 PM
+  compared with any stock already moving 1-6%, results by score band, how many of the days' 5%+ movers were flagged
+  and how early, and which signs mattered. Then **⚡ live alerts tested on past data**. One click replays the exact live alert rules on
   past 5-minute candles (every NSE index with options plus the most-traded F&O stocks, 60 days by default) and
   prices every alert with the real option's past premiums from Groww's backtesting data, expired contracts
   included. You get win rate, average R and ₹ after slippage, brokerage and taxes, the running total, and which
@@ -104,7 +112,8 @@ Sizing: shares are sized so a stop-loss costs about your risk per trade (`capita
 one lot for SME stocks);
 options show lots from the same rule and the cost of one lot. Nothing is hidden or filtered for cost.
 Trade types: buying CE/PE and defined-risk debit spreads only (no naked option selling).
-Not available from Groww's API, so not used: delivery %, sector data, FII/DII flows. MCX is guidance only (Groww's
+Not available from Groww's API, so not used: delivery %, news, FII/DII flows (sector peer groups for the early mover
+score are a built-in list in `algotrade/early.py`). MCX is guidance only (Groww's
 API doesn't support MCX trading).
 
 ## Layout
@@ -115,6 +124,7 @@ API doesn't support MCX trading).
 | `algotrade/prep.py` | Next-day plan for F&O, shares, ETFs and commodities |
 | `algotrade/analysis.py`, `mood.py`, `backtest_daily.py` | Analysis engine, market mood, track record |
 | `algotrade/backtest_alerts.py` | Live alert rules replayed on past 5-minute candles and option prices |
+| `algotrade/early.py`, `early_live.py`, `backtest_early.py` | 🚀 Early mover score, its live scanner, and its test on past days |
 | `algotrade/breakout.py`, `risk.py` | Breakout detector, trade cards, sizing |
 | `algotrade/health.py` | Health check of every Groww feature the tool uses |
 | `algotrade/auth.py`, `instruments.py`, `optionchain.py`, `candles.py`, `indicators.py` | Groww login, universe, data helpers |

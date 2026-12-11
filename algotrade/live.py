@@ -6,7 +6,8 @@
 - Checks every price as it arrives for fast moves (a set % away from yesterday's close) and alerts at once,
   without waiting for a candle to close.
 - Writes every watched symbol's latest price and change from yesterday's close to data/live_prices.json every
-  2 seconds, for the dashboard's live prices panel.
+  2 seconds, for the dashboard's live prices panel, with each moving stock's 🚀 Early mover score (rescored every
+  5 minutes by algotrade.early_live).
 - Refreshes option chains for the whole F&O universe round-robin, within its own share of the rate limit, so
   prices and alerts always have room.
 - Builds the next-day plan after the close.
@@ -128,6 +129,9 @@ class Collector:
         self.building = False
         self.restart_at = next_restart(self.started)
         self._exec = os.execv
+        from .early_live import EarlyScanner
+
+        self.early = EarlyScanner(self)           # 🚀 Early mover score, every 5 minutes in market hours
 
     # ---- prices --------------------------------------------------------------------------------
     def _session_bounds(self, d: date) -> tuple[datetime, datetime]:
@@ -582,8 +586,10 @@ class Collector:
                              "open": bars[0].open if bars else None,
                              "high": max(c.high for c in bars) if bars else None,
                              "low": min(c.low for c in bars) if bars else None,
-                             "is_index": bool(info.get("is_index")), "age_s": round(now - self.last_tick.get(sym, now), 1)})
-        return {"updated": now_ist().isoformat(), "session": today.isoformat(), "rows": rows}
+                             "is_index": bool(info.get("is_index")), "age_s": round(now - self.last_tick.get(sym, now), 1),
+                             "early": self.early.row(sym) if self.early.day == today else None})
+        return {"updated": now_ist().isoformat(), "session": today.isoformat(), "rows": rows,
+                "early": self.early.summary()}
 
     def prices_loop(self) -> None:
         """Every 2 s write data/live_prices.json for the dashboard's live prices panel."""
@@ -722,7 +728,7 @@ class Collector:
 
     def run(self) -> None:
         for target in (self.heartbeat, self.plan_loop, self.price_poll_loop, self.state_loop, self.prices_loop,
-                       self.worker, self.restart_loop):
+                       self.worker, self.restart_loop, self.early.loop):
             threading.Thread(target=target, daemon=True).start()
         self.start_feed()
         self.chain_loop()

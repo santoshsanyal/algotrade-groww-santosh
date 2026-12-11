@@ -192,3 +192,41 @@ def test_health_check_on_fake_groww(home):  # noqa: F811
     assert rows["Streaming price feed"]["status"] in ("ok", "warn")
     bad = {r["name"]: r for r in run_checks(MockGroww(forbid_market_data=True), feed_seconds=0.1, feed_cls=FakeFeed)}
     assert bad["Daily candles (for the next-day plan)"]["status"] == "fail" and "Free Trial" in bad["Daily candles (for the next-day plan)"]["fix"]
+
+
+def test_early_movers_in_live_and_track_record(home, monkeypatch):  # noqa: F811
+    """Live prices carry each moving stock's early mover score; the status poll carries today's 🚀 flags (for
+    the pop-up on any tab); the Track record has the score's test on past days."""
+    import demo_home
+    from webapp import server
+
+    monkeypatch.setenv("ALGOTRADE_HOME", str(home))
+    monkeypatch.setenv("ALGOTRADE_NO_AUTOSTART", "1")
+    at = demo_home.build(home, fast=True, early=True)
+    _clock(monkeypatch, at)
+    monkeypatch.setattr(server.backend, "running_pid", lambda: 4242)
+    server._stores.clear()
+    with TestClient(server.app) as c:
+        L = c.get("/api/live").json()
+        bel = next(p for p in L["prices"] if p["symbol"] == "BEL")
+        assert bel["early"]["flag"] and bel["early"]["dir"] == "UP" and bel["early"]["score"] >= 70 and bel["early"]["why"]
+        assert L["early"]["flag_score"] == 70 and any(f["symbol"] == "BEL" for f in L["early"]["flagged"])
+        st = c.get("/api/status").json()
+        assert {f["symbol"] for f in st["early"]["flagged"]} >= {"BEL", "TATASTEEL"}
+        t = c.get("/api/early-test").json()
+        assert t["status"]["state"] == "done" and t["meta"]["days"] == 20 and t["meta"]["summary"]["rows"] > 0
+        assert t["rule"]["weights"]["volume"] == 25
+        assert c.get("/api/logs").status_code == 200
+    server._stores.clear()
+
+
+def test_early_test_button(client, monkeypatch):
+    from webapp import server
+
+    class P:
+        pid = 4321
+    seen = {}
+    monkeypatch.setattr(server.subprocess, "Popen", lambda args, **k: seen.setdefault("args", args) and P())
+    r = client.post("/api/early-test/run", json={"days": 30}).json()
+    assert r["started"] and seen["args"][-3:] == ["algotrade.backtest_early", "--days", "30"]
+    assert client.get("/api/early-test").json()["status"]["state"] in ("running", "stopped")

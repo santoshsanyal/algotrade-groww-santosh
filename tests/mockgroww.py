@@ -66,7 +66,7 @@ class MockGroww:
 
     def __init__(self, today: datetime | None = None, forbid_market_data=False, forbid_chain=False,
                  rate_limit_every=0, mcx=True, zero_candles=False, extra_stocks=0, extra_fno=0, bad_ltp=(),
-                 intraday=False, no_option_history=()):
+                 intraday=False, no_option_history=(), trend_today=None):
         self.today = today or datetime.now(IST)
         self.forbid_market_data = forbid_market_data
         self.forbid_chain = forbid_chain
@@ -109,6 +109,12 @@ class MockGroww:
         for sym, (_ex, p, d, _lot, _tok) in INDICES.items():
             self.series[sym] = self._frame(_walk(p, d, len(self.days), seed, 0.009), self.days).assign(volume=np.nan)
             seed += 1
+        for sym, x in (trend_today or {}).items():   # a stock in play today: gap, steady trend, 3x volume
+            df = self.series[sym]
+            i, pc = df.index[-1], float(df["close"].iloc[-2])
+            o, c = pc * (1 + 0.25 * x), pc * (1 + x)
+            df.loc[i, ["open", "close", "high", "low"]] = [o, c, max(o, c) * 1.003, min(o, c) * 0.997]
+            df.loc[i, "volume"] = float(df["volume"].iloc[-11:-1].mean()) * 3
         self.series["INDIAVIX"] = self._frame(_walk(14, 0.0, len(self.days), 99, 0.04), self.days)
         for sym, (p, d, _lot, _o) in MCX.items():
             self.series["MCX:" + sym] = self._frame(_walk(p, d, len(self.days), seed), self.days)

@@ -151,6 +151,7 @@ def status():
     al = s.query("SELECT COUNT(*) AS n, MAX(time) AS last FROM signals WHERE time >= ?", (now.date().isoformat(),))
     latest = s.query("SELECT underlying, action, trading_symbol, entry, time FROM signals WHERE time >= ? "
                      "ORDER BY time DESC LIMIT 1", (now.date().isoformat(),))
+    early = ((_live_prices_file(now.date()) or {}).get("early") or {}) if pid else {}
     return clean({
         "now": now.isoformat(), "market_open": is_market_open(c, now),
         "collector": {"running": bool(pid), "pid": pid, **cstate},
@@ -158,6 +159,7 @@ def status():
                  "built_at": meta["built_at"].iloc[0] if not meta.empty else None},
         "alerts": {"today": int(al["n"].iloc[0]) if not al.empty else 0,
                    "last": records(latest)[0] if not latest.empty else None},
+        "early": {"session": early.get("session"), "flagged": early.get("flagged") or []},
         "settings": settings_view(c),
         "last_log": last.iloc[0].to_dict() if not last.empty else None,
     })
@@ -282,6 +284,47 @@ def alert_test_run(r: Optional[AlertTestRun] = None):
     return {"started": True, "pid": p.pid}
 
 
+# ---- early mover score tested on past days ------------------------------------------------------
+@app.get("/api/early-test")
+def early_test(limit: int = 2000):
+    from algotrade import backtest_early as be
+    from algotrade import early
+
+    s = store()
+    meta_t = s.plan_table("early_test_meta")
+    meta = json.loads(meta_t["json"].iloc[0]) if not meta_t.empty else None
+    rows = s.plan_table("early_test_rows")
+    flags = rows[rows["flag"].astype(bool)] if not rows.empty and "flag" in rows else pd.DataFrame()
+    if not flags.empty:
+        flags = flags.sort_values(["date", "checkpoint", "score"], ascending=[False, True, False])
+        flags = flags.drop_duplicates(["date", "symbol"]).head(max(1, min(limit, 5000)))
+    return fast_json({"status": be.read_status(config.ROOT), "meta": meta, "flags": records(flags),
+                      "rule": {"score": early.FLAG_SCORE, "min_move": early.FLAG_MIN_MOVE,
+                               "max_move": early.FLAG_MAX_MOVE, "weights": early.WEIGHTS},
+                      "plan_running": prep_status().get("running", False)})
+
+
+class EarlyTestRun(BaseModel):
+    days: int = Field(60, ge=10, le=120)
+
+
+@app.post("/api/early-test/run")
+def early_test_run(r: Optional[EarlyTestRun] = None):
+    from algotrade import backtest_early as be
+
+    r = r or EarlyTestRun()
+    if be.read_status(config.ROOT).get("running"):
+        return {"started": False, "message": "The test is already running."}
+    d = data_dir()
+    d.mkdir(parents=True, exist_ok=True)
+    with open(d / "early_test.log", "w") as out:
+        p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.backtest_early", "--days", str(r.days)],
+                             cwd=str(config.CODE), stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
+    (d / be.STATUS_FILE).write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": p.pid,
+                                                "updated": now_ist().isoformat()}))
+    return {"started": True, "pid": p.pid}
+
+
 # ---- one symbol (drill-down) ------------------------------------------------------------------
 @app.get("/api/symbol/{sym}")
 def symbol(sym: str):
@@ -388,7 +431,7 @@ def live():
     if live_px is not None:          # the collector's real-time prices, change measured from yesterday's close
         return {"market_open": open_, "session": lo, "is_today": day == now.date(), "signals": records(sig),
                 "scanner": records(latest), "prices": clean(live_px["rows"]), "prices_basis": "prev_close",
-                "prices_updated": live_px.get("updated")}
+                "prices_updated": live_px.get("updated"), "early": clean(live_px.get("early"))}
     px = s.query("SELECT l.symbol, l.close, l.start, f.open FROM "
                  "(SELECT c.symbol, c.close, c.start FROM candles_1m c JOIN (SELECT symbol, MAX(start) AS s FROM candles_1m "
                  "  WHERE start >= ? AND start < ? GROUP BY symbol) m ON c.symbol = m.symbol AND c.start = m.s) l JOIN "
@@ -406,7 +449,7 @@ def live():
 @app.get("/api/logs")
 def logs(limit: int = 400):
     df = logview.load({"Collector": backend.LOG, "Plan builder": data_dir() / "prep.log",
-                       "Alert test": data_dir() / "alert_test.log"})
+                       "Alert test": data_dir() / "alert_test.log", "Early mover test": data_dir() / "early_test.log"})
     return {"rows": records(df.head(max(1, min(limit, 3000))))}
 
 

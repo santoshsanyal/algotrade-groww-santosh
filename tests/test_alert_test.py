@@ -131,7 +131,7 @@ def test_full_run_on_fake_groww(home):  # noqa: F811
     meta = json.loads(store.plan_table("alert_test_meta")["json"].iloc[0])
     assert meta["days"] == 10 and set(meta["symbols"]) >= {"NIFTY", "BANKNIFTY"} and len(meta["symbols"]) == 4
     assert not tr.empty and (tr["priced_with"] == "option prices").all()
-    assert set(tr["level"]) <= {"ORB", "PDH", "PDL", "RANGE"} and set(tr["result"]) <= {
+    assert set(tr["level"]) <= {"ORB", "PDH", "PDL", "RANGE", "MOVE"} and set(tr["result"]) <= {
         "target", "stop-loss", "stop-loss (gap)", "3:10 PM exit", "no later prices"}
     s = out["summary"]
     assert s["alerts"] == len(tr) and s["basis"] == "option prices" and s["pnl"] is not None

@@ -108,6 +108,20 @@ def test_live(client):
     assert len(L["scanner"]) >= 7 and all(p["change_pct"] is not None for p in L["prices"])
 
 
+def test_live_prices_come_from_the_collector_file(client, home):
+    L = client.get("/api/live").json()
+    assert L["prices_basis"] == "prev_close" and L["prices_updated"]
+    nifty = next(p for p in L["prices"] if p["symbol"] == "NIFTY")
+    assert nifty["change_pct"] == round((nifty["ltp"] / nifty["prev_close"] - 1) * 100, 2) and nifty["is_index"]
+    f = home / "data" / "live_prices.json"
+    d = json.loads(f.read_text())
+    f.write_text(json.dumps({**d, "session": "2000-01-03"}))      # another day's file: not used
+    L = client.get("/api/live").json()
+    assert L["prices_basis"] == "open" and L["prices"] and all("ltp" in p for p in L["prices"])
+    f.write_text("{not json")                                      # half-written / broken: not used either
+    assert client.get("/api/live").json()["prices_basis"] == "open"
+
+
 def test_live_shows_the_last_session_when_the_market_is_closed(client, monkeypatch):
     from algotrade.timeutil import next_trading_day
     at = client.demo_at

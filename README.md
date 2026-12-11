@@ -16,6 +16,10 @@ safety rules, step by step with screenshots.
    closes a 5-minute candle beyond its opening range (9:15–9:30), yesterday's high or low, or a tight 1-hour range,
    you get a card with the exact CE (up) or PE (down) to buy, the premium to buy near, a premium stop-loss, a 2× target,
    lots and the exit time. Alerts fire 9:30 AM–2:45 PM, once per level per day.
+   **⚡ Fast moves** alert straight from the live price, without waiting for a candle to close: when an F&O stock is
+   3%, 5% or 7% away from yesterday's close (an index 1% or 2%), each step once a day (`momentum` in `config.yaml`).
+   The **Live prices** panel shows every watched symbol's price and change from yesterday's close, refreshed every
+   2 seconds, sorted by the biggest moves, with a search box.
 2. **After 3:35 PM: the next-day plan.** It scores every F&O underlying and **every NSE stock** (series EQ, BE and
    BZ, about 2,000+) on trend, momentum, volatility, volume and OI, and gives entry, stop-loss and target levels, a
    quantity sized to your risk per trade, and a plain-English "why" and "what could go wrong". Nothing is dropped

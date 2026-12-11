@@ -81,11 +81,16 @@ The app knows NSE holidays for 2026, so it skips them and builds the plan for th
 
 ## Live market tab: acting on an alert
 
-An alert appears when an index or F&O stock closes a 5-minute candle beyond one of three levels: its opening range (9:15 to 9:30), yesterday's high or low, or a tight 1-hour range. Up breaks give a CE to buy, down breaks a PE. Each level can fire only once a day.
+There are two kinds of alert:
+
+- **⚡ Fast move:** fires the moment an F&O stock is 3%, 5% or 7% away from yesterday's close (an index 1% or 2%), straight from the live price, with no wait for a candle to close. Each step fires once a day. Buying after a big move is riskier, so these cards always come with a stop just below the last 15 minutes' low.
+- **Breakout:** fires when an index or F&O stock closes a 5-minute candle beyond one of three levels: its opening range (9:15 to 9:30), yesterday's high or low, or a tight 1-hour range. Each level can fire only once a day.
+
+Up moves give a CE to buy, down moves a PE.
 
 Example card: **BUY CE NIFTY33700CE**, buy near ₹80.50, stop-loss ₹65.35, target ₹110.80, 1 lot × 65, max loss about ₹985, exit by 15:10. The last line says where the breakout fails, for example "Breakout fails if it goes back to 33,638".
 
-![The Live market tab with alert cards, the Status box and today's movers](img/live.png)
+![The Live market tab with a fast-move alert, breakout alerts and the live prices panel](img/live.png)
 
 *The Live market tab. All screenshots in this guide come from a demo market with made-up prices.*
 
@@ -106,7 +111,7 @@ Other parts of the page:
 
 - **Sound on/off** and **Desktop alerts** buttons: a beep and a pop-up for each new alert, even when the tab is in the background.
 - **Status** box: how many symbols have fresh prices, and whether they come from the streaming feed or from polling every 5 seconds.
-- **Today's movers**: the biggest gainers and losers among the watched symbols.
+- **Live prices**: every watched index and F&O stock with its price, change from yesterday's close and day range, refreshed every 2 seconds. Switch between Biggest moves, Gainers, Losers and All, or type a symbol in the search box. A ⚡ marks a big move today (3% for a stock, 1% for an index). Click a row for its detail panel.
 - **Option-chain scanner**: PCR, max pain and the OI walls for each symbol. Type in the filter box to find one.
 
 Outside market hours the page shows the last session's alerts, labelled with that date.
@@ -263,6 +268,7 @@ These rules matter more than any single alert.
 | **Lot** | The fixed number of units you must buy together in F&O. NSE sets it for each symbol, and every card already uses the current lot size. |
 | **R** | Your planned risk on a trade. +2R means you made twice what you risked; −1R means you lost the planned amount. |
 | **Grade A / B / C / Weak** | How strong the evidence is: A Strong, B Good, C Moderate, Weak means not enough to trade. |
+| **Fast move** | An alert that fires as soon as the price is a set % away from yesterday's close (3%, 5%, 7% for stocks; 1%, 2% for indices). Change the steps under `momentum` in `config.yaml`. |
 | **ORB** | Opening range breakout: price leaves the high or low of the first 15 minutes (9:15 to 9:30). |
 | **PDH / PDL** | Previous day's high / previous day's low. |
 | **1-hour range** | The high and low of the last hour of tight trading. A break out of it can start a move. |

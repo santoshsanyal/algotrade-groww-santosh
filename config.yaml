@@ -37,6 +37,11 @@ shares:                    # next-day plan for NSE shares
   backtest_symbols: 60     # most liquid symbols used for the setup track record
   backtest_days: 60
 
+momentum:                   # ⚡ fast-move alerts, fired straight from the live price (no wait for a candle to close)
+  enabled: true
+  stock_steps: [3, 5, 7]    # % away from yesterday's close for an F&O stock (each step alerts once a day)
+  index_steps: [1, 2]       # the same for indices (NIFTY, BANKNIFTY ...)
+
 alert_test:                 # ⚡ live alerts tested on past data (Track record tab)
   days: 60                  # past trading days to replay
   stocks: 20                # most-traded F&O stocks to include besides the indices

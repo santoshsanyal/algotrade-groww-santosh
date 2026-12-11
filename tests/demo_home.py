@@ -28,6 +28,7 @@ def demo_session(now):
 
 
 def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int = 0, extra_fno: int = 0,
+          fast_move: bool = False,
           alert_test: bool = False):
     """Returns the demo's 'now' (see demo_session). extras=True switches on ETFs, SME, BSE indices and MCX;
     extra_stocks/extra_fno add a generated market of that size (stress tests); alert_test=True also tests the
@@ -83,6 +84,28 @@ def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int
         lvl = spot * (0.9995 if up else 1.0005)
         b = Breakout(t, sym, "UP" if up else "DOWN", "ORB", lvl, spot, spot * 0.002, lvl - (1 if up else -1) * spot * 0.0004)
         store.signal(make_card(b, ch, 65 if sym == "NIFTY" else 175, cfg).as_dict())
+    # what the collector's live prices file holds: latest price and change from yesterday's close
+    import json
+    rows = []
+    for sym, ex in live:
+        m1 = store.query("SELECT open, high, low, close FROM candles_1m WHERE symbol=? ORDER BY start", (sym,))
+        daily = store.load_daily(sym)
+        prev = daily[daily["time"].dt.date < now.date()]
+        pc = float(prev["close"].iloc[-1]) if not prev.empty else float(m1["open"].iloc[0])
+        ltp = float(m1["close"].iloc[-1])
+        if fast_move and sym == "BEL":
+            ltp = pc * 1.0412
+        rows.append({"symbol": sym, "ltp": round(ltp, 2), "prev_close": pc, "change_pct": round((ltp / pc - 1) * 100, 2),
+                     "open": float(m1["open"].iloc[0]), "high": max(float(m1["high"].max()), ltp),
+                     "low": float(m1["low"].min()), "is_index": sym in ("NIFTY", "BANKNIFTY", "SENSEX"), "age_s": 0.8})
+        if fast_move and sym == "BEL":
+            spot, ch = chain_to_frame(g.get_option_chain("NSE", sym, g.expiry.isoformat()))
+            ch = ch.assign(strike=ch["strike"] * ltp / spot)             # the demo chain, moved to the new price
+            b = Breakout(now - timedelta(minutes=4), sym, "UP", "MOVE", pc * 1.03, ltp, ltp * 0.003, ltp * 0.994,
+                         pct=(ltp / pc - 1) * 100, ref=pc)
+            store.signal(make_card(b, ch, 1425, cfg).as_dict())
+    (home / "data" / "live_prices.json").write_text(json.dumps(
+        {"updated": now.isoformat(), "session": now.date().isoformat(), "rows": rows}))
     (home / "data" / "collector.log").write_text(
         f"{now:%Y-%m-%d} 09:14:02,120 INFO Starting the collector. Logging in to Groww ...\n"
         f"{now:%Y-%m-%d} 09:14:04,511 INFO Loaded the F&O list: 13 symbols with options (3 indices, 10 stocks).\n"
@@ -105,6 +128,7 @@ if __name__ == "__main__":
     ap.add_argument("--fno", type=int, default=0, help="how many of the generated stocks have options")
     ap.add_argument("--full", action="store_true", help="full-length track record (slower)")
     ap.add_argument("--alert-test", action="store_true", help="also test the live alerts on 40 past days")
+    ap.add_argument("--fast-move", action="store_true", help="add a fast-move alert (BEL up 4%)")
     a = ap.parse_args()
     print("demo ready, session at", build(Path(a.home), fast=not a.full, extras=a.extras, extra_stocks=a.stocks,
-                                         extra_fno=a.fno, alert_test=a.alert_test))
+                                         extra_fno=a.fno, alert_test=a.alert_test, fast_move=a.fast_move))

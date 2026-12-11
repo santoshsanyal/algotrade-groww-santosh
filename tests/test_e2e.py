@@ -300,9 +300,10 @@ def test_collector_feed_to_breakout_card(collector):
     det = c.detectors["NIFTY"]
     assert det.prev_day_high is not None                        # backfilled from daily candles
     assert not c.store.query("SELECT * FROM candles_1m WHERE symbol='NIFTY'").empty
-    sig = c.store.query("SELECT * FROM signals")
+    sig = c.store.query("SELECT * FROM signals WHERE kind != 'MOVE'")
     assert len(sig) >= 1, "breakout above the opening range should give a card"
     s = sig.iloc[0]
+    assert s["kind"] == "ORB" and s["level"] > 0
     assert s["underlying"] == "NIFTY" and s["action"] == "BUY CE" and s["trading_symbol"].endswith("CE")
     assert s["stop_loss"] < s["entry"] < s["target"]
     cfg = config.load_config()
@@ -360,7 +361,10 @@ def test_restart_mid_session_keeps_the_opening_range(collector, monkeypatch):
     _ticks(c2, at_open(31), path[31:])
     assert [x.start.strftime("%H:%M") for x in c2.builders5["NIFTY"].done][:3] == ["09:15", "09:20", "09:25"]
     sig = c2.store.query("SELECT * FROM signals")
-    assert len(sig) == 1 and sig["action"].iloc[0] == "BUY CE"
+    orb = sig[sig["kind"] == "ORB"]
+    assert len(orb) == 1 and orb["action"].iloc[0] == "BUY CE"
+    moves = sig[sig["kind"] == "MOVE"]
+    assert not moves.duplicated(["action", "level"]).any(), "a fast move must not fire again after a restart"
 
 
 def test_collector_polls_prices_when_feed_is_down(collector, caplog):
@@ -439,3 +443,79 @@ def test_expiry_day_cards_use_the_next_expiry(collector):
     exp, note = c._expiry_for_cards(info, today)
     assert exp == info["next_expiry"] and "next expiry" in note
     assert c._expiry_for_cards(info, today - timedelta(days=1)) == (today, "")
+
+
+def _stock_tick(c, sym, at, price):
+    tok = str(1000 + list(STOCKS).index(sym) + 1)
+    FakeFeed.last.push_ltp("NSE", tok, int(at.timestamp() * 1000), price)
+    c.pump_feed_once()
+    c.drain()
+
+
+def test_fast_move_alert_fires_on_the_live_price(collector):
+    """A stock running away from yesterday's close alerts at once (no candle wait), once per step, from 09:30."""
+    c, g = collector()
+    _stock_tick(c, "RELIANCE", at_open(1), 1300.0)              # first price: loads yesterday's close
+    prev = c.detectors["RELIANCE"].prev_close
+    assert prev and c.detectors["RELIANCE"].move_steps == (3.0, 5.0, 7.0)
+    _stock_tick(c, "RELIANCE", at_open(5), prev * 1.04)         # 09:20: too early, nothing yet
+    assert c.store.query("SELECT * FROM signals WHERE kind='MOVE'").empty
+    _stock_tick(c, "RELIANCE", at_open(15) + timedelta(seconds=20), prev * 1.041)    # 09:30:20: fires the 3% step
+    _stock_tick(c, "RELIANCE", at_open(16), prev * 1.045)       # same step: nothing new
+    _stock_tick(c, "RELIANCE", at_open(17) + timedelta(seconds=7), prev * 1.052)       # 5% step, mid-candle
+    sig = c.store.query("SELECT * FROM signals WHERE kind='MOVE' ORDER BY time")
+    assert list(sig["action"]) == ["BUY CE", "BUY CE"]
+    assert [round(x / prev, 3) for x in sig["level"]] == [1.03, 1.05]
+    assert sig["time"].iloc[1].startswith(at_open(17).strftime("%Y-%m-%dT%H:%M"))   # at the tick, not a candle close
+    assert "Fast move: RELIANCE is up 5.2% today" in sig["reason"].iloc[1]
+    assert (sig["stop_loss"] < sig["entry"]).all() and (sig["entry"] < sig["target"]).all()
+    _stock_tick(c, "RELIANCE", at_open(20), prev * 0.965)       # a fall is its own direction: 3% down -> BUY PE
+    down = c.store.query("SELECT * FROM signals WHERE kind='MOVE' AND action='BUY PE'")
+    assert len(down) == 1 and down["trading_symbol"].iloc[0].endswith("PE")
+
+
+def test_fast_move_not_repeated_after_restart(collector, monkeypatch):
+    from algotrade import live
+    c, g = collector()
+    _stock_tick(c, "SBIN", at_open(1), 800.0)
+    prev = c.detectors["SBIN"].prev_close
+    _stock_tick(c, "SBIN", at_open(16), prev * 1.035)
+    assert len(c.store.query("SELECT * FROM signals WHERE kind='MOVE'")) == 1
+    monkeypatch.setattr(live, "now_ist", lambda: at_open(20))
+    c2 = live.Collector(config.load_config())
+    c2.start_feed()
+    _stock_tick(c2, "SBIN", at_open(20), prev * 1.036)          # still past 3%: already alerted before the restart
+    _stock_tick(c2, "SBIN", at_open(21), prev * 1.037)
+    assert len(c2.store.query("SELECT * FROM signals WHERE kind='MOVE'")) == 1
+    _stock_tick(c2, "SBIN", at_open(22), prev * 1.055)          # the next step still fires
+    assert len(c2.store.query("SELECT * FROM signals WHERE kind='MOVE'")) == 2
+
+
+def test_live_prices_change_from_yesterdays_close(collector, monkeypatch):
+    from algotrade import live
+    c, g = collector()
+    monkeypatch.setattr(live, "now_ist", lambda: at_open(30))
+    _stock_tick(c, "TCS", at_open(1), 3000.0)
+    prev = c.detectors["TCS"].prev_close
+    _stock_tick(c, "TCS", at_open(2), prev * 1.081)
+    rows = {r["symbol"]: r for r in c.live_prices()["rows"]}
+    assert rows["TCS"]["change_pct"] == 8.1 and rows["TCS"]["prev_close"] == prev
+    assert rows["TCS"]["high"] == max(3000.0, prev * 1.081) and rows["TCS"]["low"] == min(3000.0, prev * 1.081)
+    assert rows["TCS"]["open"] == 3000.0 and rows["TCS"]["is_index"] is False
+    # the file the dashboard reads
+    path = config.ROOT / "data" / "live_prices.json"
+    monkeypatch.setattr(c.stop, "wait", lambda t=None: c.stop.set() or True)
+    c.prices_loop()
+    d = json.loads(path.read_text())
+    assert d["session"] == at_open().date().isoformat() and any(r["symbol"] == "TCS" for r in d["rows"])
+
+
+def test_breakout_without_option_prices_is_logged(collector, caplog, monkeypatch):
+    c, g = collector()
+    from algotrade import breakout
+    monkeypatch.setattr(breakout, "pick_strike", lambda *a, **k: None)
+    _stock_tick(c, "INFY", at_open(1), 1500.0)
+    prev = c.detectors["INFY"].prev_close
+    with caplog.at_level("WARNING"):
+        _stock_tick(c, "INFY", at_open(16), prev * 1.04)
+    assert any("BREAKOUT: INFY is up 4.0% today" in m and "no CE prices" in m for m in caplog.messages)

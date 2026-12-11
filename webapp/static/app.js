@@ -474,7 +474,7 @@ function renderCommodities() {
 
 // ---------- track record ----------
 // ---------- track record: live alerts on past data + next-day plan setups ----------
-const LEVEL_NAME = { ORB: "Opening range (9:15–9:30)", PDH: "Yesterday's high", PDL: "Yesterday's low", RANGE: "Tight 1-hour range" };
+const LEVEL_NAME = { ORB: "Opening range (9:15–9:30)", PDH: "Yesterday's high", PDL: "Yesterday's low", RANGE: "Tight 1-hour range", MOVE: "Fast move (% from yesterday's close)" };
 let atChart = null, atTimer = null;
 
 async function loadAlertTest() {
@@ -607,17 +607,49 @@ async function loadLive(force) {
   let L;
   try { L = await api("/api/live"); } catch (e) { if (!S.live) $("#view-live").innerHTML = `<div class="panel empty">Could not load live data: ${esc(e.message)}</div>`; return; }
   const c = (S.status && S.status.collector) || {};
-  const key = JSON.stringify([L, c.running, c.symbols_live, c.symbols, c.feed_ok, c.chain_ok, c.updated ? 1 : 0, Math.floor(Date.now() / 60000)]);
-  if (!force && key === S.liveKey && $("#view-live").childElementCount) return;   // nothing new: keep the page as it is
-  S.liveKey = key; S.live = L;
+  const key = JSON.stringify([L.signals, L.scanner, L.market_open, L.session, L.is_today, L.prices_basis, c.running, c.symbols_live, c.symbols, c.feed_ok, c.chain_ok, c.updated ? 1 : 0, Math.floor(Date.now() / 60000)]);
+  S.live = L;
+  if (!force && key === S.liveKey && $("#px-body")) return renderPrices();   // only prices changed: update just that panel
+  S.liveKey = key;
   renderLive();
+}
+
+// ---------- live prices panel (every watched symbol, refreshed every 2 s) ----------
+function renderPrices() {
+  const L = S.live, body = $("#px-body");
+  if (!L || !body) return;
+  const mode = S.pxMode || "moves", q = (S.pxQ || "").trim().toUpperCase();
+  let rows = (L.prices || []).filter((p) => isNum(p.change_pct));
+  if (q) rows = rows.filter((p) => p.symbol.includes(q));
+  rows = mode === "up" ? rows.filter((p) => p.change_pct > 0).sort((a, b) => b.change_pct - a.change_pct)
+    : mode === "down" ? rows.filter((p) => p.change_pct < 0).sort((a, b) => a.change_pct - b.change_pct)
+    : mode === "all" ? rows.sort((a, b) => b.change_pct - a.change_pct)
+    : rows.sort((a, b) => Math.abs(b.change_pct) - Math.abs(a.change_pct));
+  const total = rows.length, cap = mode === "all" || q ? 400 : 15;
+  rows = rows.slice(0, cap);
+  const big = (p) => Math.abs(p.change_pct) >= (p.is_index ? 1 : 3);
+  const maxAbs = Math.max(1, ...rows.map((p) => Math.abs(p.change_pct)));
+  body.innerHTML = rows.length ? rows.map((p) => `<tr data-sym="${esc(p.symbol)}" class="${p.age_s > 60 ? "muted" : ""}">
+      <td><b>${esc(p.symbol)}</b>${p.is_index ? ` <span class="chip" style="padding:1px 6px;font-size:10px">Index</span>` : ""}${big(p) ? ` <span title="Big move today">⚡</span>` : ""}</td>
+      <td class="n num">${fmt(p.ltp)}</td>
+      <td class="n"><div class="row" style="justify-content:flex-end;gap:8px"><div class="bar" style="width:60px"><i style="width:${Math.min(100, (Math.abs(p.change_pct) / maxAbs) * 100)}%;background:${p.change_pct >= 0 ? "var(--green)" : "var(--red)"}"></i></div><b class="${p.change_pct >= 0 ? "up" : "down"}">${pct(p.change_pct, 2)}</b></div></td>
+      <td class="n muted small">${isNum(p.low) && isNum(p.high) ? `${fmt(p.low)} – ${fmt(p.high)}` : "–"}</td></tr>`).join("")
+    : `<tr><td colspan="4" class="muted">${q ? `No watched symbol matches “${esc(q)}”. Live prices cover the indices and NSE F&amp;O stocks.` : "Prices appear here once the market opens and the collector is running."}</td></tr>`;
+  const note = $("#px-note");
+  if (note) {
+    const basis = L.prices_basis === "prev_close" ? "Change from yesterday's close" : "Change since the first price recorded today";
+    const upd = L.prices_updated ? ` · updated ${timeIST(L.prices_updated)} IST` : "";
+    note.textContent = `${basis}${upd} · showing ${fmt0(rows.length)} of ${fmt0(total)}${L.market_open ? " · refreshes every 2 s" : ""}`;
+  }
 }
 
 function alertHTML(a) {
   const isNew = Date.now() - new Date(a.time).getTime() < 15 * 60000;
   const ce = String(a.action).includes("CE");
+  const kind = a.kind === "MOVE" ? `<span class="chip a" title="Fired on the live price, without waiting for a candle to close">⚡ Fast move</span>`
+    : a.kind ? `<span class="chip" title="Fired when a 5-minute candle closed beyond the level">Breakout · ${esc(LEVEL_NAME[a.kind] || a.kind)}</span>` : "";
   return `<div class="alert ${isNew ? "new" : ""}" data-sym="${esc(a.underlying)}">
-    <div class="row"><span class="chip ${ce ? "g" : "r"}">${esc(a.action)}</span><span class="muted small">${timeIST(a.time)} IST · ${ago(a.time)}</span>${isNew ? `<span class="chip g">NEW</span>` : ""}<span class="grow"></span>
+    <div class="row"><span class="chip ${ce ? "g" : "r"}">${esc(a.action)}</span>${kind}<span class="muted small">${timeIST(a.time)} IST · ${ago(a.time)}</span>${isNew ? `<span class="chip g">NEW</span>` : ""}<span class="grow"></span>
       <button class="btn small" data-copy="${esc(a.trading_symbol)}" title="Copy the option symbol to search it in Groww">⧉ Copy</button></div>
     <div class="big" style="margin:8px 0 4px">${esc(a.trading_symbol)}</div>
     <div class="levels"><div class="lv e"><div class="k">Buy near</div><div class="v num">₹${fmt(a.entry)}</div></div>
@@ -632,31 +664,43 @@ function renderLive() {
   const el = $("#view-live"), L = S.live, st = S.status || {}, c = st.collector || {};
   if (!L) return;
   const sigs = L.signals || [];
-  const prices = (L.prices || []).filter((p) => isNum(p.change_pct)).sort((a, b) => b.change_pct - a.change_pct);
-  const movers = prices.length ? [...prices.slice(0, 6), ...prices.slice(-6).reverse()].filter((p, i, arr) => arr.findIndex((q) => q.symbol === p.symbol) === i) : [];
   const past = L.is_today === false;
   const dayName = L.session ? new Date(L.session + "T12:00:00+05:30").toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", timeZone: "Asia/Kolkata" }) : "";
   const source = !c.running ? `<span class="down">Collector stopped</span> <button class="btn small" id="btn-start">Start</button>` :
     !L.market_open ? `Market closed. Opens 9:15 AM IST on trading days.${past ? ` Showing the last session (${esc(dayName)}).` : ""}` :
     c.updated ? `${c.symbols_live ?? 0} of ${c.symbols ?? "?"} symbols have fresh prices · source: ${c.feed_ok ? "streaming feed" : "polling every 5 s"}${c.chain_ok === false ? " · <span class='down'>option chain blocked by your plan</span>" : ""}` : "Starting…";
   const focusQ = document.activeElement && document.activeElement.id === "scan-q";
+  const focusPx = document.activeElement && document.activeElement.id === "px-q";
+  const pxSeg = (k, label) => `<button data-px="${k}" class="${(S.pxMode || "moves") === k ? "on" : ""}">${label}</button>`;
   const canNotify = "Notification" in window;
   const deskOn = canNotify && Notification.permission === "granted" && pref("alertDesktop");
   el.innerHTML = `<div class="live-grid">
-    <div><div class="panel-title"><h3>🔔 ${past ? "Last session's alerts" : "Breakout alerts today"}</h3><div class="row"><span class="muted small">${sigs.length} alert${sigs.length === 1 ? "" : "s"}${past ? ` · ${esc(dayName)}` : ""}</span>
+    <div><div class="panel-title"><h3>🔔 ${past ? "Last session's alerts" : "Alerts today"}</h3><div class="row"><span class="muted small">${sigs.length} alert${sigs.length === 1 ? "" : "s"}${past ? ` · ${esc(dayName)}` : ""}</span>
       <button class="btn small" id="btn-sound" title="Play a sound when a new alert arrives">${pref("alertSound") ? "🔊 Sound on" : "🔇 Sound off"}</button>
       ${canNotify ? `<button class="btn small" id="btn-desk" title="Show a desktop notification when a new alert arrives, even if this tab is in the background">${deskOn ? "🖥 Desktop alerts on" : "🖥 Desktop alerts off"}</button>` : ""}</div></div>
-      ${sigs.length ? sigs.map(alertHTML).join("") : `<div class="panel empty"><div class="big">🔕</div>${L.market_open ? "No breakout yet today. Alerts appear here automatically between 9:30 AM and 2:45 PM, with the exact option, premium, stop-loss and target." :
+      ${sigs.length ? sigs.map(alertHTML).join("") : `<div class="panel empty"><div class="big">🔕</div>${L.market_open ? "No alert yet today. Alerts appear here automatically between 9:30 AM and 2:45 PM, with the exact option, premium, stop-loss and target. Watch the live prices on the right meanwhile." :
         past ? `No breakout alerts in the last session (${esc(dayName)}). Alerts appear here on trading days between 9:30 AM and 2:45 PM.` :
         "The market is closed. Alerts appear here on trading days between 9:30 AM and 2:45 PM."}<div style="margin-top:12px"><button class="btn" data-goto="plan">See tomorrow's plan →</button></div></div>`}
-      <div class="panel small muted" style="margin-top:10px">How alerts work: when an index or F&O stock closes a 5-minute candle beyond its opening range (9:15–9:30), yesterday's high/low, or a tight 1-hour range,
-        you get the CE (up) or PE (down) to buy, with a premium stop-loss and a 2× target. Place the order yourself in Groww.</div></div>
+      <div class="panel small muted" style="margin-top:10px">How alerts work: <b>⚡ Fast move</b> fires the moment an F&O stock is 3%, 5% or 7% away from yesterday's close (an index 1% or 2%), straight from the live price.
+        <b>Breakout</b> fires when a 5-minute candle closes beyond the opening range (9:15–9:30), yesterday's high/low, or a tight 1-hour range.
+        Both give the CE (up) or PE (down) to buy, with a premium stop-loss and a 2× target. Place the order yourself in Groww.</div></div>
     <div><div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>Status</h3></div><div>${source}</div></div>
-      ${movers.length ? `<div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>${past ? "Movers · last session" : "Today's movers"}</h3><span class="muted small">from live prices</span></div>
-        ${movers.map((p) => `<span class="tick" data-sym="${esc(p.symbol)}"><b>${esc(p.symbol)}</b><span class="num">${fmt(p.close)}</span><span class="${p.change_pct >= 0 ? "up" : "down"} small">${pct(p.change_pct, 2)}</span></span>`).join("")}</div>` : ""}
+      <div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>⚡ ${past ? "Prices · last session" : "Live prices"}</h3>
+          <div class="row"><div class="seg" id="px-mode">${pxSeg("moves", "Biggest moves")}${pxSeg("up", "Gainers")}${pxSeg("down", "Losers")}${pxSeg("all", "All")}</div>
+          <input type="search" id="px-q" placeholder="Find a symbol…" style="min-width:130px" value="${esc(S.pxQ || "")}"></div></div>
+        <div class="muted small" id="px-note" style="margin-bottom:8px"></div>
+        <div class="table-wrap" style="max-height:430px"><table><thead><tr><th>Symbol</th><th class="n">Price</th><th class="n">Change</th><th class="n">Day low – high</th></tr></thead><tbody id="px-body"></tbody></table></div></div>
       <div class="panel"><div class="panel-title"><h3>Option-chain scanner</h3><input type="search" id="scan-q" placeholder="Filter…" style="min-width:140px" value="${esc(S.scanQ)}"></div>
         ${(L.scanner || []).length ? `<div class="table-wrap" style="max-height:520px"><table><thead><tr><th>Symbol</th><th>Spot</th><th>PCR</th><th>Max pain</th><th>Put OI wall</th><th>Call OI wall</th><th>Updated</th></tr></thead>
           <tbody id="scan-body">${scannerRows(L.scanner, S.scanQ)}</tbody></table></div>` : `<div class="empty">Option data appears here during market hours.</div>`}</div></div></div>`;
+  renderPrices();
+  const pq = $("#px-q");
+  if (pq) {
+    pq.oninput = (e) => { S.pxQ = e.target.value; renderPrices(); };
+    if (focusPx) { pq.focus(); pq.setSelectionRange(pq.value.length, pq.value.length); }
+  }
+  const pm = $("#px-mode");
+  if (pm) pm.onclick = (e) => { const b = e.target.closest("[data-px]"); if (!b) return; S.pxMode = b.dataset.px; pm.querySelectorAll("button").forEach((x) => x.classList.toggle("on", x === b)); renderPrices(); };
   const sq = $("#scan-q");
   if (sq) {
     sq.oninput = (e) => { S.scanQ = e.target.value; const b = $("#scan-body"); if (b) b.innerHTML = scannerRows(L.scanner, S.scanQ); };
@@ -696,8 +740,10 @@ async function openSymbol(sym) {
   const bull = f ? f.score >= 0 : s ? String(s.action).replace("Watch: ", "").startsWith("BUY") : cm ? cm.score >= 0 : (a.score || 0) >= 0;
   const last = d.daily.length ? d.daily[d.daily.length - 1] : null, prev = d.daily.length > 1 ? d.daily[d.daily.length - 2] : null;
   const chg = last && prev ? (last.close / prev.close - 1) * 100 : null;
+  const lp = S.live && S.live.is_today && S.live.prices_basis === "prev_close" ? (S.live.prices || []).find((p) => p.symbol === sym && isNum(p.change_pct)) : null;
   $("#drawer-title").innerHTML = `<div class="row"><span class="sym">${esc(sym)}</span>${gradeBadge(main.grade || a.grade)}
-    ${last ? `<span class="num" style="font-size:16px">${fmt(last.close)}</span><span class="${chg >= 0 ? "up" : "down"}">${pct(chg, 2)}</span>` : ""}
+    ${lp ? `<span class="num" style="font-size:16px">${fmt(lp.ltp)}</span><span class="${lp.change_pct >= 0 ? "up" : "down"}">${pct(lp.change_pct, 2)}</span><span class="chip g" style="padding:1px 6px;font-size:10px">LIVE</span>`
+      : last ? `<span class="num" style="font-size:16px">${fmt(last.close)}</span><span class="${chg >= 0 ? "up" : "down"}">${pct(chg, 2)}</span>` : ""}
     ${s && s.type ? `<span class="chip ${s.type === "ETF" ? "p" : ""}">${esc(s.sme ? "SME stock" : s.type)}</span>` : ""}${f ? `<span class="chip b">F&O</span>` : ""}
     ${s && s.low_liquidity ? `<span class="chip a">💧 Thinly traded</span>` : ""}${s && s.penny ? `<span class="chip a">Penny</span>` : ""}${s && s.t2t ? `<span class="chip a">T2T · delivery only</span>` : ""}</div>`;
   const reasonsText = (f && f.reasons) || (s && s.reasons) || (cm && cm.reasons) || a.reasons;
@@ -992,6 +1038,7 @@ $("#intro-close").onclick = () => { localStorage.setItem("introSeen", "1"); $("#
   await pollStatus();
   const want = location.hash.slice(1);
   switchTab(["live", "plan", "commodities", "track", "logs", "health"].includes(want) ? want : S.status && S.status.market_open ? "live" : "plan");
-  setInterval(pollStatus, 5000);
-  setInterval(() => { if (document.hidden) return; if (S.tab === "live") loadLive(); if (S.tab === "logs") loadLogs(); }, 5000);
+  setInterval(pollStatus, 3000);
+  setInterval(() => { if (!document.hidden && S.tab === "live") loadLive(); }, 2000);
+  setInterval(() => { if (!document.hidden && S.tab === "logs") loadLogs(); }, 5000);
 })();

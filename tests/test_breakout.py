@@ -171,3 +171,70 @@ def test_fast_check_matches_the_original_exactly():
                             (y.level, y.close, y.atr, y.stop_underlying), rel=1e-9)
                     n += len(a)
     assert n > 15
+
+
+# ---- fast moves ----------------------------------------------------------------------------------
+def _at(hhmm, day="2026-12-10"):
+    return pd.Timestamp(f"{day} {hhmm}", tz=IST).to_pydatetime()
+
+
+def test_fast_move_steps_once_each_from_0930():
+    det = BreakoutDetector("SWIGGY", prev_close=180.0, move_steps=(3.0, 5.0, 7.0))
+    assert det.new_move_step(_at("09:20"), 195.0) is None            # before 09:30: never
+    assert det.new_move_step(_at("09:30"), 194.4) == ("UP", 7.0)     # a gap already past 7%: one alert, the top step
+    assert det.new_move_step(_at("09:31"), 196.0) is None            # no step left above 7%
+    assert det.new_move_step(_at("10:00"), 174.0) == ("DOWN", 3.0)   # a fall is tracked on its own
+    assert det.new_move_step(_at("14:46"), 160.0) is None            # after 14:45: never
+    assert det.new_move_step(_at("09:35", "2026-12-11"), 186.0) == ("UP", 3.0)   # a new day starts afresh
+
+
+def test_fast_move_needs_previous_close_and_steps():
+    assert BreakoutDetector("X", move_steps=(3.0,)).new_move_step(_at("10:00"), 100.0) is None
+    assert BreakoutDetector("X", prev_close=90.0).new_move_step(_at("10:00"), 100.0) is None
+
+
+def test_fast_move_card_and_stop():
+    det = BreakoutDetector("NIFTY", prev_close=24000.0, move_steps=(1.0, 2.0))
+    df = bars([24100 + 30 * i for i in range(12)])
+    t = _at("10:12")
+    hit = det.new_move_step(t, 24300.0)
+    assert hit == ("UP", 1.0)
+    b = det.move_breakout(t, 24300.0, *hit, df["high"].to_numpy(), df["low"].to_numpy(), df["close"].to_numpy())
+    assert b.kind == "MOVE" and b.direction == "UP" and round(b.pct, 2) == 1.25 and b.ref == 24000.0
+    assert b.level == 24000.0 * 1.01
+    assert b.close - 2 * b.atr - 1e-9 <= b.stop_underlying <= b.close - 0.5 * b.atr + 1e-9   # 0.5 to 2 ATRs away
+    card = make_card(b, chain(24300.0), 75, load_config())
+    assert card.kind == "MOVE" and card.action == "BUY CE" and card.level == round(24240.0, 2)
+    assert card.stop_loss < card.entry < card.target
+    assert card.reason.startswith("Fast move: NIFTY is up 1.2% today")
+
+
+def test_fast_move_down_stop_above_price():
+    det = BreakoutDetector("TCS", prev_close=3000.0, move_steps=(3.0,))
+    df = bars([2950 - 10 * i for i in range(10)], spread=6.0)
+    t = _at("11:00")
+    hit = det.new_move_step(t, 2900.0)
+    b = det.move_breakout(t, 2900.0, *hit, df["high"].to_numpy(), df["low"].to_numpy(), df["close"].to_numpy())
+    assert hit == ("DOWN", 3.0) and b.stop_underlying > 2900.0
+    assert make_card(b, chain(2900.0), 175, load_config()).action == "BUY PE"
+
+
+def test_remember_stops_repeats_after_restart():
+    det = BreakoutDetector("SBIN", prev_close=800.0, move_steps=(3.0, 5.0))
+    det.remember(_at("10:00").date(), "MOVE", "UP", 824.0)            # the 3% alert given before the restart
+    assert det.new_move_step(_at("10:05"), 826.0) is None
+    assert det.new_move_step(_at("10:06"), 841.0) == ("UP", 5.0)
+    det.remember(_at("10:00").date(), "ORB", "UP", 805.0)
+    assert det._fired[(_at("10:00").date(), "ORB", "UP")] is True
+
+
+def test_check_move_arrays_on_closed_candles():
+    det = BreakoutDetector("RELIANCE", prev_close=1000.0, move_steps=(3.0,))
+    df = bars([1000 + 3 * i for i in range(20)])                     # +3% reached at the 11th candle's close
+    times = pd.DatetimeIndex(df["time"])
+    h, lo, c = (df[k].to_numpy(float) for k in ("high", "low", "close"))
+    out = []
+    for i in range(1, len(df) + 1):
+        out += det.check_move_arrays(times[:i], h[:i], lo[:i], c[:i])
+    assert len(out) == 1 and out[0].kind == "MOVE" and out[0].close >= 1030.0
+    assert out[0].time == times[10].to_pydatetime()                  # stamped with that candle (like breakouts)

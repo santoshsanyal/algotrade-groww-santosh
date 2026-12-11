@@ -20,7 +20,7 @@ CREATE TABLE IF NOT EXISTS chain_rows (ts TEXT, underlying TEXT, expiry TEXT, st
 CREATE INDEX IF NOT EXISTS ix_cr ON chain_rows(underlying, ts);
 CREATE TABLE IF NOT EXISTS signals (time TEXT, underlying TEXT, action TEXT, trading_symbol TEXT, strike REAL,
   entry REAL, stop_loss REAL, target REAL, exit_by TEXT, lots INT, lot_size INT, risk_rupees REAL, reason TEXT,
-  status TEXT);
+  status TEXT, kind TEXT, level REAL);
 CREATE TABLE IF NOT EXISTS plan_meta (plan_date TEXT PRIMARY KEY, built_at TEXT);
 CREATE TABLE IF NOT EXISTS daily_candles (symbol TEXT, date TEXT, open REAL, high REAL, low REAL, close REAL,
   volume REAL, PRIMARY KEY(symbol, date));
@@ -49,6 +49,14 @@ class Store:
             pass   # e.g. a network drive without WAL support: the default mode still works
         self.conn.execute("PRAGMA busy_timeout=30000")
         self.conn.executescript(SCHEMA)
+        cols = {r[1] for r in self.conn.execute("PRAGMA table_info(signals)")}
+        for col, typ in (("kind", "TEXT"), ("level", "REAL")):    # databases made before fast-move alerts
+            if col not in cols:
+                try:
+                    self.conn.execute(f"ALTER TABLE signals ADD COLUMN {col} {typ}")
+                    self.conn.commit()
+                except sqlite3.OperationalError:
+                    pass                            # another process added it first
 
     def tick(self, ts: str, symbol: str, price: float) -> None:
         with self.lock:
@@ -81,9 +89,10 @@ class Store:
 
     def signal(self, card: dict) -> None:
         cols = ["time", "underlying", "action", "trading_symbol", "strike", "entry", "stop_loss", "target",
-                "exit_by", "lots", "lot_size", "risk_rupees", "reason", "status"]
+                "exit_by", "lots", "lot_size", "risk_rupees", "reason", "status", "kind", "level"]
         with self.lock:
-            self.conn.execute(f"INSERT INTO signals VALUES ({','.join('?' * len(cols))})", [card[c] for c in cols])
+            self.conn.execute(f"INSERT INTO signals ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
+                              [card.get(c) for c in cols])
             self.conn.commit()
 
     # ---- daily candle cache -------------------------------------------------

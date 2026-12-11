@@ -363,6 +363,17 @@ def _session_day(s: Store, today: date, market_open: bool) -> date:
         return today
 
 
+def _live_prices_file(day: date) -> dict | None:
+    """data/live_prices.json from the collector (rewritten every 2 s), if it is for the session being shown."""
+    try:
+        d = json.loads((data_dir() / "live_prices.json").read_text())
+    except (OSError, ValueError):
+        return None
+    if not isinstance(d, dict) or d.get("session") != day.isoformat() or not isinstance(d.get("rows"), list):
+        return None
+    return d
+
+
 @app.get("/api/live")
 def live():
     s = store()
@@ -373,6 +384,11 @@ def live():
     sig = s.query("SELECT * FROM signals WHERE time >= ? AND time < ? ORDER BY time DESC", (lo, hi))
     latest = s.query("SELECT * FROM chain_summary WHERE rowid IN "
                      "(SELECT MAX(rowid) FROM chain_summary WHERE ts >= ? AND ts < ? GROUP BY underlying)", (lo, hi))
+    live_px = _live_prices_file(day)
+    if live_px is not None:          # the collector's real-time prices, change measured from yesterday's close
+        return {"market_open": open_, "session": lo, "is_today": day == now.date(), "signals": records(sig),
+                "scanner": records(latest), "prices": clean(live_px["rows"]), "prices_basis": "prev_close",
+                "prices_updated": live_px.get("updated")}
     px = s.query("SELECT l.symbol, l.close, l.start, f.open FROM "
                  "(SELECT c.symbol, c.close, c.start FROM candles_1m c JOIN (SELECT symbol, MAX(start) AS s FROM candles_1m "
                  "  WHERE start >= ? AND start < ? GROUP BY symbol) m ON c.symbol = m.symbol AND c.start = m.s) l JOIN "
@@ -381,8 +397,9 @@ def live():
                  "ON l.symbol = f.symbol", (lo, hi, lo, hi))
     if not px.empty:
         px["change_pct"] = (px["close"] / px["open"] - 1) * 100
+        px = px.rename(columns={"close": "ltp"})
     return {"market_open": open_, "session": lo, "is_today": day == now.date(), "signals": records(sig),
-            "scanner": records(latest), "prices": records(px)}
+            "scanner": records(latest), "prices": records(px), "prices_basis": "open", "prices_updated": None}
 
 
 # ---- logs --------------------------------------------------------------------------------------

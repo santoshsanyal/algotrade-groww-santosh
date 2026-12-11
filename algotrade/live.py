@@ -3,6 +3,10 @@
 - Streams index values and F&O stock prices through GrowwFeed, and polls the REST API for any symbol the feed
   hasn't updated recently, so prices keep flowing even if the feed is quiet. Builds 1-minute and 5-minute
   candles and turns breakouts into BUY CE / BUY PE cards (guidance only).
+- Checks every price as it arrives for fast moves (a set % away from yesterday's close) and alerts at once,
+  without waiting for a candle to close.
+- Writes every watched symbol's latest price and change from yesterday's close to data/live_prices.json every
+  2 seconds, for the dashboard's live prices panel.
 - Refreshes option chains for the whole F&O universe round-robin, within its own share of the rate limit, so
   prices and alerts always have room.
 - Builds the next-day plan after the close.
@@ -26,20 +30,21 @@ import pandas as pd
 
 from .access import ForbiddenGate
 from .auth import get_client
-from .breakout import BreakoutDetector, make_card
+from .breakout import BreakoutDetector, make_card, move_steps
 from .candles import Candle, CandleBuilder, ts_from_millis
 from .config import ROOT, load_config
 from .instruments import fno_universe
 from .optionchain import chain_to_frame, summary, window
 from .ratelimit import RateLimiter
 from .storage import Store
-from .timeutil import IST, is_market_open, is_trading_day, now_ist, parse_hhmm
+from .timeutil import IST, is_market_open, is_trading_day, now_ist, parse_hhmm, prev_trading_day
 
 log = logging.getLogger("algotrade.live")
 FEED_LIMIT = 1000
 RESTART_AT = dtime(6, 5)       # daily fresh start (Groww tokens expire at 06:00 IST)
 ROWS_EVERY_S = 900             # full option-chain rows stored at most every 15 min per underlying (summary every poll)
-STALE_AFTER_S = 15.0           # poll a symbol's price when the feed hasn't updated it for this long
+STALE_AFTER_S = 6.0            # poll a symbol's price when the feed hasn't updated it for this long
+PRICES_EVERY_S = 2.0           # data/live_prices.json refresh
 LOG_ROTATE_BYTES = 5_000_000
 
 
@@ -102,6 +107,8 @@ class Collector:
         self.stop = threading.Event()
         self.gate = ForbiddenGate()
         self.last_tick: dict[str, float] = {}     # symbol -> time.time() of its last price (feed or polling)
+        self.last_price: dict[str, float] = {}    # symbol -> latest price
+        self.move_steps = {False: move_steps(cfg, False), True: move_steps(cfg, True)}
         self.last_ts: dict[str, object] = {}      # symbol -> feed timestamp already processed (skips repeats)
         self.feed_last = 0.0                      # time.time() of the last price that came from the feed
         self.feed_started = False
@@ -135,7 +142,7 @@ class Collector:
             return
         if not price > 0:
             return
-        closed = closed5 = None
+        closed = closed5 = move = None
         backfill = False
         with self.lock:
             if ts_ms:
@@ -152,6 +159,7 @@ class Collector:
             self.ticks += 1
             self.tick_symbols.add(symbol)
             self.last_tick[symbol] = t
+            self.last_price[symbol] = price
             if from_feed:
                 self.feed_last = t
             o, c = self._session_bounds(ts.date())
@@ -162,8 +170,11 @@ class Collector:
             if symbol not in self.backfill_queued:
                 self.backfill_queued.add(symbol)
                 backfill = True
+            move = self._fast_move(symbol, ts, price)
         if backfill:
             self.jobs.put(("backfill", symbol))
+        if move:
+            self.jobs.put(("move", symbol, move))
         if closed:
             try:
                 self.store.candle(symbol, closed)
@@ -196,6 +207,21 @@ class Collector:
                         self._on_price(sym, d.get("tsInMillis"), price, from_feed)
                         n += 1
         return n
+
+    def _fast_move(self, symbol: str, ts: datetime, price: float):
+        """A fast-move alert if this price has just reached a new step from yesterday's close (call with the lock
+        held). The previous close comes from the symbol's backfill, so nothing fires before that has run."""
+        det = self.detectors.get(symbol)
+        if det is None:
+            return None
+        hit = det.new_move_step(ts.astimezone(IST), price)
+        if not hit:
+            return None
+        b5 = self.builders5.get(symbol)
+        bars = (list(b5.done) + ([b5.current] if b5 and b5.current else [])) if b5 else []
+        day = [c for c in bars if c.start.astimezone(IST).date() == ts.astimezone(IST).date()]
+        hi, lo, cl = ([getattr(c, k) for c in day] for k in ("high", "low", "close"))
+        return det.move_breakout(ts.astimezone(IST), price, hit[0], hit[1], hi, lo, cl)
 
     def feed_instruments(self) -> tuple[list[dict], list[dict]]:
         idx = self.universe[self.universe["is_index"]]
@@ -363,17 +389,26 @@ class Collector:
         stores 1-minute candles), and asks Groww only for what is missing."""
         with self.lock:
             det = self.detectors.setdefault(symbol, BreakoutDetector(symbol))
+            det.move_steps = self.move_steps[bool(self.info.get(symbol, {}).get("is_index"))]
         now = now_ist()
         today = now.date()
         try:
             daily = self.store.load_daily(symbol)
             prev = daily[daily["time"].dt.date < today] if not daily.empty else daily
-            if (prev.empty or (today - prev["time"].iloc[-1].date()).days > 7) and self.gate.ok("historical"):
+            # yesterday's close must really be the previous session's (the % change and fast moves use it)
+            if (prev.empty or prev["time"].iloc[-1].date() < prev_trading_day(today, self.cfg)) and self.gate.ok("historical"):
                 d = self._hist(symbol, now - timedelta(days=10), now, "1day")
                 prev = d[d["time"].dt.date < today] if not d.empty else d
+            given = self.store.query("SELECT action, kind, level FROM signals WHERE underlying=? AND time >= ? "
+                                     "AND time < ?", (symbol, today.isoformat(), (today + timedelta(days=1)).isoformat()))
             if not prev.empty:
                 with self.lock:
                     det.prev_day_high, det.prev_day_low = float(prev["high"].iloc[-1]), float(prev["low"].iloc[-1])
+                    det.prev_close = float(prev["close"].iloc[-1])
+                    for g in given.itertuples(index=False):      # alerts given before a restart don't fire again
+                        if g.kind:
+                            det.remember(today, g.kind, "UP" if str(g.action).endswith("CE") else "DOWN",
+                                         None if pd.isna(g.level) else float(g.level))
         except Exception as e:
             if not self.gate.hit("historical", e):
                 log.warning("Previous-day levels for %s unavailable: %s", symbol, e)
@@ -415,12 +450,21 @@ class Collector:
             return
         candles = pd.DataFrame([c.__dict__ for c in done]).rename(columns={"start": "time"})
         found = det.check(candles)
-        if not found:
-            return
+        if found:
+            self._cards(symbol, found)
+
+    @staticmethod
+    def _describe(b) -> str:
+        if b.kind == "MOVE":
+            return f"{b.underlying} is {'up' if b.direction == 'UP' else 'down'} {abs(b.pct or 0):.1f}% today (now {b.close:.2f})"
+        return (f"{b.underlying} broke {'above' if b.direction == 'UP' else 'below'} the {b.kind} level {b.level:.2f} "
+                f"(now {b.close:.2f})")
+
+    def _cards(self, symbol: str, found: list) -> None:
+        """Turn breakouts / fast moves into BUY CE / BUY PE cards (needs the option chain for the premium)."""
         if not self.gate.ok("option chain"):
-            for b in found:   # still tell the user about the breakout itself
-                log.warning("BREAKOUT: %s broke %s the %s level %.2f (now %.2f). Option details unavailable: no option-chain access.",
-                            b.underlying, "above" if b.direction == "UP" else "below", b.kind, b.level, b.close)
+            for b in found:   # still tell the user about the move itself
+                log.warning("BREAKOUT: %s. Option details unavailable: no option-chain access.", self._describe(b))
             return
         for b in found:
             try:
@@ -431,6 +475,10 @@ class Collector:
                                                    expiry_date=exp.isoformat())
                 spot, chain = chain_to_frame(resp)
                 card = make_card(b, chain, int(info["lot_size"]), self.cfg)
+                if card is None:
+                    log.warning("BREAKOUT: %s, but Groww's option chain has no %s prices for %s right now, so no card. "
+                                "Check the option in the Groww app.", self._describe(b),
+                                "CE" if b.direction == "UP" else "PE", exp)
                 if card:
                     card.reason += note
                     self.store.signal(card.as_dict())
@@ -442,10 +490,15 @@ class Collector:
                 if not self.gate.hit("option chain", e):
                     log.warning("breakout card %s failed: %s", symbol, e)
 
-    def run_job(self, job: tuple[str, str]) -> None:
-        kind, symbol = job
+    def run_job(self, job: tuple) -> None:
+        kind, symbol = job[0], job[1]
         try:
-            (self._backfill if kind == "backfill" else self._check_breakout)(symbol)
+            if kind == "backfill":
+                self._backfill(symbol)
+            elif kind == "move":
+                self._cards(symbol, [job[2]])
+            else:
+                self._check_breakout(symbol)
         except Exception as e:
             log.warning("%s %s failed: %s: %s", kind, symbol, type(e).__name__, e)
 
@@ -510,6 +563,43 @@ class Collector:
             except Exception as e:
                 log.debug("state file: %s", e)
             self.stop.wait(10)
+
+    def live_prices(self) -> dict:
+        """Every watched symbol's latest price, the change from yesterday's close, and today's open/high/low."""
+        now = time.time()
+        today = now_ist().date()
+        rows = []
+        with self.lock:
+            for sym, px in self.last_price.items():
+                det = self.detectors.get(sym)
+                prev = det.prev_close if det else None
+                b5 = self.builders5.get(sym)
+                bars = [c for c in ((list(b5.done) + ([b5.current] if b5.current else [])) if b5 else [])
+                        if c.start.astimezone(IST).date() == today]
+                info = self.info.get(sym, {})
+                rows.append({"symbol": sym, "ltp": round(px, 2), "prev_close": prev,
+                             "change_pct": round((px / prev - 1) * 100, 2) if prev else None,
+                             "open": bars[0].open if bars else None,
+                             "high": max(c.high for c in bars) if bars else None,
+                             "low": min(c.low for c in bars) if bars else None,
+                             "is_index": bool(info.get("is_index")), "age_s": round(now - self.last_tick.get(sym, now), 1)})
+        return {"updated": now_ist().isoformat(), "session": today.isoformat(), "rows": rows}
+
+    def prices_loop(self) -> None:
+        """Every 2 s write data/live_prices.json for the dashboard's live prices panel."""
+        import json
+
+        path = ROOT / "data" / "live_prices.json"
+        while not self.stop.is_set():
+            try:
+                if self.last_price:
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    tmp = path.with_suffix(".tmp")
+                    tmp.write_text(json.dumps(self.live_prices()))
+                    os.replace(tmp, path)
+            except Exception as e:
+                log.debug("live prices file: %s", e)
+            self.stop.wait(PRICES_EVERY_S)
 
     def plan_loop(self) -> None:
         """Independent of prices and option chains: builds tomorrow's plan once after the close."""
@@ -631,8 +721,8 @@ class Collector:
             self.building = False
 
     def run(self) -> None:
-        for target in (self.heartbeat, self.plan_loop, self.price_poll_loop, self.state_loop, self.worker,
-                       self.restart_loop):
+        for target in (self.heartbeat, self.plan_loop, self.price_poll_loop, self.state_loop, self.prices_loop,
+                       self.worker, self.restart_loop):
             threading.Thread(target=target, daemon=True).start()
         self.start_feed()
         self.chain_loop()

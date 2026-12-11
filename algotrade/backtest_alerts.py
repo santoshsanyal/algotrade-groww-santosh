@@ -29,7 +29,7 @@ from datetime import time as dtime
 
 import pandas as pd
 
-from .breakout import BreakoutDetector
+from .breakout import BreakoutDetector, move_steps
 from .candles import historical_to_frame
 from .timeutil import IST, is_trading_day, now_ist, parse_hhmm, prev_trading_day
 
@@ -175,17 +175,22 @@ def simulate_underlying(day: pd.DataFrame, t_alert: pd.Timestamp, up: bool, clos
 
 
 # ---- replay -----------------------------------------------------------------------------------------------
-def replay_day(sym: str, day: pd.DataFrame, prev_high: float | None, prev_low: float | None):
-    """Feed one day's closed 5-minute candles to a fresh detector, one at a time, exactly like the collector."""
+def replay_day(sym: str, day: pd.DataFrame, prev_high: float | None, prev_low: float | None,
+               prev_close: float | None = None, steps: tuple = ()):
+    """Feed one day's closed 5-minute candles to a fresh detector, one at a time, like the collector. Fast moves
+    are checked on each candle's close (live they fire on the first price past the step, so a little sooner)."""
     from .breakout import ist_times
 
-    det = BreakoutDetector(sym, prev_day_high=prev_high, prev_day_low=prev_low)
+    det = BreakoutDetector(sym, prev_day_high=prev_high, prev_day_low=prev_low, prev_close=prev_close,
+                           move_steps=steps)
     out = []
     day = day.reset_index(drop=True)
     times = pd.DatetimeIndex(ist_times(day["time"]))
     h, lo, c = (day[k].to_numpy(float) for k in ("high", "low", "close"))
-    for i in range(3, len(day) + 1):
-        out.extend(det.check_arrays(times[:i], h[:i], lo[:i], c[:i]))
+    for i in range(1, len(day) + 1):
+        if i >= 3:
+            out.extend(det.check_arrays(times[:i], h[:i], lo[:i], c[:i]))
+        out.extend(det.check_move_arrays(times[:i], h[:i], lo[:i], c[:i]))
     return out
 
 
@@ -289,7 +294,8 @@ def run(groww=None, store=None, cfg=None, limiter=None, days: int | None = None,
             _status(root, "running", f"Testing {sym} ({n} of {total}) on {len(test_days)} past trading days ...", n - 1, total)
             try:
                 trades += _test_symbol(api, sym, ex, r.groww_symbol or f"{ex}-{sym}", int(r.lot_size or 1),
-                                       start, end, test_days, exit_by, st, skipped)
+                                       start, end, test_days, exit_by, st, skipped,
+                                       move_steps(cfg, bool(getattr(r, "is_index", False))))
             except Exception as e:
                 if is_forbidden(e):
                     raise RuntimeError("Groww refused historical data. " + PLAN_HELP) from e
@@ -314,7 +320,7 @@ def run(groww=None, store=None, cfg=None, limiter=None, days: int | None = None,
         raise
 
 
-def _test_symbol(api, sym, ex, gsym, lot, start, end, test_days, exit_by, st, skipped) -> list[dict]:
+def _test_symbol(api, sym, ex, gsym, lot, start, end, test_days, exit_by, st, skipped, steps=()) -> list[dict]:
     under = candles_5m(api, ex, "CASH", gsym, start, end)
     if under.empty:
         skipped[sym] = "no past 5-minute candles from Groww"
@@ -363,7 +369,8 @@ def _test_symbol(api, sym, ex, gsym, lot, start, end, test_days, exit_by, st, sk
             continue
         prev = by_day[days_sorted[i - 1]]
         day = by_day[d]                          # (a late first candle: the detector itself skips the opening range)
-        for b in replay_day(sym, day, float(prev["high"].max()), float(prev["low"].min())):
+        for b in replay_day(sym, day, float(prev["high"].max()), float(prev["low"].min()),
+                            float(prev["close"].iloc[-1]), steps):
             out.append(_price_alert(b, sym, d, day, lot, exit_by, st, expiries, contracts, option_day))
     return out
 

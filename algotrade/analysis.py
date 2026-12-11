@@ -125,19 +125,23 @@ def candle_patterns(df: pd.DataFrame) -> list[str]:
     if len(df) < 8:
         return []
     o, h, l, c = (df[k].astype(float).to_numpy() for k in ("open", "high", "low", "close"))
+    # patterns built on the open need the real one, not clean_ohlc's estimate (Groww often leaves it blank)
+    est = df["open_est"].fillna(False).astype(bool).to_numpy() if "open_est" in df else [False] * len(df)
     pats = []
     body, rng = abs(c[-1] - o[-1]), max(h[-1] - l[-1], 1e-9)
     upper, lower = h[-1] - max(o[-1], c[-1]), min(o[-1], c[-1]) - l[-1]
-    if c[-1] > o[-1] and c[-2] < o[-2] and c[-1] >= o[-2] and o[-1] <= c[-2]:
-        pats.append("bullish engulfing")
-    if c[-1] < o[-1] and c[-2] > o[-2] and c[-1] <= o[-2] and o[-1] >= c[-2]:
-        pats.append("bearish engulfing")
-    if lower >= 2 * body and upper <= body and body / rng < 0.4:
-        pats.append("hammer")
-    if upper >= 2 * body and lower <= body and body / rng < 0.4:
-        pats.append("shooting star")
-    if body / rng < 0.1:
-        pats.append("doji")
+    if not (est[-1] or est[-2]):
+        if c[-1] > o[-1] and c[-2] < o[-2] and c[-1] >= o[-2] and o[-1] <= c[-2]:
+            pats.append("bullish engulfing")
+        if c[-1] < o[-1] and c[-2] > o[-2] and c[-1] <= o[-2] and o[-1] >= c[-2]:
+            pats.append("bearish engulfing")
+    if not est[-1]:
+        if lower >= 2 * body and upper <= body and body / rng < 0.4:
+            pats.append("hammer")
+        if upper >= 2 * body and lower <= body and body / rng < 0.4:
+            pats.append("shooting star")
+        if body / rng < 0.1:
+            pats.append("doji")
     if h[-1] <= h[-2] and l[-1] >= l[-2]:
         pats.append("inside day")
     if (h[-7:] - l[-7:]).argmin() == 6:

@@ -397,3 +397,67 @@ class FakeFeed:
 
     def consume(self):
         return None
+
+
+class GrowwLike(MockGroww):
+    """MockGroww with the daily-candle quirks seen on a real account (Dec 2026):
+
+    - get_historical_candles ("1day") leaves the open blank (null) on every past candle; only the current session's
+      candle has one. For indices the "open" is just the previous day's close. Timestamps are "YYYY-MM-DDT00:00:00".
+    - get_historical_candle_data (the older endpoint, interval 1440) sends real opens, as 6-field candles stamped
+      with epoch seconds at 00:00 IST, so a start time after midnight leaves out that first day.
+
+    legacy: "ok" | "removed" (every older-endpoint call fails) | "no_index" (it doesn't know indices)."""
+
+    def __init__(self, *a, legacy: str = "ok", **kw):
+        super().__init__(*a, **kw)
+        self.legacy = legacy
+        self.calls["legacy"] = 0
+        self.legacy_windows: list = []     # (trading_symbol, start, end) of every older-endpoint call
+
+    def _session_open(self, key) -> pd.Timestamp:
+        return self.series[key]["time"].iloc[-1].normalize()
+
+    def get_historical_candles(self, exchange, segment, groww_symbol, start_time, end_time, candle_interval,
+                               timeout=None):
+        resp = super().get_historical_candles(exchange, segment, groww_symbol, start_time, end_time, candle_interval,
+                                              timeout)
+        if candle_interval != "1day":
+            return resp
+        parts = groww_symbol.split("-")
+        key = "MCX:" + parts[1] if exchange == "MCX" else parts[1]
+        is_index = key in INDICES or key == "INDIAVIX"
+        latest = self._session_open(key)
+        out, prev_close = [], None
+        for c in resp.get("candles") or []:
+            c = list(c)
+            day = pd.Timestamp(c[0], unit="s", tz="UTC").tz_convert(IST).normalize() if isinstance(c[0], (int, float)) \
+                else pd.Timestamp(c[0]).normalize()
+            if is_index:
+                c[1] = prev_close if prev_close is not None else c[1]
+            elif day.tz_localize(None) != latest.tz_localize(None):
+                c[1] = None
+            prev_close = c[4]
+            c[0] = day.strftime("%Y-%m-%dT00:00:00")
+            out.append(c)
+        return {"candles": out, "closing_price": out[-1][4] if out else None}
+
+    def get_historical_candle_data(self, trading_symbol, exchange, segment, start_time, end_time,
+                                   interval_in_minutes=None, timeout=None):
+        self._guard("legacy")
+        key = trading_symbol.replace(" ", "").upper()
+        if self.legacy == "removed":
+            raise NotFound("Not Found")
+        if key not in self.series or (self.legacy == "no_index" and (key in INDICES or key == "INDIAVIX")):
+            raise BadRequest("Invalid trading symbol")
+        if interval_in_minutes != 1440:
+            return {"candles": []}
+        st, en = (pd.Timestamp(x).tz_localize(IST) for x in (start_time, end_time))
+        self.legacy_windows.append((trading_symbol, st, en))
+        df = self.series[key]
+        day = df["time"].dt.normalize()
+        d = df[(day >= st) & (day <= en)]
+        return {"candles": [[int(t.timestamp()), r.open, r.high, r.low, r.close, r.volume]
+                            for t, r in zip(day[d.index], d.itertuples())],
+                "start_time": st.strftime("%Y-%m-%dT%H:%M:%S"), "end_time": en.strftime("%Y-%m-%dT%H:%M:%S"),
+                "interval_in_minutes": 1440}

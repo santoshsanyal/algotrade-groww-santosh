@@ -78,15 +78,33 @@ def historical_to_frame(resp: dict) -> pd.DataFrame:
 
 
 def clean_ohlc(df: pd.DataFrame) -> pd.DataFrame:
-    """Drop unusable candles: missing or zero/negative prices (Groww can send a 0-price placeholder candle),
-    and make high/low consistent with open/close."""
+    """Make candles usable.
+
+    A candle is dropped only if its high, low or close is missing or not positive (Groww can send a 0-price
+    placeholder candle). A missing open is filled in instead: Groww's get_historical_candles leaves the open blank on
+    every past daily candle (and on the first hourly candle of each session), so dropping those candles threw away
+    most of the history. The estimate is the previous candle's close, kept inside the candle's high-low range (right
+    whenever the day didn't gap beyond its own range). Column `open_est` is True for estimated opens, so candle
+    patterns that need the real open can skip them. High/low are made consistent with open/close."""
     if df.empty:
         return df
     px = ["open", "high", "low", "close"]
+    df = df.copy()
     for c in px:
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df.dropna(subset=px)
-    df = df[(df[px] > 0).all(axis=1)].copy()
+        df[c] = df[c].where(df[c] > 0)          # 0 or negative = missing
+    df = df.dropna(subset=["high", "low", "close"])
+    if "time" in df and not df["time"].is_monotonic_increasing:
+        df = df.sort_values("time", kind="mergesort")
+    df = df.reset_index(drop=True)
+    if df.empty:
+        return df.assign(open_est=pd.Series(dtype=bool))
+    known = df["open_est"].fillna(False).astype(bool) if "open_est" in df else pd.Series(False, index=df.index)
+    est = df["open"].isna() | known
+    lo, hi = df[["low", "high", "close"]].min(axis=1), df[["low", "high", "close"]].max(axis=1)
+    guess = df["close"].shift(1).fillna(df["close"]).clip(lower=lo, upper=hi)
+    df["open"] = df["open"].fillna(guess)
+    df["open_est"] = est
     df["high"] = df[px].max(axis=1)
     df["low"] = df[px].min(axis=1)
-    return df.reset_index(drop=True)
+    return df

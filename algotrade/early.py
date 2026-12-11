@@ -16,6 +16,13 @@ The score (0-100) adds up these signs, each worth a set number of points:
 A part that has no data (no futures, no listed peers, no volume history) is left out and the others are scaled to
 100, so the score is comparable between stocks. The direction is the side of yesterday's close the stock is on.
 
+What it is good for (tested on 60 past days, Sep-Dec 2026, all F&O stocks, half the days held back): it picks
+out the stocks that are "in play", the ones likely to end the day with a big move. What it can NOT do is say which
+way they go next: flagged stocks kept going in the same direction only about half the time, and no part of the
+score, nor any reweighting, did better on the held-back days. So treat it as a list to watch, not a buy or sell
+signal. One steady pattern: a mover that has fallen back through VWAP ("lost VWAP") kept going less often than
+one holding it, so the live view marks it.
+
 The same functions score the live market (algotrade.early_live) and past days (algotrade.backtest_early), so the
 backtest measures exactly what you see live. Not in the score: news (Groww has no news feed; a gap stands in for
 it) and option IV (Groww keeps no past IV to test it on); the live view shows the IV change as a note.
@@ -249,7 +256,7 @@ def score(ctx: Context, o, h, l, c, v, idx=None, nifty_chg: float | None = None,
     o, h, l, c = (np.asarray(x, float) for x in (o, h, l, c))
     v = np.nan_to_num(np.asarray(v, float)) if v is not None else np.zeros(len(c))
     n = len(c)
-    out = {"score": 0, "dir": None, "chg": None, "parts": {}, "why": [], "rvol": None, "vwap": None}
+    out = {"score": 0, "dir": None, "chg": None, "parts": {}, "why": [], "rvol": None, "vwap": None, "vwap_side": None}
     if n == 0 or not ctx or not ctx.prev_close:
         return out
     P, C, O = ctx.prev_close, float(c[-1]), float(o[0])
@@ -291,6 +298,10 @@ def score(ctx: Context, o, h, l, c, v, idx=None, nifty_chg: float | None = None,
     vw = float(run[-1])
     out["vwap"] = round(vw, 2)
     dist = d * (C / vw - 1) * 100
+    # lost = back on the wrong side of VWAP for its move. Only from the 9:35-9:40 candle on: before that VWAP is a
+    # few candles old, and on past days it made no difference then.
+    last_bar = int(idx[-1]) if idx is not None and len(idx) else n - 1
+    out["vwap_side"] = ("holding" if dist > 0 else "lost") if last_bar >= 4 else None
     frac = float(np.mean(d * (c - run) > 0))
     f["vwap"] = (0.5 * _clip01(dist / 1.0) + 0.5 * frac) if dist > 0 else 0.0
     why.append(("vwap", f["vwap"], f"{'above' if up else 'below'} VWAP ({abs(dist):.1f}% away, "

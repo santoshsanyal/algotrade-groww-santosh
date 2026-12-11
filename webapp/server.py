@@ -301,11 +301,13 @@ def early_test(limit: int = 2000):
     return fast_json({"status": be.read_status(config.ROOT), "meta": meta, "flags": records(flags),
                       "rule": {"score": early.FLAG_SCORE, "min_move": early.FLAG_MIN_MOVE,
                                "max_move": early.FLAG_MAX_MOVE, "weights": early.WEIGHTS},
-                      "plan_running": prep_status().get("running", False)})
+                      "plan_running": prep_status().get("running", False),
+                      "has_download": (data_dir() / be.CACHE_FILE).exists()})
 
 
 class EarlyTestRun(BaseModel):
     days: int = Field(60, ge=10, le=120)
+    reuse: bool = False          # score the last download again (no Groww calls)
 
 
 @app.post("/api/early-test/run")
@@ -318,7 +320,8 @@ def early_test_run(r: Optional[EarlyTestRun] = None):
     d = data_dir()
     d.mkdir(parents=True, exist_ok=True)
     with open(d / "early_test.log", "w") as out:
-        p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.backtest_early", "--days", str(r.days)],
+        args = ["--reuse"] if r.reuse and (d / be.CACHE_FILE).exists() else ["--days", str(r.days)]
+        p = subprocess.Popen([sys.executable, "-u", "-m", "algotrade.backtest_early", *args],
                              cwd=str(config.CODE), stdout=out, stderr=subprocess.STDOUT, start_new_session=True)
     (d / be.STATUS_FILE).write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": p.pid,
                                                 "updated": now_ist().isoformat()}))

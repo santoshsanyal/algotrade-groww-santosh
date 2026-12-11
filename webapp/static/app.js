@@ -147,7 +147,7 @@ function checkEarly(e) {
   fresh.forEach((f) => {
     S.earlySeen.add(f.symbol);
     const msg = `${f.symbol} ${f.dir === "UP" ? "up" : "down"} ${pct(f.chg)} · score ${f.score}`;
-    toast(`🚀 <b>Early mover: ${esc(msg)}</b> <button class="btn small" data-goto="live">Open</button>`, "ok");
+    toast(`🚀 <b>Early mover: ${esc(msg)}</b> · in play, not a buy/sell signal <button class="btn small" data-goto="live">Open</button>`, "ok");
     desktopNotify("AlgoTrade: early mover", msg + ((f.why || []).length ? " · " + f.why.join("; ") : ""));
   });
   if (fresh.length) { beep(); if (S.tab === "live") renderPrices(); }
@@ -584,6 +584,15 @@ function drawAlertEquity() {
   atChart.timeScale().fitContent();
 }
 
+// "Holding VWAP" / "Lost VWAP" for an early mover (the one direction pattern that held up on past days)
+function vwapChip(e, small) {
+  if (!e || !e.vwap_side) return "";
+  const up = e.dir === "UP", lost = e.vwap_side === "lost";
+  const tip = lost ? `Back ${up ? "below" : "above"} VWAP (the day's average traded price) after moving ${up ? "up" : "down"}. On past days, movers like this kept going less often than ones holding VWAP. A reason not to chase it.`
+    : `Still ${up ? "above" : "below"} VWAP (the day's average traded price), on the side of its move.`;
+  return `<span class="chip ${lost ? "a" : ""}" style="${small ? "padding:1px 6px;font-size:10px" : ""}" title="${esc(tip)}">${lost ? "↩ Lost VWAP" : "Holding VWAP"}</span>`;
+}
+
 // ---------- track record: early mover score on past days ----------
 let etTimer = null;
 async function loadEarlyTest() {
@@ -599,13 +608,14 @@ function earlyTestHTML() {
   if (!A) return `<div class="skeleton"></div>`;
   if (A.error) return `<div class="panel empty">Could not load the early mover test: ${esc(A.error)}</div>`;
   const st = A.status || {}, m = A.meta, x = (m && m.summary) || {}, rule = A.rule || {};
-  const runBtn = `<button class="btn primary" id="et-run" ${st.running ? "disabled" : ""}>${st.running ? "Testing…" : m ? "↻ Run again" : "▶ Test the early mover score"}</button>`;
+  const runBtn = `<button class="btn primary" id="et-run" ${st.running ? "disabled" : ""}>${st.running ? "Testing…" : m ? "↻ Run again" : "▶ Test the early mover score"}</button>`
+    + (A.has_download && m && !st.running ? ` <button class="btn" id="et-rescore" title="Score the candles already downloaded again with the current version of the score: a minute or two, no Groww calls">⟳ Re-score last download</button>` : "");
   const head = `<div class="panel-title"><h3>🚀 Early mover score, tested on past days</h3><div class="row">
       <label class="small muted">Days <select id="et-days">${[30, 60, 90, 120].map((d) => `<option ${d === ([30, 60, 90, 120].includes(m && m.days) ? m.days : 60) ? "selected" : ""}>${d}</option>`).join("")}</select></label>${runBtn}</div></div>`;
   const prog = st.running ? `<div class="small">${esc(st.message || "Starting…")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>
       ${A.plan_running ? `<div class="small muted">Paused while the next-day plan builds.</div>` : ""}` :
     (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin:6px 0">⚠️ ${esc(st.message)}</div>` : "";
-  const how = `<div class="small muted" style="margin-top:8px">How it works: for every past trading day and every F&amp;O stock, the score is worked out at 9:30, 9:45, 10:00, 10:30 and 11:00
+  const how = `<div class="small muted" style="margin-top:8px">How it works: for every past trading day and every F&amp;O stock, the score is worked out at ${esc(((m && m.checkpoints) || ["09:30", "09:45", "10:00", "10:30", "11:00"]).join(", "))}
       from only what was known at that moment (the day's 5-minute candles and volume, the stock's usual volume pace over its previous 10 sessions, NIFTY, futures open interest,
       sector peers and the daily chart), with exactly the code the live view uses. Then it checks what happened next. 🚀 flag = score ${fmt0(rule.score ?? 70)}+ while ${fmt0(rule.min_move ?? 1)}–${fmt0(rule.max_move ?? 6)}% from yesterday's close.
       <b>Kept going</b> = the price at 3:10 PM was further in the flagged direction than at the flag (for a fall: lower). Moves are on the share price, before costs unless marked (about 0.1% for an intraday round trip).
@@ -622,26 +632,35 @@ function earlyTestHTML() {
       <div class="stat" title="Average best move after the flag (before 3:30 PM)"><div class="k">Avg best run</div><div class="v up">${f.n ? pct(f.avg_best, 2) : "–"}</div></div>
       <div class="stat" title="Flagged stocks that ended the day 5% or more in the flagged direction"><div class="k">Ended 5%+ that way</div><div class="v">${f.n ? fmt0(f.ended_big) + "%" : "–"}</div></div>
       <div class="stat" title="Stock-days that ended 5%+ up or down, and how many were flagged the right way by 11:00"><div class="k">Big movers flagged</div><div class="v">${fmt0(bm.caught ?? 0)} of ${fmt0(bm.n ?? 0)}</div></div></div>`;
+  const inPlay = f.n && mv.n && f.ended_big >= 2 * Math.max(1, mv.ended_big);
+  const direction = f.n && f.kept_going >= 55 && f.avg_ret > 0.1;
+  const vs = (x.vwap_side || []).find((v) => v.when === "10:00 to 11:00");
+  const t3 = x.top3 || {}, t3m = x.top3_move || {};
   const verdict = !f.n ? `<div class="panel empty">No stock was flagged at ${main} in this period.</div>` :
-    `<div class="panel ${better ? "" : "warn"}" style="margin-bottom:12px">${better ?
-      `✅ The score added something: flagged stocks kept going <b>${fmt0(f.kept_going)}%</b> of the time (average ${pct(f.avg_ret, 2)}), against <b>${fmt0(mv.kept_going)}%</b> (${pct(mv.avg_ret, 2)}) for every stock that was simply moving 1–6% at ${main}.` :
-      `⚠️ The score did <b>not</b> clearly beat simply picking a stock that was already moving: flagged ${fmt0(f.kept_going)}% kept going (${pct(f.avg_ret, 2)}) vs ${fmt0(mv.kept_going)}% (${pct(mv.avg_ret, 2)}) for every stock moving 1–6% at ${main}.`}
-      ${bm.n ? `<div class="small" style="margin-top:6px">Of the ${fmt0(bm.n)} times a stock ended the day 5%+ up or down, ${fmt0(bm.caught)} (${fmt0(bm.caught_pct)}%) were flagged the right way by 11:00${bm.avg_move_when_flagged != null ? `, on average when they were ${fmt(bm.avg_move_when_flagged, 1)}% along (they ended ${fmt(bm.avg_day_move, 1)}% away)` : ""}.</div>` : ""}</div>`;
+    `<div class="panel ${inPlay && direction ? "" : "warn"}" style="margin-bottom:12px">
+      <div>${inPlay ? "✅" : "⚠️"} <b>Finding stocks in play:</b> ${fmt0(f.ended_big)}% of the stocks flagged at ${main} ended the day 5%+ in that direction, against ${fmt0(mv.ended_big)}% of every stock moving 1–6% then${inPlay ? "" : " (not a clear difference)"}.
+        ${t3.n && t3m.n ? `The 3 highest scores each morning ended 5%+ ${fmt0(t3.ended_big)}% of the time; the 3 biggest moves so far, ${fmt0(t3m.ended_big)}%${t3.ended_big <= t3m.ended_big + 2 ? ", so the score did about as well as simply sorting by % change" : ""}.` : ""}</div>
+      <div style="margin-top:6px">${direction ? "✅" : "⚠️"} <b>Which way next:</b> flagged stocks kept going in the same direction until 3:10 PM <b>${fmt0(f.kept_going)}%</b> of the time (average ${pct(f.avg_ret, 2)} before costs), against ${fmt0(mv.kept_going)}% (${pct(mv.avg_ret, 2)}) for any mover.
+        ${direction ? "" : "That is a coin flip: <b>the score is not a buy or sell signal</b>."}${vs && vs.lost.n && vs.holding.n ? ` One pattern: after 10:00, stocks on the list that had lost VWAP kept going ${fmt0(vs.lost.kept_going)}% of the time (${pct(vs.lost.avg_ret, 2)}), those holding it ${fmt0(vs.holding.kept_going)}% (${pct(vs.holding.avg_ret, 2)}).` : ""}</div>
+      ${bm.n ? `<div class="small" style="margin-top:6px">Of the ${fmt0(bm.n)} times a stock ended the day 5%+ up or down, ${fmt0(bm.caught)} (${fmt0(bm.caught_pct)}%) were flagged the right way by 11:00${bm.by_checkpoint && bm.by_checkpoint["09:30"] != null ? ` (${fmt0(bm.by_checkpoint["09:20"] ?? 0)} by 9:20, ${fmt0(bm.by_checkpoint["09:30"])} by 9:30, ${fmt0(bm.by_checkpoint["09:45"] ?? 0)} by 9:45)` : ""}${bm.avg_move_when_flagged != null ? `, on average when they were ${fmt(bm.avg_move_when_flagged, 1)}% along (they ended ${fmt(bm.avg_day_move, 1)}% away)` : ""}.</div>` : ""}</div>`;
   const statRow = (k, r, extra = "") => `<tr><td><b>${esc(k)}</b>${extra}</td><td class="n">${fmt0(r.n || 0)}</td><td class="n ${r.kept_going >= 50 ? "up" : "down"}">${r.n ? fmt0(r.kept_going) + "%" : "–"}</td>
       <td class="n ${r.avg_ret >= 0 ? "up" : "down"}">${r.n ? pct(r.avg_ret, 2) : "–"}</td><td class="n up">${r.n ? pct(r.avg_best, 2) : "–"}</td><td class="n down">${r.n ? pct(r.avg_worst, 2) : "–"}</td><td class="n">${r.n ? fmt0(r.ended_big) + "%" : "–"}</td></tr>`;
   const thead = (k) => `<thead><tr><th>${k}</th><th>Cases</th><th>Kept going</th><th>Avg move to 3:10</th><th>Avg best</th><th>Avg worst</th><th>Ended 5%+</th></tr></thead>`;
   const bands = (x.bands || []).length ? `<div class="panel"><div class="panel-title"><h3>By score, stocks moving 1–6% at ${main}</h3></div><div class="table-wrap"><table>${thead("Score")}<tbody>
-      ${x.bands.map((b) => statRow(b.band, b)).join("")}</tbody></table></div><div class="small muted" style="margin-top:6px">If the score works, the rows should get better from top to bottom.</div></div>` : "";
+      ${x.bands.map((b) => statRow(b.band, b)).join("")}</tbody></table></div><div class="small muted" style="margin-top:6px">If the score finds stocks in play, <b>Ended 5%+</b> rises from top to bottom. If it also told the direction, <b>Kept going</b> would rise too.</div></div>` : "";
   const cps = (x.by_checkpoint || []).length ? `<div class="panel"><div class="panel-title"><h3>By time of the check</h3></div><div class="table-wrap"><table>${thead("Flagged at")}<tbody>
       ${x.by_checkpoint.map((c) => statRow(c.checkpoint, c.flagged || {}, ` <span class="muted small">(any mover: ${c.moving && c.moving.n ? fmt0(c.moving.kept_going) + "%" : "–"})</span>`)).join("")}</tbody></table></div></div>` : "";
   const sides = `<div class="panel"><div class="panel-title"><h3>Flagged at ${main}</h3></div><div class="table-wrap"><table>${thead("Group")}<tbody>
-      ${statRow("🚀 Flagged", f)}${statRow("▲ Flagged up", x.flagged_up || {})}${statRow("▼ Flagged down", x.flagged_down || {})}${statRow("Top 3 scores each morning", x.top3 || {})}
+      ${statRow("🚀 Flagged", f)}${statRow("▲ Flagged up", x.flagged_up || {})}${statRow("▼ Flagged down", x.flagged_down || {})}${statRow("Top 3 scores each morning", x.top3 || {})}${x.top3_move ? statRow("Top 3 % moves each morning", x.top3_move) : ""}
       ${statRow("Any stock moving 1–6%", mv)}${statRow("Every stock", x.all || {})}${(x.halves || []).map((h) => statRow(`Flagged, ${h.from} to ${h.to}`, h)).join("")}</tbody></table></div></div>`;
   const PART = { volume: "Volume pace", vs_nifty: "vs NIFTY", vwap: "VWAP", breakout: "Breakout", gap: "Gap", oi: "Futures OI", sector: "Sector peers", squeeze: "Squeeze before" };
   const parts = (x.parts || []).length ? `<div class="panel"><div class="panel-title"><h3>Which signs mattered</h3><span class="muted small">stocks moving 1–6% at ${main}, split at each sign's median</span></div><div class="table-wrap"><table>
       <thead><tr><th>Sign</th><th>Points</th><th>Kept going: strong sign</th><th>weak sign</th><th>Avg move: strong</th><th>weak</th></tr></thead><tbody>
       ${x.parts.map((p) => `<tr><td><b>${esc(PART[p.part] || p.part)}</b></td><td class="n">${fmt0(p.weight)}</td><td class="n">${isNum(p.kept_going_high) ? fmt0(p.kept_going_high) + "%" : "–"}</td><td class="n">${isNum(p.kept_going_low) ? fmt0(p.kept_going_low) + "%" : "–"}</td>
         <td class="n ${p.avg_ret_high >= 0 ? "up" : "down"}">${pct(p.avg_ret_high, 2)}</td><td class="n ${p.avg_ret_low >= 0 ? "up" : "down"}">${pct(p.avg_ret_low, 2)}</td></tr>`).join("")}</tbody></table></div></div>` : "";
+  const vwapT = (x.vwap_side || []).length ? `<div class="panel"><div class="panel-title"><h3>Holding VWAP vs lost VWAP</h3><span class="muted small">stocks on the Early movers list (score ${fmt0(S.live && S.live.early && S.live.early.show_score || 40)}+, moving 1–6%)</span></div><div class="table-wrap"><table>${thead("Checked at")}<tbody>
+      ${x.vwap_side.map((v) => statRow(`${v.when}: holding VWAP`, v.holding) + statRow(`${v.when}: ↩ lost VWAP`, v.lost)).join("")}</tbody></table></div>
+      <div class="small muted" style="margin-top:6px">Holding = still on the side of VWAP (the day's average traded price) that matches the move. Lost = back through it.</div></div>` : "";
   const big = (bm.list || []).slice(0, 60);
   const bigT = big.length ? `<div class="panel"><div class="panel-title"><h3>The days' big movers (5%+)</h3><span class="muted small">newest first · ${fmt0(Math.min(60, (bm.list || []).length))} of ${fmt0((bm.list || []).length)}</span></div>
       <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>Date</th><th>Symbol</th><th>Day</th><th>Flagged at</th><th>Move then</th></tr></thead><tbody>
@@ -656,7 +675,7 @@ function earlyTestHTML() {
       ${(A.flags || []).length > fl.length ? `<div class="more"><button class="btn" id="et-more">Show more</button></div>` : ""}</div>` : "";
   return `<div class="panel" style="margin-bottom:16px">${head}${prog}
       <div class="small muted">Tested ${esc(m.from)} to ${esc(m.to)} (${fmt0(m.days)} trading days) on ${fmt0(m.stocks)} F&amp;O stocks${m.with_oi != null ? ` (${fmt0(m.with_oi)} with futures OI)` : ""} · ran ${esc(String(m.ran_at).slice(0, 16).replace("T", " "))} IST.</div>
-      ${tiles}${verdict}<div class="grid2">${sides}${bands}</div><div class="grid2" style="margin-top:12px">${cps}${parts}</div>
+      ${tiles}${verdict}<div class="grid2">${sides}${bands}</div><div class="grid2" style="margin-top:12px">${cps}${parts}</div>${vwapT ? `<div style="margin-top:12px">${vwapT}</div>` : ""}
       <div style="margin-top:12px">${bigT}</div>${flT}${how}</div>`;
 }
 
@@ -691,15 +710,17 @@ function renderTrack() {
     loadAlertTest();
   };
   const more = $("#at-more"); if (more) more.onclick = () => { S.atShown = (S.atShown || 100) + 200; renderTrack(); };
-  const eb = $("#et-run");
-  if (eb) eb.onclick = async () => {
-    eb.disabled = true;
+  const startEarly = async (btn, reuse) => {
+    btn.disabled = true;
     try {
-      const r = await api("/api/early-test/run", { method: "POST", body: JSON.stringify({ days: +$("#et-days").value }) });
-      toast(r.started ? "Testing the early mover score on past days. This runs in the background; the results appear here." : r.message);
+      const r = await api("/api/early-test/run", { method: "POST", body: JSON.stringify({ days: +$("#et-days").value, reuse }) });
+      toast(r.started ? (reuse ? "Re-scoring the downloaded days. This takes a minute or two; the results appear here."
+        : "Testing the early mover score on past days. This runs in the background; the results appear here.") : r.message);
     } catch (e) { toast("Could not start the test: " + esc(e.message), "err"); }
     loadEarlyTest();
   };
+  const eb = $("#et-run"); if (eb) eb.onclick = () => startEarly(eb, false);
+  const er = $("#et-rescore"); if (er) er.onclick = () => startEarly(er, true);
   const em = $("#et-more"); if (em) em.onclick = () => { S.etShown = (S.etShown || 100) + 200; renderTrack(); };
 }
 
@@ -740,14 +761,14 @@ function renderPrices() {
     const up = e.dir === "UP";
     return `<td style="text-align:left;min-width:230px;white-space:normal"><div class="row" style="gap:8px;flex-wrap:nowrap"><b class="${e.flag ? (up ? "up" : "down") : ""}">${e.flag ? "🚀 " : ""}${e.score}</b>
         <div class="bar" style="width:70px"><i style="width:${e.score}%;background:${up ? "var(--green)" : "var(--red)"}"></i></div>
-        <span class="muted small">${up ? "▲ up" : "▼ down"}${e.flagged_at ? ` · flagged ${timeIST(e.flagged_at)}` : ""}</span></div>
+        <span class="muted small">${up ? "▲ up" : "▼ down"}${e.flagged_at ? ` · flagged ${timeIST(e.flagged_at)}` : ""}</span>${vwapChip(e, true)}</div>
       <div class="small muted" style="margin-top:2px">${esc((e.why || []).slice(0, 4).join(" · "))}</div></td>`;
   };
   const badge = (p) => {
     const e = p.early;
     if (mode === "early" || !e || !isNum(e.score) || e.score < showAt) return "";
     const up = e.dir === "UP";
-    return ` <span class="chip ${e.flag ? (up ? "g" : "r") : ""}" style="padding:1px 6px;font-size:10px" title="Early mover score ${e.score}/100 (${up ? "up" : "down"}): ${esc((e.why || []).join("; "))}">${e.flag ? "🚀 " : ""}${e.score}</span>`;
+    return ` <span class="chip ${e.flag ? (up ? "g" : "r") : ""}" style="padding:1px 6px;font-size:10px" title="Early mover score ${e.score}/100 (${up ? "up" : "down"}${e.vwap_side === "lost" ? ", lost VWAP" : ""}): ${esc((e.why || []).join("; "))}">${e.flag ? "🚀 " : ""}${e.score}${e.vwap_side === "lost" ? " ↩" : ""}</span>`;
   };
   const empty = q ? `No watched symbol matches “${esc(q)}”. Live prices cover the indices and NSE F&amp;O stocks.`
     : mode === "early" ? (E.updated ? `No stock scores ${showAt} or more right now. Scores are worked out every 5 minutes for F&amp;O stocks at least 0.6% away from yesterday's close (${esc(E.status || "")}).`
@@ -764,20 +785,23 @@ function renderPrices() {
     const basis = L.prices_basis === "prev_close" ? "Change from yesterday's close" : "Change since the first price recorded today";
     const upd = L.prices_updated ? ` · updated ${timeIST(L.prices_updated)} IST` : "";
     note.textContent = mode === "early"
-      ? `Early mover score 0–100, worked out every 5 minutes${E.updated ? ` (last ${timeIST(E.updated)} IST)` : ""} · 🚀 = score ${E.flag_score ?? 70}+ while ${fmt((E.flag_move || [1, 6])[0], 0)}–${fmt((E.flag_move || [1, 6])[1], 0)}% from yesterday's close · ${fmt0(rows.length)} stock${rows.length === 1 ? "" : "s"} scoring ${showAt}+`
+      ? `Early mover score 0–100: how much a stock is in play today, not which way it goes next · worked out every 5 minutes${E.updated ? ` (last ${timeIST(E.updated)} IST)` : ""} · 🚀 = score ${E.flag_score ?? 70}+ while ${fmt((E.flag_move || [1, 6])[0], 0)}–${fmt((E.flag_move || [1, 6])[1], 0)}% from yesterday's close · ${fmt0(rows.length)} stock${rows.length === 1 ? "" : "s"} scoring ${showAt}+`
       : `${basis}${upd} · showing ${fmt0(rows.length)} of ${fmt0(total)}${L.market_open ? " · refreshes every 2 s" : ""}`;
   }
 }
 
 function earlyHowHTML(E) {
-  const T = S.earlyTest && S.earlyTest.meta && S.earlyTest.meta.summary, f = T && T.flagged, mv = T && T.moving;
-  const past = f && f.n ? `<div style="margin-top:6px">On past days (${esc(S.earlyTest.meta.from)} to ${esc(S.earlyTest.meta.to)}), stocks flagged 🚀 at 9:45 kept going in the same direction until 3:10 PM
-      <b>${fmt0(f.kept_going)}%</b> of the time (average ${pct(f.avg_ret, 2)} more), against ${fmt0(mv.kept_going)}% (${pct(mv.avg_ret, 2)}) for any stock moving 1–6%. <a href="#" data-goto="track">Details in Track record</a>.</div>`
+  const M = S.earlyTest && S.earlyTest.meta, T = M && M.summary, f = T && T.flagged, mv = T && T.moving;
+  const vs = ((T && T.vwap_side) || []).find((x) => x.when === "10:00 to 11:00");
+  const past = f && f.n ? `<div style="margin-top:6px">On past days (${esc(M.from)} to ${esc(M.to)}): <b>${fmt0(f.ended_big)}%</b> of the stocks flagged 🚀 at 9:45 ended the day 5%+ that way,
+      against ${fmt0(mv.ended_big)}% of any stock moving 1–6%. So it does find stocks in play. But they kept going in the same direction until 3:10 PM only <b>${fmt0(f.kept_going)}%</b> of the time
+      (${pct(f.avg_ret, 2)} on average, before costs): <b>it does not tell you which way a stock goes next.</b>${vs && vs.lost.n && vs.holding.n ? ` After 10:00, movers that had lost VWAP kept going ${fmt0(vs.lost.kept_going)}% of the time, against ${fmt0(vs.holding.kept_going)}% for those holding it.` : ""}
+      <a href="#" data-goto="track">Details in Track record</a>.</div>`
     : `<div style="margin-top:6px">See how often it was right on past days in <a href="#" data-goto="track">Track record</a>.</div>`;
-  return `<div class="small muted" style="margin-top:10px">How the score works: it adds up the signs big intraday moves usually start with:
-    volume running ahead of its usual pace for the time of day (25 points), beating or trailing NIFTY (15), holding above or below VWAP (15),
+  return `<div class="small muted" style="margin-top:10px">What it is for: a short list of the stocks that are <b>in play</b> today, early. It is not a buy or sell signal.
+    The score adds up the signs big intraday moves usually come with: volume running ahead of its usual pace for the time of day (25 points), beating or trailing NIFTY (15), holding above or below VWAP (15),
     breaking the opening range, yesterday's high/low or a 20-day high/low (15), a gap that is holding (10), futures open interest rising with the price (10),
-    sector peers moving the same way (5), and a tight squeeze before today (5). It is a sign of strength, not a promise: many high scores still fade, so use a stop.${past}</div>`;
+    sector peers moving the same way (5), and a tight squeeze before today (5). <b>↩ Lost VWAP</b> (from 9:40) = the stock is back on the wrong side of the day's average traded price for its move: don't chase it.${past}</div>`;
 }
 
 function alertHTML(a) {
@@ -899,8 +923,9 @@ async function openSymbol(sym) {
     const PART = { volume: "Volume pace", vs_nifty: "vs NIFTY", vwap: "VWAP", breakout: "Breakout", gap: "Gap", oi: "Futures OI", sector: "Sector peers", squeeze: "Squeeze before" };
     const up = em.dir === "UP";
     html.push(`<section class="panel" style="${em.flag ? `border-color:${up ? "var(--green)" : "var(--red)"}` : ""}"><h4>🚀 Early mover score: <span class="${up ? "up" : "down"}">${fmt0(em.score)}/100 ${up ? "▲ up" : "▼ down"}</span>
-        ${em.flag ? `<span class="chip ${up ? "g" : "r"}">Early mover${em.flagged_at ? " since " + timeIST(em.flagged_at) : ""}</span>` : ""}</h4>
-      <div class="small muted" style="margin-bottom:6px">Worked out at ${timeIST(em.at)} IST from today's 5-minute candles. Higher = more of the signs big moves usually start with. Not a promise: use a stop.</div>
+        ${em.flag ? `<span class="chip ${up ? "g" : "r"}">Early mover${em.flagged_at ? " since " + timeIST(em.flagged_at) : ""}</span>` : ""} ${vwapChip(em)}</h4>
+      <div class="small muted" style="margin-bottom:6px">Worked out at ${timeIST(em.at)} IST from today's 5-minute candles. Higher = more of the signs big moves usually come with, so the stock is in play.
+        It does not say which way it goes next: on past days flagged stocks kept going only about half the time. Not a buy or sell signal.</div>
       <ul class="small" style="margin:0 0 8px 18px;padding:0">${(em.why || []).map((w) => `<li>${esc(w)}</li>`).join("")}</ul>
       <div class="chips">${Object.entries(em.parts || {}).map(([k, v]) => `<span class="chip" title="points out of 100">${esc(PART[k] || k)} ${fmt(v, 0)}</span>`).join("")}</div></section>`);
   }

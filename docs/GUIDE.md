@@ -116,7 +116,7 @@ Other parts of the page:
 
 Outside market hours the page shows the last session's alerts, labelled with that date.
 
-### 🚀 Early movers: spotting likely big movers before they run
+### 🚀 Early movers: which stocks are in play
 
 Nobody can know for sure that a stock will be the day's big gainer. The **Early mover score** (0 to 100) measures how many of the signs that big intraday moves usually start with a stock is showing right now, so you can look at it before it is up 5 to 10%:
 
@@ -135,7 +135,8 @@ Nobody can know for sure that a stock will be the day's big gainer. The **Early 
 - **🚀 Early mover** = a score of 70 or more while the stock is 1% to 6% from yesterday's close (further than that it is no longer early). You get a pop-up, a beep (if sound is on) and a desktop notification (if on) the first time a stock gets the 🚀 in a day.
 - The **🚀 Early movers** button lists every stock scoring 40 or more, highest first, with the reasons. Click one for the full breakdown in its detail panel.
 - Not in the score: news (Groww has no news feed) and option IV (Groww keeps no past IV to test it on). When option IV has jumped since yesterday, the reasons mention it as a note.
-- **It is a sign of strength, not a promise.** Many high scores still fade. Check how often it was right in **Track record**, and always use a stop.
+- **↩ Lost VWAP** (from 9:40 AM): the stock has fallen back through VWAP, the day's average traded price (for a falling stock: climbed back above it). On past days these kept going less often than movers still holding VWAP, so don't chase them. **Holding VWAP** means it is still on the side of its move.
+- **What it is for, and what it is not.** On 60 past days (September to December 2026, all F&O stocks), about 1 in 4 stocks flagged 🚀 at 9:45 ended the day 5% or more that way, against about 1 in 20 of the other stocks moving 1% to 6%, and about 1 in 5 of the day's 5%+ movers were already flagged by 9:20. So it finds stocks **in play**. But the flagged stocks kept going in the same direction after the flag only about half the time: **it does not tell you which way a stock goes next, so it is not a buy or sell signal.** No sign in the score, and no other weighting, did better on days that were held back for checking. Simply sorting by the biggest % move did about as well at finding the day's big movers. Check the latest numbers in **Track record**, and always use a stop.
 
 ## Tomorrow's plan tab
 
@@ -198,11 +199,14 @@ Run this test before you trust the live alerts with real money. It shows how the
 **🚀 Early mover score, tested on past days**
 
 1. Choose **Days** (60 is a good start) and click **Test the early mover score**. It downloads past 5-minute candles, the daily chart and futures open interest for every F&O stock: roughly 10 to 30 minutes for 60 days, in the background (half of Groww's rate limit during market hours).
-2. For every past day and stock it works out the score at 9:30, 9:45, 10:00, 10:30 and 11:00 from only what was known at that moment, with the same code the live view uses, then checks what happened next.
+2. For every past day and stock it works out the score at 9:20, 9:25, 9:30, 9:45, 10:00, 10:30 and 11:00 from only what was known at that moment, with the same code the live view uses, then checks what happened next.
+3. **⟳ Re-score last download** scores the candles already downloaded again (a minute or two, no Groww calls). Use it after an update to the score. Running the test again for the same days also reuses the download.
 
 How to read the results:
 
+- The verdict has two parts. **Finding stocks in play**: how many flagged stocks ended the day 5%+ that way, against any stock moving 1–6%, and the top 3 scores of each morning against the top 3 % moves. **Which way next**: how often they kept going.
 - **Kept going**: the share of 🚀 stocks that were further in the flagged direction at 3:10 PM than at the flag. 50% is a coin toss. The key comparison is with **Any stock moving 1–6%**: if flagged stocks don't do better than that, the score adds nothing over "it is already moving".
+- **Holding VWAP vs lost VWAP**: for the stocks on the Early movers list, how the ones still on the right side of VWAP did against the ones that had fallen back through it, at different times of the morning.
 - **Avg move after flag** (to 3:10 PM, before about 0.1% intraday costs), **Avg best run** and **Avg worst** show the size of the follow-through and how far it went against you.
 - **By score**: if the score works, the rows get better as the score goes up.
 - **Big movers flagged**: of the stocks that ended a day 5%+ up or down, how many got the 🚀 the right way by 11:00, and how far along they already were.
@@ -303,7 +307,7 @@ These rules matter more than any single alert.
 | **R** | Your planned risk on a trade. +2R means you made twice what you risked; −1R means you lost the planned amount. |
 | **Grade A / B / C / Weak** | How strong the evidence is: A Strong, B Good, C Moderate, Weak means not enough to trade. |
 | **Fast move** | An alert that fires as soon as the price is a set % away from yesterday's close (3%, 5%, 7% for stocks; 1%, 2% for indices). Change the steps under `momentum` in `config.yaml`. |
-| **Early mover score** | 0 to 100: how many signs of a starting big move a stock shows now (volume pace, vs NIFTY, VWAP, breakouts, gap, futures OI, sector, squeeze). 🚀 = 70+ while 1% to 6% from yesterday's close. |
+| **Early mover score** | 0 to 100: how many signs of a big move a stock shows now (volume pace, vs NIFTY, VWAP, breakouts, gap, futures OI, sector, squeeze), i.e. how much it is in play. Not a direction call. 🚀 = 70+ while 1% to 6% from yesterday's close. |
 | **VWAP** | Volume-weighted average price of the day: the average price paid per share today. Buyers are in control while the price holds above it. |
 | **ORB** | Opening range breakout: price leaves the high or low of the first 15 minutes (9:15 to 9:30). |
 | **PDH / PDL** | Previous day's high / previous day's low. |

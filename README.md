@@ -23,8 +23,11 @@ safety rules, step by step with screenshots.
    **🚀 Early movers** scores every moving F&O stock 0-100 every 5 minutes from 9:20 on the signs big intraday moves
    usually start with: volume against its usual pace for the time of day, beating NIFTY, holding VWAP, opening-range /
    yesterday's / 20-day breakouts, a holding gap, futures OI building with the price, sector peers and a squeeze
-   before today. 🚀 = 70+ while 1-6% from yesterday's close (a pop-up the first time each day). Tested on past days
-   in Track record (`python -m algotrade.backtest_early --days 60`).
+   before today. 🚀 = 70+ while 1-6% from yesterday's close (a pop-up the first time each day). It is a list of
+   stocks **in play**, not a buy/sell signal: on 60 past days a quarter of the 🚀 stocks ended the day 5%+ that way
+   (vs 1 in 20 of other movers), but they kept going after the flag only about half the time. **↩ Lost VWAP** marks
+   a mover back on the wrong side of VWAP (from 9:40), which kept going less often. Tested on past days in Track
+   record (`python -m algotrade.backtest_early --days 60`; `--reuse` re-scores the last download without Groww calls).
 2. **After 3:35 PM: the next-day plan.** It scores every F&O underlying and **every NSE stock** (series EQ, BE and
    BZ, about 2,000+) on trend, momentum, volatility, volume and OI, and gives entry, stop-loss and target levels, a
    quantity sized to your risk per trade, and a plain-English "why" and "what could go wrong". Nothing is dropped
@@ -85,9 +88,9 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
   entry / stop / target / support / resistance lines, today's 1-minute chart), why it's recommended and what could
   go wrong, open interest by strike, futures buildup, the lower-cost spread alternative, and every indicator.
 - **🧪 Track record**: **🚀 early mover score tested on past days**: for every past day and F&O stock, the score at
-  9:30-11:00 from only what was known then, and what happened next: how often flagged stocks kept going to 3:10 PM
-  compared with any stock already moving 1-6%, results by score band, how many of the days' 5%+ movers were flagged
-  and how early, and which signs mattered. Then **⚡ live alerts tested on past data**. One click replays the exact live alert rules on
+  9:20-11:00 from only what was known then, and what happened next: how often flagged stocks ended the day 5%+ and
+  how often they kept going to 3:10 PM, compared with any stock already moving 1-6%, results by score band, how many
+  of the days' 5%+ movers were flagged and how early, holding vs lost VWAP, and which signs mattered. Then **⚡ live alerts tested on past data**. One click replays the exact live alert rules on
   past 5-minute candles (every NSE index with options plus the most-traded F&O stocks, 60 days by default) and
   prices every alert with the real option's past premiums from Groww's backtesting data, expired contracts
   included. You get win rate, average R and ₹ after slippage, brokerage and taxes, the running total, and which

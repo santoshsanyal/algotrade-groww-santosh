@@ -229,4 +229,16 @@ def test_early_test_button(client, monkeypatch):
     monkeypatch.setattr(server.subprocess, "Popen", lambda args, **k: seen.setdefault("args", args) and P())
     r = client.post("/api/early-test/run", json={"days": 30}).json()
     assert r["started"] and seen["args"][-3:] == ["algotrade.backtest_early", "--days", "30"]
-    assert client.get("/api/early-test").json()["status"]["state"] in ("running", "stopped")
+    t = client.get("/api/early-test").json()
+    assert t["status"]["state"] in ("running", "stopped") and t["has_download"] is False
+    # "Re-score last download": only with a download to re-score
+    from algotrade import backtest_early as be
+    (server.data_dir() / be.STATUS_FILE).unlink()
+    seen.clear()
+    client.post("/api/early-test/run", json={"days": 30, "reuse": True})
+    assert seen["args"][-2:] == ["--days", "30"]
+    (server.data_dir() / be.CACHE_FILE).write_bytes(b"x")
+    (server.data_dir() / be.STATUS_FILE).unlink()
+    seen.clear()
+    client.post("/api/early-test/run", json={"days": 30, "reuse": True})
+    assert seen["args"][-1] == "--reuse" and client.get("/api/early-test").json()["has_download"] is True

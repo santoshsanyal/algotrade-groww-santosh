@@ -48,6 +48,42 @@ def test_strong_up_morning_scores_high_and_is_flagged():
     text = " ".join(r["why"])
     assert "volume 3.0×" in text and "above the opening range" in text and "20-day high" in text
     assert "long buildup" in text and "IT peers +1.6%" in text and "gapped up 1.5% and held" in text
+    assert r["vwap_side"] == "holding"
+
+
+def test_lost_vwap_is_marked_but_only_from_940():
+    """Up on the day but back below VWAP: still direction UP, marked "lost" (a reason not to chase it). In the
+    first few candles VWAP means little, so nothing is marked before the 9:35-9:40 candle."""
+    ctx = _ctx()
+    path = [101.0, 103.0, 104.0, 103.5, 102.0, 101.2]          # ran up, then fell back under the day's average
+    o, h, l, c, v = _bars(path, 20_000)
+    r = early.score(ctx, o, h, l, c, v)
+    assert r["dir"] == "UP" and r["chg"] == pytest.approx(1.2) and r["vwap_side"] == "lost"
+    assert r["parts"]["vwap"] == 0
+    r3 = early.score(ctx, *(x[:3] for x in (o, h, l, c, v)))
+    assert r3["vwap_side"] is None
+    late = early.score(ctx, o[2:], h[2:], l[2:], c[2:], v[2:], idx=np.arange(2, 6))
+    assert late["vwap_side"] is not None
+
+
+def test_daily_candles_without_an_open_still_give_the_context(home):  # noqa: F811
+    """Groww's daily candles often come without an open price. The score only needs highs, lows and closes, so
+    those days must not be thrown away (they were: the 20-day levels and the squeeze had 1-2 days to work with)."""
+    cfg = config.load_config()
+    store = Store(home / cfg["storage"]["sqlite_path"])
+    days = pd.date_range("2026-06-01", periods=60, freq="B")
+    c = np.linspace(100, 130, 60)
+    df = pd.DataFrame({"time": days, "open": np.nan, "high": c + 1, "low": c - 1, "close": c, "volume": 1e6})
+    df.loc[df.index[-1], "open"] = c[-2]
+    store.save_daily("NOOPEN", df)
+    assert len(store.load_daily("NOOPEN")) == 1                     # the strict reading (unchanged for the plan)
+    d = store.load_daily("NOOPEN", need_open=False)
+    assert len(d) == 60 and d["open"].isna().sum() == 59 and (d["high"] >= d["close"]).all()
+    ctx = early.day_context(d)
+    assert ctx.high20 == pytest.approx(c[-1] + 1) and ctx.low20 == pytest.approx(c[-20] - 1) and ctx.squeeze is not None
+    from algotrade.candles import historical_to_frame
+    resp = {"candles": [[1780000000 + i * 86400, None, 11 + i, 9 + i, 10 + i, 5] for i in range(5)]}
+    assert historical_to_frame(resp).empty and len(historical_to_frame(resp, need_open=False)) == 5
 
 
 def test_mirror_down_morning_scores_the_same_way_down():
@@ -119,18 +155,27 @@ def test_backtest_on_fake_groww(home, monkeypatch):  # noqa: F811
     rows, s, meta = out["rows"], out["summary"], out["meta"]
     assert meta["days"] == 12 and meta["stocks"] == 4 and meta["with_oi"] == 4 and not meta["skipped"]
     assert set(rows["checkpoint"]) == set(be.CHECKPOINTS) and rows["date"].nunique() == 12
+    assert "09:20" in be.CHECKPOINTS and rows["vwap_dist"].notna().all()
     assert rows["score"].between(0, 100).all() and rows["dir"].isin(["UP", "DOWN"]).all()
     assert rows["p_oi"].notna().any() and rows["p_volume"].notna().all()
     # a row's outcome is measured only from candles after its checkpoint
     r = rows.iloc[0]
     assert {"ret_exit", "mfe", "mae", "day_chg", "big"} <= set(rows.columns) and r["mfe"] >= r["ret_exit"] - 1e-9
     assert s["all"]["n"] == len(rows[rows["checkpoint"] == "09:45"]) and len(s["bands"]) == 6
+    assert s["top3_move"]["n"] == s["top3"]["n"]
+    lst = rows[(rows["score"] >= 40) & rows["chg"].abs().between(1, 6)]
+    assert sum(v["holding"]["n"] + v["lost"]["n"] for v in s["vwap_side"]) == len(lst)
+    assert {v["when"] for v in s["vwap_side"]} <= {"9:20 to 9:30", "9:45", "10:00 to 11:00"}
     assert be.read_status(config.ROOT)["state"] == "done"
     saved = store.plan_table("early_test_meta")
     assert json.loads(saved["json"].iloc[0])["summary"]["rows"] == s["rows"]
     calls = g.calls["hist"]
     again = be.run(g, store, cfg, FAST, days=12, stocks=4, reuse=True)    # same candles, no downloads
     assert g.calls["hist"] == calls and len(again["rows"]) == len(rows)
+    third = be.run(g, store, cfg, FAST, days=12, stocks=4)       # same days and stocks: reused without asking
+    assert g.calls["hist"] == calls and len(third["rows"]) == len(rows)
+    be.run(g, store, cfg, FAST, days=11, stocks=4)               # other days: downloads again
+    assert g.calls["hist"] > calls
 
 
 def test_backtest_flags_a_planted_mover(home):  # noqa: F811

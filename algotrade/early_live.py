@@ -83,7 +83,7 @@ class EarlyScanner:
             hist = self._candles(sym, self._gsym(sym), "CASH", start, datetime.combine(prev, dtime(15, 30), IST))
             if not hist.empty:
                 hist = hist[hist["time"].dt.date < today]
-            daily = self.c.store.load_daily(sym)
+            daily = self.c.store.load_daily(sym, need_open=False)    # only highs, lows and closes are used
             if not daily.empty:
                 daily = daily[daily["time"].dt.date < today]
             daily = early.daily_from_5m(daily, hist)
@@ -255,7 +255,8 @@ class EarlyScanner:
         if not r:
             return None
         return {"score": r["score"], "dir": r["dir"], "flag": early.is_flag(r), "why": r["why"][:6],
-                "rvol": r.get("rvol"), "oi_chg": r.get("oi_chg"), "vwap": r.get("vwap"), "at": r.get("at"),
+                "rvol": r.get("rvol"), "oi_chg": r.get("oi_chg"), "vwap": r.get("vwap"), "vwap_side": r.get("vwap_side"),
+                "at": r.get("at"),
                 "flagged_at": (self.flagged.get(sym) or {}).get("time"), "parts": r.get("parts")}
 
     def summary(self) -> dict:

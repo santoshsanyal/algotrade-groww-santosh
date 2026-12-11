@@ -1,7 +1,7 @@
 """How often was the Early mover score right? Replays past days through the same scoring the live view uses.
 
-For each past trading day and every F&O stock it rebuilds, at set times of the morning (9:30, 9:45, 10:00, 10:30,
-11:00), exactly what the live scanner would have seen at that moment: the day's 5-minute candles so far, the
+For each past trading day and every F&O stock it rebuilds, at set times of the morning (9:20, 9:25, 9:30, 9:45,
+10:00, 10:30, 11:00), exactly what the live scanner would have seen at that moment: the day's 5-minute candles so far, the
 volume pace against the stock's previous 10 sessions, NIFTY's move, futures open interest (near + next month, from
 15-minute futures candles), sector peers' moves and the daily chart before that day. Then it looks at what
 happened after that moment: did the stock keep going until the 3:10 PM exit, how far did it run, and did it end
@@ -9,7 +9,8 @@ the day a big mover (5% or more)?
 
 The report compares the flagged stocks with every stock that had moved at least 1% by then (so you can see what
 the score adds over "it is already moving"), shows results by score band, how many of the days' big movers were
-flagged and how early, and the top picks of each morning.
+flagged and how early, the top picks of each morning, and how movers that were holding VWAP did against movers
+that had lost it.
 
 Run:  python -m algotrade.backtest_early [--days 60] [--stocks 0 (= all F&O stocks)] [--symbols A,B] [--reuse]
 """
@@ -35,7 +36,7 @@ log = logging.getLogger("algotrade.backtest_early")
 
 STATUS_FILE = "early_test_status.json"
 CACHE_FILE = "early_test_data.pkl.gz"
-CHECKPOINTS = ("09:30", "09:45", "10:00", "10:30", "11:00")
+CHECKPOINTS = ("09:20", "09:25", "09:30", "09:45", "10:00", "10:30", "11:00")   # the live scan starts at 9:20
 MAIN_CHECKPOINT = "09:45"
 EXIT_AT = dtime(15, 10)
 BIG_MOVE = 5.0                 # a "big mover" ends the day 5% or more away from yesterday's close
@@ -82,7 +83,7 @@ def candles(api, exchange: str, segment: str, gsym: str, start: date, end: date,
         e = min(end, s + timedelta(days=step - 1))
         resp = api("get_historical_candles", _tries=tries, exchange=exchange, segment=segment, groww_symbol=gsym,
                    start_time=f"{s} 09:15:00", end_time=f"{e} 15:30:00", candle_interval=interval)
-        f = historical_to_frame(resp or {})
+        f = historical_to_frame(resp or {}, need_open=interval != "1day")   # daily: highs/lows/closes are enough
         if not f.empty:
             frames.append(f)
         s = e + timedelta(days=1)
@@ -160,7 +161,7 @@ def download(api, pick: pd.DataFrame, days: list[date], store=None, status=None,
                 data["skipped"][sym] = "no past 5-minute candles from Groww"
                 continue
             data["spot"][sym] = spot[["time", "open", "high", "low", "close", "volume"]]
-            daily = store.load_daily(sym) if store is not None else pd.DataFrame()
+            daily = store.load_daily(sym, need_open=False) if store is not None else pd.DataFrame()
             want_from = start - timedelta(days=200)
             if daily.empty or daily["time"].iloc[0].date() > want_from + timedelta(days=30) or \
                     daily["time"].iloc[-1].date() < end:
@@ -325,10 +326,12 @@ def _outcome(sym, d, cp, r, t5, k, exit_min, prev_close, close) -> dict:
     best = float((hi.max() if up else lo.min())) if len(hi) else entry
     worst = float((lo.min() if up else hi.max())) if len(hi) else entry
     day_chg = (close / prev_close - 1) * 100
+    vw = r.get("vwap")
     return {"date": d.isoformat(), "checkpoint": cp, "symbol": sym, "sector": early.SECTORS.get(sym),
             "score": r["score"], "dir": r["dir"], "chg": r["chg"], "rvol": r["rvol"],
             "flag": early.is_flag(r), **{f"p_{p}": r["parts"].get(p) for p in early.WEIGHTS},
             "why": "; ".join(r["why"][:4]), "entry": round(entry, 2),
+            "vwap_dist": round(sgn * (entry / vw - 1) * 100, 3) if vw else None,
             "ret_exit": round(sgn * (exit_px / entry - 1) * 100, 3),
             "mfe": round(sgn * (best / entry - 1) * 100, 3), "mae": round(sgn * (worst / entry - 1) * 100, 3),
             "day_chg": round(day_chg, 2), "day_chg_dir": round(sgn * day_chg, 2),
@@ -393,6 +396,19 @@ def summarise(rows: pd.DataFrame, main: str = MAIN_CHECKPOINT) -> dict:
     # what you would have looked at: the 3 highest scores each morning (among stocks moving 1-6%)
     top = moving.sort_values(["date", "score"], ascending=[True, False]).groupby("date").head(3)
     out["top3"] = _stats(top)
+    # ... against simply the 3 biggest moves so far (does the score add anything over the % change?)
+    top = moving.assign(_a=moving["chg"].abs()).sort_values(["date", "_a"], ascending=[True, False]).groupby("date").head(3)
+    out["top3_move"] = _stats(top.drop(columns="_a"))
+    # stocks on the Early movers list (score 40+, moving 1-6%): holding VWAP vs back through it ("lost VWAP")
+    if "vwap_dist" in rows:
+        lst = rows[(rows["score"] >= early.SHOW_SCORE) & rows["chg"].abs().between(early.FLAG_MIN_MOVE, early.FLAG_MAX_MOVE)
+                   & rows["vwap_dist"].notna()]
+        side = []
+        for label, lo, hi in (("9:20 to 9:30", "00:00", "09:30"), ("9:45", "09:31", "09:59"), ("10:00 to 11:00", "10:00", "23:59")):
+            g = lst[(lst["checkpoint"] >= lo) & (lst["checkpoint"] <= hi)]
+            if len(g):
+                side.append({"when": label, "holding": _stats(g[g["vwap_dist"] > 0]), "lost": _stats(g[g["vwap_dist"] <= 0])})
+        out["vwap_side"] = side
     # the same split in two halves, to see if it held up over time
     ds = sorted(m["date"].unique())
     half = ds[len(ds) // 2] if ds else None
@@ -445,18 +461,30 @@ def run(groww=None, store=None, cfg=None, limiter=None, days: int | None = None,
         end = last_complete_session(now, cfg)
         sessions = trading_days(end, days + early.VOL_HISTORY_DAYS, cfg)
         data = None
-        if reuse and cache.exists():
+        if cache.exists():
+            # past candles don't change: reuse the last download when asked to, or when it covers exactly these days
+            # and all the stocks (then a re-run takes a minute or two and makes no Groww calls)
             try:
                 with gzip.open(cache, "rb") as f:
-                    data = pickle.load(f)
-                if symbols:
-                    want = {s.strip().upper() for s in symbols}
-                    data["spot"] = {k: v for k, v in data["spot"].items() if k in want}
-                log.info("Reusing the downloaded candles from %s (%d stocks, %s to %s).", cache.name,
-                         len(data["spot"]), data["days"][0], data["days"][-1])
+                    cached = pickle.load(f)
+                same = (cached.get("days") == [d.isoformat() for d in sessions] and not symbols
+                        and int(cached.get("stocks_arg") or 0) == stocks)
+                if reuse or same:
+                    data = cached
+                    if symbols:
+                        want = {s.strip().upper() for s in symbols}
+                        data["spot"] = {k: v for k, v in data["spot"].items() if k in want}
+                    log.info("Reusing the downloaded candles from %s (%d stocks, %s to %s).", cache.name,
+                             len(data["spot"]), data["days"][0], data["days"][-1])
             except Exception as e:
                 log.warning("Could not reuse %s (%s); downloading again.", cache.name, e)
                 data = None
+            if data is not None:     # the saved daily charts may have grown since (or had days without an open)
+                for sym in data["spot"]:
+                    d = store.load_daily(sym, need_open=False)
+                    have = data["daily"].get(sym)
+                    if not d.empty and len(d) > (0 if have is None else len(have)):
+                        data["daily"][sym] = d[["time", "open", "high", "low", "close", "volume"]]
         api_calls = 0
         if data is None:
             _status(root, "running", "Logging in to Groww ...")
@@ -477,6 +505,7 @@ def run(groww=None, store=None, cfg=None, limiter=None, days: int | None = None,
             data = download(api, pick, sessions, store,
                             status=lambda m, a=0, b=0: _status(root, "running", m, a, b), cfg=cfg)
             api_calls = api.calls
+            data["stocks_arg"] = stocks
             try:
                 tmp = cache.with_suffix(".tmp")
                 with gzip.open(tmp, "wb", compresslevel=5) as f:

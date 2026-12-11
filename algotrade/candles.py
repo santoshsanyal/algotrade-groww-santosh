@@ -4,6 +4,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
+import numpy as np
 import pandas as pd
 
 from .timeutil import IST
@@ -55,9 +56,10 @@ def ts_from_millis(ms: int | float) -> datetime:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone(IST)
 
 
-def historical_to_frame(resp: dict) -> pd.DataFrame:
+def historical_to_frame(resp: dict, need_open: bool = True) -> pd.DataFrame:
     """Groww get_historical_candles -> DataFrame. Candles arrive as lists
-    [timestamp, open, high, low, close, volume, (oi)]; timestamp may be epoch s/ms or a string."""
+    [timestamp, open, high, low, close, volume, (oi)]; timestamp may be epoch s/ms or a string.
+    need_open=False keeps candles that have no open price (Groww's daily candles often have none)."""
     cols = ["time", "open", "high", "low", "close", "volume", "oi"]
     raw = resp.get("candles") or []
     rows = [list(c) + [None] * (7 - len(c)) for c in raw]
@@ -74,19 +76,23 @@ def historical_to_frame(resp: dict) -> pd.DataFrame:
     else:
         parsed = pd.to_datetime(t, errors="coerce")
         df["time"] = parsed.dt.tz_localize(IST) if parsed.dt.tz is None else parsed.dt.tz_convert(IST)
-    return clean_ohlc(df.dropna(subset=["time"]))
+    return clean_ohlc(df.dropna(subset=["time"]), need_open=need_open)
 
 
-def clean_ohlc(df: pd.DataFrame) -> pd.DataFrame:
+def clean_ohlc(df: pd.DataFrame, need_open: bool = True) -> pd.DataFrame:
     """Drop unusable candles: missing or zero/negative prices (Groww can send a 0-price placeholder candle),
-    and make high/low consistent with open/close."""
+    and make high/low consistent with open/close. need_open=False keeps a candle whose open is missing (left
+    empty) as long as high, low and close are there: enough for highs, lows, ranges and closes."""
     if df.empty:
         return df
     px = ["open", "high", "low", "close"]
     for c in px:
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    df = df.dropna(subset=px)
-    df = df[(df[px] > 0).all(axis=1)].copy()
+    need = px if need_open else ["high", "low", "close"]
+    df = df.dropna(subset=need)
+    df = df[(df[need] > 0).all(axis=1)].copy()
+    if not need_open:
+        df.loc[~(df["open"] > 0), "open"] = np.nan
     df["high"] = df[px].max(axis=1)
     df["low"] = df[px].min(axis=1)
     return df.reset_index(drop=True)

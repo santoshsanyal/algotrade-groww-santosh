@@ -209,10 +209,14 @@ class MockGroww:
             raise NotFound("not found")
         st, en = (pd.Timestamp(x).tz_localize(IST) for x in (start_time, end_time))
         if candle_interval != "1day":
-            if not (self.intraday and candle_interval == "5minute"):
+            if not (self.intraday and candle_interval in ("5minute", "15minute")):
                 return {"candles": []}  # intraday backfill: nothing (the collector builds today from ticks)
             if segment == "FNO" and groww_symbol.endswith(("CE", "PE")):
                 return {"candles": self._option_5m(groww_symbol, st, en)}
+            if segment == "FNO" and groww_symbol.endswith("FUT"):
+                return {"candles": self._future_bars(key, groww_symbol, st, en, 15 if candle_interval == "15minute" else 5)}
+            if candle_interval != "5minute":
+                return {"candles": []}
             return {"candles": [[t.strftime("%Y-%m-%d %H:%M:%S"), o, h, l, c, v, None]
                                 for t, o, h, l, c, v in self._underlying_5m(key, st, en)]}
         df = self.series[key]
@@ -252,11 +256,19 @@ class MockGroww:
         path = o + np.cumsum(steps)
         path += np.linspace(0, 1, n) * (c - path[-1])  # end at the day's close
         t0 = pd.Timestamp(day).tz_localize(IST) + pd.Timedelta(hours=9, minutes=15)
+        # volume: the day's volume spread in the usual U shape, heavier on candles that move more (own RNG, so
+        # the price path is the same as before volume was added)
+        vr = np.random.default_rng(zlib.crc32(f"vol{key}{day}".encode()))
+        dv = float(row["volume"].iloc[0]) if pd.notna(row["volume"].iloc[0]) else 0.0
+        shape = np.r_[3.0, 2.0, 1.7, 1.5, 1.4, 1.3, np.full(n - 12, 1.0), 1.3, 1.5, 1.8, 2.2, 2.8, 3.2]
+        moves = np.abs(np.diff(np.r_[o, path])) / max(sig, 1e-9)
+        w = shape * (0.6 + 0.4 * moves) * vr.uniform(0.7, 1.3, n)
+        vols = dv * w / w.sum() if dv > 0 else np.full(n, 1000.0)
         out, prev = [], o
         for i, px in enumerate(path):
             hi = max(prev, px) + abs(rng.normal(0, sig * 0.4))
             lo = min(prev, px) - abs(rng.normal(0, sig * 0.4))
-            out.append((t0 + pd.Timedelta(minutes=5 * i), prev, hi, lo, float(px), 1000.0))
+            out.append((t0 + pd.Timedelta(minutes=5 * i), prev, hi, lo, float(px), round(float(vols[i]))))
             prev = float(px)
         cache[(key, day)] = out
         return out
@@ -267,6 +279,37 @@ class MockGroww:
             for r in self._day_path(key, d) or []:
                 if st <= r[0] <= en:
                     rows.append(r)
+        return rows
+
+    def _future_bars(self, key, gsym, st, en, minutes: int) -> list:
+        """Futures candles (5 or 15 minutes) with open interest. A contract has data only while it is listed
+        (from about three months before its expiry); OI drifts with the price on trending days."""
+        import zlib
+        p = gsym.split("-")
+        exp = None
+        if len(p) >= 4:
+            try:
+                exp = datetime.strptime(p[-2], "%d%b%y").date()
+            except ValueError:
+                return []
+        rows, oi = [], 1_000_000.0 + (zlib.crc32(gsym.encode()) % 500_000)
+        for d in sorted({t.date() for t in self.series[key]["time"] if st.normalize() <= t <= en + pd.Timedelta(days=1)}):
+            if exp is not None and not (exp - timedelta(days=95) <= d <= exp):
+                continue
+            path = self._day_path(key, d) or []
+            if not path:
+                continue
+            rng = np.random.default_rng(zlib.crc32(f"oi{gsym}{d}".encode()))
+            trend = np.sign(path[-1][4] - path[0][1])
+            for i in range(0, len(path), minutes // 5):
+                chunk = path[i:i + minutes // 5]
+                t = chunk[0][0]
+                ret = chunk[-1][4] / chunk[0][1] - 1
+                oi *= 1 + 0.004 * trend * abs(ret) * 100 + rng.normal(0, 0.002)
+                if st <= t <= en:
+                    rows.append([t.strftime("%Y-%m-%d %H:%M:%S"), chunk[0][1] * 1.003, max(c[2] for c in chunk) * 1.003,
+                                 min(c[3] for c in chunk) * 1.003, chunk[-1][4] * 1.003, sum(c[5] for c in chunk) / 3,
+                                 round(oi)])
         return rows
 
     @staticmethod

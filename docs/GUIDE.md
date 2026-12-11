@@ -132,6 +132,7 @@ Nobody can know for sure that a stock will be the day's big gainer. The **Early 
 | Squeeze | 5 | It was coiled tight before today (narrow-range day, inside day or Bollinger squeeze) and is now breaking out. |
 
 - Scores are worked out every 5 minutes from 9:20 AM for every F&O stock at least 0.6% away from yesterday's close, from the day's 5-minute candles. A sign with no data (no futures, no listed peers) is left out and the rest are scaled to 100.
+- If the collector starts after the open (for example after an update), its first scan also loads each moving stock's last two weeks of candles, so it takes a few minutes. The list shows how far it has got and fills in as scores come in. Later scans take a minute or two.
 - **🚀 Early mover** = a score of 70 or more while the stock is 1% to 6% from yesterday's close (further than that it is no longer early). You get a pop-up, a beep (if sound is on) and a desktop notification (if on) the first time a stock gets the 🚀 in a day.
 - The **🚀 Early movers** button lists every stock scoring 40 or more, highest first, with the reasons. Click one for the full breakdown in its detail panel.
 - Not in the score: news (Groww has no news feed) and option IV (Groww keeps no past IV to test it on). When option IV has jumped since yesterday, the reasons mention it as a note.

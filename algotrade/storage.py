@@ -26,6 +26,7 @@ CREATE TABLE IF NOT EXISTS daily_candles (symbol TEXT, date TEXT, open REAL, hig
   volume REAL, PRIMARY KEY(symbol, date));
 CREATE TABLE IF NOT EXISTS iv_history (underlying TEXT, date TEXT, atm_iv REAL, PRIMARY KEY(underlying, date));
 CREATE TABLE IF NOT EXISTS daily_fetch (symbol TEXT PRIMARY KEY, fetched_at TEXT);
+CREATE TABLE IF NOT EXISTS daily_version (symbol TEXT PRIMARY KEY, version INT);
 CREATE INDEX IF NOT EXISTS ix_cs_ts ON chain_summary(ts);
 CREATE INDEX IF NOT EXISTS ix_cr_ts ON chain_rows(ts);
 CREATE INDEX IF NOT EXISTS ix_c1_start ON candles_1m(start);
@@ -97,18 +98,42 @@ class Store:
 
     # ---- daily candle cache -------------------------------------------------
     def save_daily(self, symbol: str, df: pd.DataFrame) -> None:
+        """Insert or update daily candles. An estimated open (open_est) is stored as NULL, and a NULL open never
+        overwrites a real one saved earlier (Groww's newer endpoint sends the open only for the current day)."""
         if df.empty:
             return
         d = pd.to_datetime(df["time"]).dt.strftime("%Y-%m-%d")
-        rows = list(zip([symbol] * len(df), d, df["open"], df["high"], df["low"], df["close"], df.get("volume", [None] * len(df))))
+        op = df["open"].where(~df["open_est"].fillna(False).astype(bool)) if "open_est" in df else df["open"]
+        vol = df["volume"] if "volume" in df else pd.Series(None, index=df.index, dtype=float)
+
+        def num(x):
+            return None if x is None or pd.isna(x) else float(x)
+
+        rows = [(symbol, dt, num(o), num(h), num(l), num(c), num(v))
+                for dt, o, h, l, c, v in zip(d, op, df["high"], df["low"], df["close"], vol)]
         with self.lock:
-            self.conn.executemany("INSERT OR REPLACE INTO daily_candles VALUES (?,?,?,?,?,?,?)", rows)
+            self.conn.executemany(
+                "INSERT INTO daily_candles VALUES (?,?,?,?,?,?,?) ON CONFLICT(symbol, date) DO UPDATE SET "
+                "open=COALESCE(excluded.open, daily_candles.open), high=COALESCE(excluded.high, daily_candles.high), "
+                "low=COALESCE(excluded.low, daily_candles.low), close=COALESCE(excluded.close, daily_candles.close), "
+                "volume=COALESCE(excluded.volume, daily_candles.volume)", rows)
             self.conn.commit()
 
     def delete_daily(self, symbol: str) -> None:
         with self.lock:
             self.conn.execute("DELETE FROM daily_candles WHERE symbol=?", (symbol,))
             self.conn.execute("DELETE FROM daily_fetch WHERE symbol=?", (symbol,))
+            self.conn.execute("DELETE FROM daily_version WHERE symbol=?", (symbol,))
+            self.conn.commit()
+
+    def daily_version(self, symbol: str) -> int:
+        """Format version of a symbol's cached daily history (see prep.DAILY_CACHE_VERSION); 0 if never set."""
+        r = self.query("SELECT version FROM daily_version WHERE symbol=?", (symbol,))
+        return int(r["version"].iloc[0]) if not r.empty and pd.notna(r["version"].iloc[0]) else 0
+
+    def set_daily_version(self, symbol: str, version: int) -> None:
+        with self.lock:
+            self.conn.execute("INSERT OR REPLACE INTO daily_version VALUES (?,?)", (symbol, version))
             self.conn.commit()
 
     def mark_fetched(self, symbol: str, when: str) -> None:
@@ -124,8 +149,9 @@ class Store:
         r = self.query("SELECT COUNT(*) AS n FROM daily_candles WHERE symbol=?", (symbol,))
         return int(r["n"].iloc[0]) if not r.empty else 0
 
-    def load_daily(self, symbol: str, need_open: bool = True) -> pd.DataFrame:
-        """Saved daily candles, oldest first. need_open=False also keeps days saved without an open price."""
+    def load_daily(self, symbol: str, need_open: bool = False) -> pd.DataFrame:
+        """Cached daily candles, oldest first. Missing opens are estimated (column open_est), see clean_ohlc;
+        need_open=True leaves out the days saved without an open."""
         df = self.query("SELECT date AS time, open, high, low, close, volume FROM daily_candles WHERE symbol=? ORDER BY date",
                         (symbol,))
         if not df.empty:

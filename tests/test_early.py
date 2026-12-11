@@ -76,14 +76,16 @@ def test_daily_candles_without_an_open_still_give_the_context(home):  # noqa: F8
     df = pd.DataFrame({"time": days, "open": np.nan, "high": c + 1, "low": c - 1, "close": c, "volume": 1e6})
     df.loc[df.index[-1], "open"] = c[-2]
     store.save_daily("NOOPEN", df)
-    assert len(store.load_daily("NOOPEN")) == 1                     # the strict reading (unchanged for the plan)
-    d = store.load_daily("NOOPEN", need_open=False)
-    assert len(d) == 60 and d["open"].isna().sum() == 59 and (d["high"] >= d["close"]).all()
+    d = store.load_daily("NOOPEN")                                  # kept, with the missing opens estimated
+    assert len(d) == 60 and d["open_est"].sum() == 59 and (d["high"] >= d["close"]).all()
+    assert len(store.load_daily("NOOPEN", need_open=True)) == 1     # the strict reading
+    assert len(store.load_daily("NOOPEN", need_open=False)) == 60
     ctx = early.day_context(d)
     assert ctx.high20 == pytest.approx(c[-1] + 1) and ctx.low20 == pytest.approx(c[-20] - 1) and ctx.squeeze is not None
     from algotrade.candles import historical_to_frame
     resp = {"candles": [[1780000000 + i * 86400, None, 11 + i, 9 + i, 10 + i, 5] for i in range(5)]}
-    assert historical_to_frame(resp).empty and len(historical_to_frame(resp, need_open=False)) == 5
+    assert historical_to_frame(resp, need_open=True).empty and len(historical_to_frame(resp)) == 5
+    assert len(historical_to_frame(resp, need_open=False)) == 5
 
 
 def test_mirror_down_morning_scores_the_same_way_down():

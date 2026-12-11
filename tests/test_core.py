@@ -52,7 +52,7 @@ def test_candle_builder():
 
 def test_historical_frame_epoch_seconds():
     df = historical_to_frame({"candles": [[1765338300, 1, 2, 0.5, 1.5, 100], [1765338360, 1.5, 3, 1, 2, 50, 7]]})
-    assert list(df.columns) == ["time", "open", "high", "low", "close", "volume", "oi"]
+    assert list(df.columns) == ["time", "open", "high", "low", "close", "volume", "oi", "open_est"]
     assert str(df["time"].dt.tz) == "Asia/Kolkata"
     assert df["oi"].iloc[1] == 7
 

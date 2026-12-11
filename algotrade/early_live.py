@@ -66,7 +66,7 @@ class EarlyScanner:
             exchange=self.c.info.get(sym, {}).get("exchange", "NSE"), segment=segment, groww_symbol=gsym,
             start_time=start.strftime("%Y-%m-%d %H:%M:%S"), end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
             candle_interval=interval)
-        return historical_to_frame(resp or {})
+        return historical_to_frame(resp or {}, need_open=True)     # as in its backtest (backtest_early)
 
     def _gsym(self, sym: str) -> str:
         info = self.c.info.get(sym, {})

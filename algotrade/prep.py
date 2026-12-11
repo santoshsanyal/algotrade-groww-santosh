@@ -529,11 +529,51 @@ def _other_build_running() -> int | None:
     return None
 
 
+DAILY_CACHE_VERSION = 2   # 2: download every history once more, now with real daily opens (see fetch_daily)
+LEGACY_MAX_FAILS = 15     # stop asking the older endpoint after this many symbols in a row get nothing from it
+
+
+def new_legacy_state() -> dict:
+    """Per-build state of Groww's older daily-candle endpoint (see fetch_daily)."""
+    return {"ok": True, "fails": 0, "used": 0, "fallback": 0, "reason": None}
+
+
+def _legacy_daily(groww, limiter, tsym: str, exchange: str, start: datetime, end: datetime) -> pd.DataFrame:
+    """Daily candles from Groww's older endpoint (get_historical_candle_data, interval 1440 min). Unlike
+    get_historical_candles it still sends each day's real open. Its candles are stamped 00:00 IST, so the window
+    starts at midnight to include its first day. One call covers up to 1080 days."""
+    import warnings
+
+    from .candles import historical_to_frame
+
+    def call():
+        limiter.acquire()
+        kw = dict(trading_symbol=tsym, exchange=exchange, segment="CASH",
+                  start_time=start.strftime("%Y-%m-%d 00:00:00"), end_time=end.strftime("%Y-%m-%d %H:%M:%S"),
+                  interval_in_minutes=1440)
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore", DeprecationWarning)
+            try:
+                return groww.get_historical_candle_data(**kw, timeout=30)
+            except TypeError:  # fakes / older SDKs without timeout
+                return groww.get_historical_candle_data(**kw)
+
+    return historical_to_frame(with_retry(call, tries=2))
+
+
 def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep: bool, exchange: str,
-                cfg: dict | None = None) -> pd.DataFrame:
+                cfg: dict | None = None, tsym: str | None = None, legacy: dict | None = None) -> pd.DataFrame:
     """Daily candles with a local cache: first time ~180 days (or ~360 if deep), then only recent days.
     A symbol already downloaded after the latest session's close is not downloaded again (so a second build
-    the same evening is quick). A short or corrupt cache is refetched in full."""
+    the same evening is quick). A short or corrupt cache, or one saved in an older format (DAILY_CACHE_VERSION),
+    is refetched in full.
+
+    Source: Groww's get_historical_candles leaves the open blank on every past daily candle, so when `legacy` (a
+    new_legacy_state() dict) and the cash trading symbol `tsym` are given, the older get_historical_candle_data is
+    asked first: it sends real opens. If it fails or returns nothing, get_historical_candles is used and the opens
+    are estimated (clean_ohlc). After LEGACY_MAX_FAILS symbols in a row without data the older endpoint is no longer
+    asked during this build."""
+    from .access import is_forbidden
     from .candles import historical_to_frame
     from .timeutil import is_market_open, last_settled_close
 
@@ -541,7 +581,8 @@ def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep:
     if last and last > (now.date() + timedelta(days=1)).isoformat():   # dates in the future: corrupt cache
         store.delete_daily(sym)
         last = None
-    short = bool(last) and store.daily_count(sym) < (200 if deep else 100)   # interrupted first download
+    short = bool(last) and (store.daily_count(sym) < (200 if deep else 100)        # interrupted first download
+                            or store.daily_version(sym) < DAILY_CACHE_VERSION)    # saved before real opens
     if last and not short and cfg is not None and not is_market_open(cfg, now):
         fa = store.fetched_at(sym)
         if fa and fa >= last_settled_close(now, cfg).isoformat():
@@ -554,19 +595,45 @@ def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep:
         windows = [(now - timedelta(days=179), now)]
         if deep:
             windows.insert(0, (now - timedelta(days=358), now - timedelta(days=180)))
-    for start, end in windows:
-        def call(start=start, end=end):
-            limiter.acquire()
-            kw = dict(exchange=exchange, segment="CASH", groww_symbol=gsym,
-                      start_time=start.strftime("%Y-%m-%d %H:%M:%S"),
-                      end_time=end.strftime("%Y-%m-%d %H:%M:%S"), candle_interval="1day")
-            try:
-                return groww.get_historical_candles(**kw, timeout=30)
-            except TypeError:  # fakes / older SDKs without timeout
-                return groww.get_historical_candles(**kw)
 
-        store.save_daily(sym, historical_to_frame(with_retry(call)))
+    got = False
+    if legacy is not None and legacy["ok"] and tsym and hasattr(groww, "get_historical_candle_data"):
+        try:
+            df = _legacy_daily(groww, limiter, tsym, exchange, windows[0][0], now)
+        except Exception as e:
+            df = None
+            legacy["reason"] = f"{type(e).__name__}: {str(e)[:120]}"
+            if is_forbidden(e):
+                legacy["fails"] = LEGACY_MAX_FAILS
+        if df is not None and not df.empty:
+            store.save_daily(sym, df)
+            legacy["fails"], legacy["used"] = 0, legacy["used"] + 1
+            got = True
+        else:
+            legacy["fails"] += 1
+            if legacy["fails"] >= LEGACY_MAX_FAILS:
+                legacy["ok"] = False
+                log.info("Groww's older daily-candle endpoint isn't answering (%s); using the newer one, which "
+                         "leaves opening prices blank (they are estimated from the previous close).",
+                         legacy["reason"] or "no data")
+    if not got:
+        if legacy is not None:
+            legacy["fallback"] += 1
+        for start, end in windows:
+            def call(start=start, end=end):
+                limiter.acquire()
+                kw = dict(exchange=exchange, segment="CASH", groww_symbol=gsym,
+                          start_time=start.strftime("%Y-%m-%d %H:%M:%S"),
+                          end_time=end.strftime("%Y-%m-%d %H:%M:%S"), candle_interval="1day")
+                try:
+                    return groww.get_historical_candles(**kw, timeout=30)
+                except TypeError:  # fakes / older SDKs without timeout
+                    return groww.get_historical_candles(**kw)
+
+            store.save_daily(sym, historical_to_frame(with_retry(call)))
     store.mark_fetched(sym, now.isoformat())
+    if last is None:
+        store.set_daily_version(sym, DAILY_CACHE_VERSION)
     return store.load_daily(sym)
 
 
@@ -617,11 +684,18 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                  len(shares) - n_etf, ex, f" plus {n_etf} ETFs" if n_etf else "")
         info_sh = shares.set_index("symbol")[["is_etf", "series", "lot_size"]].to_dict("index") if not shares.empty else {}
 
-        targets = [(r.underlying, r.groww_symbol, True, getattr(r, "exchange", ex)) for r in fno.itertuples(index=False)]
-        targets += [(r.symbol, r.groww_symbol, False, ex) for r in shares.itertuples(index=False) if r.symbol not in fno_syms]
+        cash_inst = inst[inst["segment"] == "CASH"]
+        gs2ts = (dict(zip(cash_inst["groww_symbol"].astype(str), cash_inst["trading_symbol"].astype(str).str.strip()))
+                 if {"groww_symbol", "trading_symbol"} <= set(inst.columns) else {})
+        targets = [(r.underlying, r.groww_symbol, True, getattr(r, "exchange", ex), gs2ts.get(str(r.groww_symbol), r.underlying))
+                   for r in fno.itertuples(index=False)]
+        targets += [(r.symbol, r.groww_symbol, False, ex, r.symbol) for r in shares.itertuples(index=False)
+                    if r.symbol not in fno_syms]
         vix_row = inst[(inst["exchange"] == ex) & (inst["segment"] == "CASH") &
                        inst["trading_symbol"].astype(str).str.replace(" ", "").str.upper().isin(["INDIAVIX"])]
         vix_gsym = vix_row["groww_symbol"].iloc[0] if not vix_row.empty else f"{ex}-INDIAVIX"
+        vix_tsym = str(vix_row["trading_symbol"].iloc[0]).strip() if not vix_row.empty else "INDIA VIX"
+        legacy = new_legacy_state()   # Groww's older daily endpoint: it still sends real opening prices
         total = len(targets)
         if not total:
             raise RuntimeError("Groww's instrument list has no NSE stocks or F&O contracts. Try again in a few minutes.")
@@ -629,9 +703,10 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         daily, failed = {}, {}   # failed: sym -> (kind, target)
 
         def get(t):
-            sym, gsym, deep, tex = t
+            sym, gsym, deep, tex, tsym = t
             try:
-                daily[sym] = fetch_daily(groww, store, sym, gsym or f"{tex}-{sym}", now, limiter, deep, tex, cfg)
+                daily[sym] = fetch_daily(groww, store, sym, gsym or f"{tex}-{sym}", now, limiter, deep, tex, cfg,
+                                         tsym=tsym, legacy=legacy)
                 failed.pop(sym, None)
             except Exception as e:
                 if is_forbidden(e):
@@ -654,7 +729,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                 log.info("Daily data %d/%d (%d not downloaded yet)", i, total, len(failed))
 
         try:  # India VIX is optional (used only for the market mood)
-            vix = fetch_daily(groww, store, "INDIAVIX", vix_gsym, now, limiter, True, ex, cfg)
+            vix = fetch_daily(groww, store, "INDIAVIX", vix_gsym, now, limiter, True, ex, cfg, tsym=vix_tsym, legacy=legacy)
         except Exception as e:
             vix = store.load_daily("INDIAVIX")
             log.info("India VIX data not available from Groww (%s); the market mood uses the other readings.",
@@ -676,6 +751,10 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
             for kind, syms in by_kind.items():
                 log.warning("%d symbols skipped: %s. Examples: %s", len(syms), PLAIN[kind], ", ".join(syms[:8]))
         errors = list(failed)
+        if legacy["used"] or legacy["fallback"]:
+            log.info("Daily candles: %d symbols downloaded with real opening prices, %d from Groww's newer endpoint "
+                     "(opening prices estimated from the previous close)%s.", legacy["used"], legacy["fallback"],
+                     f"; older endpoint: {legacy['reason']}" if legacy["fallback"] and legacy["reason"] else "")
 
         _status("running", "Analysing every symbol ...", total, total)
         bench = daily.get("NIFTY")

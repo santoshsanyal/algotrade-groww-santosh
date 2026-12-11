@@ -60,6 +60,9 @@ def report(groww=None, store=None, cfg=None, live: bool = True) -> str:
         bins = pd.cut(cnt["n"], [0, 20, 59, 99, 199, 10_000], labels=["1-20", "21-59", "60-99", "100-199", "200+"])
         w("  symbols by number of days: " + ", ".join(f"{k}: {v}" for k, v in bins.value_counts().sort_index().items()))
         w(f"  last dates: {cnt['last'].value_counts().head(4).to_dict()}")
+        bl = store.query("SELECT COUNT(*) AS n, SUM(open IS NULL) AS blank FROM daily_candles")
+        w(f"  candles without an opening price from Groww: {int(bl['blank'].iloc[0] or 0):,} of {int(bl['n'].iloc[0]):,} "
+          "(estimated from the previous close)")
         w(_fmt_df(cnt[cnt["symbol"].isin(PROBES)], 10))
         sample = store.query("SELECT * FROM daily_candles WHERE symbol='RELIANCE' ORDER BY date DESC LIMIT 4")
         w("  RELIANCE latest cached rows:")

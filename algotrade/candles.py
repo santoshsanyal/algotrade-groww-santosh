@@ -4,7 +4,6 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
-import numpy as np
 import pandas as pd
 
 from .timeutil import IST
@@ -56,10 +55,10 @@ def ts_from_millis(ms: int | float) -> datetime:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone(IST)
 
 
-def historical_to_frame(resp: dict, need_open: bool = True) -> pd.DataFrame:
+def historical_to_frame(resp: dict, need_open: bool = False) -> pd.DataFrame:
     """Groww get_historical_candles -> DataFrame. Candles arrive as lists
     [timestamp, open, high, low, close, volume, (oi)]; timestamp may be epoch s/ms or a string.
-    need_open=False keeps candles that have no open price (Groww's daily candles often have none)."""
+    A missing open is estimated (see clean_ohlc); need_open=True drops those candles instead."""
     cols = ["time", "open", "high", "low", "close", "volume", "oi"]
     raw = resp.get("candles") or []
     rows = [list(c) + [None] * (7 - len(c)) for c in raw]
@@ -79,20 +78,37 @@ def historical_to_frame(resp: dict, need_open: bool = True) -> pd.DataFrame:
     return clean_ohlc(df.dropna(subset=["time"]), need_open=need_open)
 
 
-def clean_ohlc(df: pd.DataFrame, need_open: bool = True) -> pd.DataFrame:
-    """Drop unusable candles: missing or zero/negative prices (Groww can send a 0-price placeholder candle),
-    and make high/low consistent with open/close. need_open=False keeps a candle whose open is missing (left
-    empty) as long as high, low and close are there: enough for highs, lows, ranges and closes."""
+def clean_ohlc(df: pd.DataFrame, need_open: bool = False) -> pd.DataFrame:
+    """Make candles usable.
+
+    A candle is dropped only if its high, low or close is missing or not positive (Groww can send a 0-price
+    placeholder candle). A missing open is filled in instead: Groww's get_historical_candles leaves the open blank on
+    every past daily candle (and on the first hourly candle of each session), so dropping those candles threw away
+    most of the history. The estimate is the previous candle's close, kept inside the candle's high-low range (right
+    whenever the day didn't gap beyond its own range). Column `open_est` is True for estimated opens, so candle
+    patterns that need the real open can skip them. need_open=True drops candles without a real open instead.
+    High/low are made consistent with open/close."""
     if df.empty:
         return df
     px = ["open", "high", "low", "close"]
+    df = df.copy()
     for c in px:
         df[c] = pd.to_numeric(df[c], errors="coerce")
-    need = px if need_open else ["high", "low", "close"]
-    df = df.dropna(subset=need)
-    df = df[(df[need] > 0).all(axis=1)].copy()
-    if not need_open:
-        df.loc[~(df["open"] > 0), "open"] = np.nan
+        df[c] = df[c].where(df[c] > 0)          # 0 or negative = missing
+    df = df.dropna(subset=["open", "high", "low", "close"] if need_open else ["high", "low", "close"])
+    if need_open and "open_est" in df:
+        df = df[~df["open_est"].fillna(False).astype(bool)]
+    if "time" in df and not df["time"].is_monotonic_increasing:
+        df = df.sort_values("time", kind="mergesort")
+    df = df.reset_index(drop=True)
+    if df.empty:
+        return df.assign(open_est=pd.Series(dtype=bool))
+    known = df["open_est"].fillna(False).astype(bool) if "open_est" in df else pd.Series(False, index=df.index)
+    est = df["open"].isna() | known
+    lo, hi = df[["low", "high", "close"]].min(axis=1), df[["low", "high", "close"]].max(axis=1)
+    guess = df["close"].shift(1).fillna(df["close"]).clip(lower=lo, upper=hi)
+    df["open"] = df["open"].fillna(guess)
+    df["open_est"] = est
     df["high"] = df[px].max(axis=1)
     df["low"] = df[px].min(axis=1)
-    return df.reset_index(drop=True)
+    return df

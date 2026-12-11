@@ -4,6 +4,8 @@ For each past day where analyse() produced a LONG / SHORT setup, the next sessio
 - the trade triggers only if the next day trades through the entry (buy-stop / sell-stop);
 - if the stop and the target are both hit that day, the stop is assumed first (conservative);
 - otherwise exit at the day's close (intraday).
+Gap fills use the next day's open. Where Groww didn't send it, clean_ohlc's estimate (the previous close, kept inside
+the day's range) is used, so a day that gapped past the entry and then traded back through it fills at the entry.
 Results are in R (multiples of the planned risk), after ~0.1% costs/slippage.
 This measures the *underlying* move; option P&L will differ (time decay, IV, spreads).
 """

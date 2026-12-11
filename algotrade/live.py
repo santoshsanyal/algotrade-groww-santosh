@@ -43,7 +43,7 @@ log = logging.getLogger("algotrade.live")
 FEED_LIMIT = 1000
 RESTART_AT = dtime(6, 5)       # daily fresh start (Groww tokens expire at 06:00 IST)
 ROWS_EVERY_S = 900             # full option-chain rows stored at most every 15 min per underlying (summary every poll)
-STALE_AFTER_S = 6.0            # poll a symbol's price when the feed hasn't updated it for this long
+STALE_AFTER_S = 4.0            # poll a symbol's price when the feed hasn't updated it for this long (every ~5 s)
 PRICES_EVERY_S = 2.0           # data/live_prices.json refresh
 LOG_ROTATE_BYTES = 5_000_000
 

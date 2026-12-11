@@ -446,7 +446,7 @@ def run(groww=None, store=None, cfg=None, limiter=None, days: int | None = None,
                 groww = get_client()
             if limiter is None:
                 rl = cfg["rate_limits"]
-                share = 0.35 if is_market_open(cfg, now) else 1.0    # leave the collector room during market hours
+                share = 0.5 if is_market_open(cfg, now) else 1.0     # leave the collector room during market hours
                 limiter = RateLimiter(max(1, int(rl["live_data_per_sec"] * share)),
                                       max(10, int(rl["live_data_per_min"] * share)))
             api = _Api(groww, limiter, root)

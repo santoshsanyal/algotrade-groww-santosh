@@ -87,6 +87,7 @@ def fno_universe(instruments: pd.DataFrame, cfg: dict, today: date | None = None
                 "n_strikes": near["strike_price"].nunique(),
                 "fut_groww_symbol": f["groww_symbol"].iloc[0] if not f.empty and "groww_symbol" in f else None,
                 "fut_trading_symbol": f["trading_symbol"].iloc[0] if not f.empty else None,
+                "fut2_groww_symbol": f["groww_symbol"].iloc[1] if len(f) > 1 and "groww_symbol" in f else None,
             })
     out = pd.DataFrame(rows)
     if out.empty:

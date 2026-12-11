@@ -124,7 +124,8 @@ class Store:
         r = self.query("SELECT COUNT(*) AS n FROM daily_candles WHERE symbol=?", (symbol,))
         return int(r["n"].iloc[0]) if not r.empty else 0
 
-    def load_daily(self, symbol: str) -> pd.DataFrame:
+    def load_daily(self, symbol: str, need_open: bool = True) -> pd.DataFrame:
+        """Saved daily candles, oldest first. need_open=False also keeps days saved without an open price."""
         df = self.query("SELECT date AS time, open, high, low, close, volume FROM daily_candles WHERE symbol=? ORDER BY date",
                         (symbol,))
         if not df.empty:
@@ -133,7 +134,7 @@ class Store:
             df["time"] = pd.to_datetime(df["time"], errors="coerce")
             today = pd.Timestamp.now(tz="Asia/Kolkata").tz_localize(None).normalize()
             df = df[(df["time"] >= "2000-01-01") & (df["time"] <= today + pd.Timedelta(days=1))]
-            df = clean_ohlc(df)
+            df = clean_ohlc(df, need_open=need_open)
             if not df.empty:
                 df["time"] = df["time"].dt.tz_localize("Asia/Kolkata")
         return df

@@ -55,9 +55,10 @@ def ts_from_millis(ms: int | float) -> datetime:
     return datetime.fromtimestamp(ms / 1000, tz=timezone.utc).astimezone(IST)
 
 
-def historical_to_frame(resp: dict) -> pd.DataFrame:
+def historical_to_frame(resp: dict, need_open: bool = False) -> pd.DataFrame:
     """Groww get_historical_candles -> DataFrame. Candles arrive as lists
-    [timestamp, open, high, low, close, volume, (oi)]; timestamp may be epoch s/ms or a string."""
+    [timestamp, open, high, low, close, volume, (oi)]; timestamp may be epoch s/ms or a string.
+    A missing open is estimated (see clean_ohlc); need_open=True drops those candles instead."""
     cols = ["time", "open", "high", "low", "close", "volume", "oi"]
     raw = resp.get("candles") or []
     rows = [list(c) + [None] * (7 - len(c)) for c in raw]
@@ -74,10 +75,10 @@ def historical_to_frame(resp: dict) -> pd.DataFrame:
     else:
         parsed = pd.to_datetime(t, errors="coerce")
         df["time"] = parsed.dt.tz_localize(IST) if parsed.dt.tz is None else parsed.dt.tz_convert(IST)
-    return clean_ohlc(df.dropna(subset=["time"]))
+    return clean_ohlc(df.dropna(subset=["time"]), need_open=need_open)
 
 
-def clean_ohlc(df: pd.DataFrame) -> pd.DataFrame:
+def clean_ohlc(df: pd.DataFrame, need_open: bool = False) -> pd.DataFrame:
     """Make candles usable.
 
     A candle is dropped only if its high, low or close is missing or not positive (Groww can send a 0-price
@@ -85,7 +86,8 @@ def clean_ohlc(df: pd.DataFrame) -> pd.DataFrame:
     every past daily candle (and on the first hourly candle of each session), so dropping those candles threw away
     most of the history. The estimate is the previous candle's close, kept inside the candle's high-low range (right
     whenever the day didn't gap beyond its own range). Column `open_est` is True for estimated opens, so candle
-    patterns that need the real open can skip them. High/low are made consistent with open/close."""
+    patterns that need the real open can skip them. need_open=True drops candles without a real open instead.
+    High/low are made consistent with open/close."""
     if df.empty:
         return df
     px = ["open", "high", "low", "close"]
@@ -93,7 +95,9 @@ def clean_ohlc(df: pd.DataFrame) -> pd.DataFrame:
     for c in px:
         df[c] = pd.to_numeric(df[c], errors="coerce")
         df[c] = df[c].where(df[c] > 0)          # 0 or negative = missing
-    df = df.dropna(subset=["high", "low", "close"])
+    df = df.dropna(subset=["open", "high", "low", "close"] if need_open else ["high", "low", "close"])
+    if need_open and "open_est" in df:
+        df = df[~df["open_est"].fillna(False).astype(bool)]
     if "time" in df and not df["time"].is_monotonic_increasing:
         df = df.sort_values("time", kind="mergesort")
     df = df.reset_index(drop=True)

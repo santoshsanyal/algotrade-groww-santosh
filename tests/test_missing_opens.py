@@ -161,3 +161,12 @@ def test_fetch_daily_starts_the_older_endpoint_at_midnight(home):
     first = (now - timedelta(days=179)).date()
     want = g.series["RELIANCE"][g.series["RELIANCE"]["time"].dt.date >= first]
     assert len(a) == len(want) and not a["open_est"].any() and st["used"] == 1 and g.calls["hist"] == 0
+
+
+def test_need_open_drops_candles_without_a_real_open(tmp_path):
+    df = frame([("2026-12-01", None, 105, 98, 104, 10), ("2026-12-02", 107, 110, 106, 109, 10)])
+    assert len(clean_ohlc(df)) == 2 and len(clean_ohlc(df, need_open=True)) == 1
+    assert len(clean_ohlc(clean_ohlc(df), need_open=True)) == 1           # an estimated open is not a real one
+    s = Store(tmp_path / "m.db")
+    s.save_daily("X", clean_ohlc(df))
+    assert len(s.load_daily("X")) == 2 and len(s.load_daily("X", need_open=True)) == 1

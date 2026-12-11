@@ -74,12 +74,13 @@ def read_status(root) -> dict:
 
 
 # ---- downloads -----------------------------------------------------------------------------------------------
-def candles(api, exchange: str, segment: str, gsym: str, start: date, end: date, interval: str) -> pd.DataFrame:
+def candles(api, exchange: str, segment: str, gsym: str, start: date, end: date, interval: str,
+            tries: int = 4) -> pd.DataFrame:
     """Past candles in request-sized windows (Groww: 30 days of 5-minute, 90 of 15-minute, 180 of daily)."""
     frames, s, step = [], start, WINDOW[interval]
     while s <= end:
         e = min(end, s + timedelta(days=step - 1))
-        resp = api("get_historical_candles", exchange=exchange, segment=segment, groww_symbol=gsym,
+        resp = api("get_historical_candles", _tries=tries, exchange=exchange, segment=segment, groww_symbol=gsym,
                    start_time=f"{s} 09:15:00", end_time=f"{e} 15:30:00", candle_interval=interval)
         f = historical_to_frame(resp or {})
         if not f.empty:
@@ -130,6 +131,26 @@ def download(api, pick: pd.DataFrame, days: list[date], store=None, status=None,
     exps = stock_expiries(api, "NSE", probe, start, end)
     data["expiries"] = [e.isoformat() for e in exps]
     test_days = days[early.VOL_HISTORY_DAYS:]
+    fut_fmt = {"pad": None, "tried": 0}      # how Groww writes expired futures symbols, learnt on the first stocks
+
+    def fut_candles(sym, ex, e, s):
+        from .access import is_forbidden
+
+        if fut_fmt["pad"] == "none":
+            return pd.DataFrame()
+        for pad in ([fut_fmt["pad"]] if fut_fmt["pad"] in (True, False) else [True, False]):
+            try:
+                f = candles(api, ex, "FNO", fut_symbol(ex, sym, e, pad), s, min(e, end), "15minute", tries=2)
+            except Exception as err:
+                if is_forbidden(err):
+                    raise
+                log.debug("futures %s %s: %s", sym, e, err)
+                f = pd.DataFrame()
+            if not f.empty and "oi" in f and f["oi"].notna().any():
+                fut_fmt["pad"] = pad
+                return f
+        return pd.DataFrame()
+
     for n, r in enumerate(stocks.itertuples(index=False), 1):
         sym, ex = r.underlying, r.exchange or "NSE"
         say(f"Downloading {sym} ({n} of {len(stocks)}): 5-minute candles, daily chart and futures OI ...", n - 1, len(stocks))
@@ -149,19 +170,16 @@ def download(api, pick: pd.DataFrame, days: list[date], store=None, status=None,
             used = sorted({e for d in test_days for e in near_next(d, exps)})
             for e in used:
                 first_use = min(d for d in test_days if e in near_next(d, exps))
-                s = prev_trading_day(first_use, cfg)
-                f = pd.DataFrame()
-                for pad in (True, False):
-                    try:
-                        f = candles(api, ex, "FNO", fut_symbol(ex, sym, e, pad), s, min(e, end), "15minute")
-                    except Exception as err:
-                        log.debug("futures %s %s: %s", sym, e, err)
-                        f = pd.DataFrame()
-                    if not f.empty:
-                        break
-                if not f.empty and f["oi"].notna().any():
+                f = fut_candles(sym, ex, e, prev_trading_day(first_use, cfg))
+                if not f.empty:
                     futs[e.isoformat()] = f[["time", "close", "oi"]]
             data["fut"][sym] = futs
+            if fut_fmt["pad"] is None:
+                fut_fmt["tried"] += 1
+                if fut_fmt["tried"] >= 3:          # three stocks and no futures data at all: leave OI out
+                    fut_fmt["pad"] = "none"
+                    log.warning("Groww returned no past futures candles for the first stocks, so futures OI is left "
+                                "out of this test (the live score still uses it).")
         except Exception as e:
             from .access import is_forbidden
 

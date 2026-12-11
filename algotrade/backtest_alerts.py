@@ -200,7 +200,7 @@ class _Api:
     def __init__(self, groww, limiter, root):
         self.g, self.limiter, self.root, self.calls = groww, limiter, root, 0
 
-    def __call__(self, name: str, **kw):
+    def __call__(self, name: str, _tries: int = 4, **kw):
         from .prep import _other_build_running, with_retry
 
         while _other_build_running():          # the plan build has priority on Groww's rate limit
@@ -214,7 +214,7 @@ class _Api:
                 return fn(**kw, timeout=30)
             except TypeError:
                 return fn(**kw)
-        return with_retry(call)
+        return with_retry(call, tries=_tries)
 
 
 def candles_5m(api: _Api, exchange: str, segment: str, gsym: str, start: date, end: date) -> pd.DataFrame:

@@ -261,9 +261,45 @@ def test_live_scanner_schedule_and_warm_up(scanner_at):
     assert len(c.early.ctx) == len(c.early.stocks()) and g.calls["hist"] - calls == len(c.early.stocks())
     open_ = now.replace(hour=9, minute=25, second=10)
     assert c.early.tick(open_) is False                           # wait for Groww to have the 9:20 candle
-    assert c.early.tick(open_.replace(second=30)) is True
+    assert c.early.tick(open_.replace(second=30)) is False        # no live prices yet: wait, don't use up the round
+    assert "waiting for live prices" in c.early.status and c.early.updated is None
+    for sym in c.early.stocks():
+        c.last_price[sym] = c.detectors[sym].prev_close * 1.01
+    assert c.early.tick(open_.replace(second=35)) is True
     assert c.early.tick(open_.replace(minute=27)) is False        # once per 5-minute candle
     assert c.early.tick(now.replace(hour=15, minute=45)) is False  # after the close
+
+
+def test_live_scanner_first_scan_after_a_midday_start(scanner_at, monkeypatch):
+    """Started after the open: nothing warmed up. The first scan gets each stock's history and today's candles in
+    one request (not two), shows scores while it runs, and reports its progress instead of a stale status."""
+    from algotrade import early_live
+
+    c, g, now = scanner_at(280, trend_today={"BEL": 0.06})        # 13:55
+    assert not c.early.ctx and c.early.status == "starting"
+    monkeypatch.setattr(early_live, "PUBLISH_EVERY", 3)
+    cash, seen = [], []
+    real_candles, real_load = c.early._candles, c.early._load
+
+    def spy_candles(sym, gsym, segment, *a, **k):
+        if segment == "CASH":
+            cash.append(sym)
+        return real_candles(sym, gsym, segment, *a, **k)
+
+    def spy_load(sym, t):
+        seen.append((len(c.early.results), c.early.updated, c.early.status))
+        return real_load(sym, t)
+    monkeypatch.setattr(c.early, "_candles", spy_candles)
+    monkeypatch.setattr(c.early, "_load", spy_load)
+    n = c.early.scan_once(now)
+    stocks = [s for s in cash if s != "NIFTY"]
+    assert n >= 4 and len(stocks) == len(set(stocks)) == len(seen)          # one request per stock
+    assert any(r > 0 and u is None for r, u, _ in seen)                      # scores shown before the end
+    assert seen[0][2].startswith("first scan since the collector started: 0 of")
+    assert c.early.updated == now.isoformat() and "BEL" in c.early.flagged
+    cash.clear()
+    c.early.scan_once(now + timedelta(minutes=5))                            # next round: today's candles only
+    assert len([s for s in cash if s != "NIFTY"]) == len(stocks)
 
 
 def test_live_scanner_pauses_without_historical_access(scanner_at):

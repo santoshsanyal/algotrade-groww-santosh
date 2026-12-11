@@ -34,7 +34,10 @@ MAX_OI = 30                # leading candidates whose futures OI is fetched each
 OI_MIN_SCORE = 35
 WARMUP_FROM = dtime(8, 50)
 SCAN_DELAY_S = 20          # wait after a candle closes so Groww has it
-SHARE = 0.35               # share of the collector's rate limit
+SHARE = 0.5                # share of the collector's rate limit (the collector's own limiter still caps the total)
+HIST_DAYS = 16             # calendar days of 5-minute candles for the usual volume pace
+READY_SHARE = 0.5          # don't scan until at least this share of stocks has a live price and yesterday's close
+PUBLISH_EVERY = 15         # first scan of the day: show scores while it runs, every this many stocks
 
 
 class EarlyScanner:
@@ -50,7 +53,7 @@ class EarlyScanner:
         self.flagged: dict[str, dict] = {}       # symbol -> the first time it became an Early mover today
         self.updated: str | None = None
         self.scanned = 0
-        self.status = "waiting for the market to open"
+        self.status = "starting"
         self.warmed = False
         self.last_bar: datetime | None = None
         self.failures = 0
@@ -73,23 +76,46 @@ class EarlyScanner:
         return [s for s, i in self.c.info.items() if not i.get("is_index")]
 
     # ---- before the session: daily chart + usual volume pace -------------------------------------
+    def _build_context(self, sym: str, today: date, hist: pd.DataFrame) -> early.Context | None:
+        """Context from the last sessions' 5-minute candles (before today) and the saved daily chart."""
+        if not hist.empty:
+            hist = hist[hist["time"].dt.date < today]
+        daily = self.c.store.load_daily(sym, need_open=False)    # only highs, lows and closes are used
+        if not daily.empty:
+            daily = daily[daily["time"].dt.date < today]
+        daily = early.daily_from_5m(daily, hist)
+        det = self.c.detectors.get(sym)
+        pc = det.prev_close if det is not None and det.prev_close else None
+        return early.day_context(daily, hist, prev_close=pc)
+
+    def _load(self, sym: str, now: datetime) -> tuple[early.Context | None, pd.DataFrame]:
+        """A stock's context and today's completed 5-minute candles. A stock seen for the first time today (the
+        collector started after the open) gets both from ONE request, so the first scan is twice as fast."""
+        today = now.date()
+        gsym = self._gsym(sym)
+        if sym in self.ctx:
+            ctx = self.ctx[sym]
+            return ctx, (self._today_bars(sym, gsym, "CASH", now) if ctx is not None else pd.DataFrame())
+        df = self._candles(sym, gsym, "CASH", datetime.combine(today - timedelta(days=HIST_DAYS), dtime(9, 15), IST), now)
+        if df.empty:
+            ctx = self._build_context(sym, today, df)
+            self.ctx[sym] = ctx
+            return ctx, df
+        d = df["time"].dt.date
+        ctx = self._build_context(sym, today, df[d < today])
+        self.ctx[sym] = ctx
+        bars = df[(d == today) & (df["time"] + pd.Timedelta(minutes=5) <= now)].reset_index(drop=True)
+        return ctx, bars
+
     def context(self, sym: str, today: date) -> early.Context | None:
         if sym in self.ctx:
             return self.ctx[sym]
         ctx = None
         try:
             prev = prev_trading_day(today, self.c.cfg)
-            start = datetime.combine(today - timedelta(days=16), dtime(9, 15), IST)
+            start = datetime.combine(today - timedelta(days=HIST_DAYS), dtime(9, 15), IST)
             hist = self._candles(sym, self._gsym(sym), "CASH", start, datetime.combine(prev, dtime(15, 30), IST))
-            if not hist.empty:
-                hist = hist[hist["time"].dt.date < today]
-            daily = self.c.store.load_daily(sym, need_open=False)    # only highs, lows and closes are used
-            if not daily.empty:
-                daily = daily[daily["time"].dt.date < today]
-            daily = early.daily_from_5m(daily, hist)
-            det = self.c.detectors.get(sym)
-            pc = det.prev_close if det is not None and det.prev_close else None
-            ctx = early.day_context(daily, hist, prev_close=pc)
+            ctx = self._build_context(sym, today, hist)
         except Exception as e:
             if not self.c.gate.hit("historical", e):
                 log.debug("early mover context %s: %s", sym, e)
@@ -166,12 +192,14 @@ class EarlyScanner:
         except Exception:
             return None
 
-    def scan_once(self, now: datetime | None = None) -> int:
-        """Score the moving stocks now. Returns how many were scored."""
+    def scan_once(self, now: datetime | None = None) -> int | None:
+        """Score the moving stocks now. Returns how many were scored, or None if live prices aren't in yet (just
+        after the collector started); then the round is tried again a few seconds later."""
         now = now or now_ist()
         today = now.date()
         if self.day != today:
             self.day, self.ctx, self.results, self.flagged, self.warmed = today, {}, {}, {}, False
+            self.updated, self.scanned = None, 0
         if not self.c.gate.ok("historical"):
             self.status = "paused: Groww refused historical candles (see Health check)"
             return 0
@@ -182,6 +210,10 @@ class EarlyScanner:
                 if det is not None and det.prev_close and px:
                     changes[sym] = (px / det.prev_close - 1) * 100
             nifty_det, nifty_px = self.c.detectors.get("NIFTY"), self.c.last_price.get("NIFTY")
+        n_stocks = len(self.stocks())
+        if n_stocks and len(changes) < READY_SHARE * n_stocks:
+            self.status = f"waiting for live prices ({len(changes)} of {n_stocks} stocks so far)"
+            return None
         keep = {s for s, r in self.results.items() if r.get("score", 0) >= early.SHOW_SCORE} | set(self.flagged)
         cands = sorted((s for s, ch in changes.items() if abs(ch) >= SCAN_MIN_MOVE or s in keep),
                        key=lambda s: -abs(changes[s]))[:MAX_SCAN]
@@ -198,20 +230,24 @@ class EarlyScanner:
                 return 0
         sect = early.sector_moves(changes)
         prelim: dict[str, tuple] = {}
-        for sym in cands:
+        first = self.updated is None            # nothing shown yet today: show scores while this round runs
+        for i, sym in enumerate(cands, 1):
             if self.c.stop.is_set():
                 break
-            ctx = self.context(sym, today)
-            if ctx is None:
-                continue
+            if i % 5 == 1:
+                self.status = (f"{'first scan since the collector started' if first else 'scanning'}: "
+                               f"{i - 1} of {len(cands)} moving stocks done")
+            if first and prelim and i % PUBLISH_EVERY == 1:
+                with self.lock:
+                    self.results = {s: dict(p[2], at=now.isoformat()) for s, p in prelim.items()}
             try:
-                bars = self._today_bars(sym, self._gsym(sym), "CASH", now)
+                ctx, bars = self._load(sym, now)
             except Exception as e:
                 if self.c.gate.hit("historical", e):
                     break
                 log.debug("early mover candles %s: %s", sym, e)
                 continue
-            if bars.empty:
+            if ctx is None or bars.empty:
                 continue
             sc, npeer, sname = sect.get(sym, (None, 0, None))
             args = (ctx, bars["open"], bars["high"], bars["low"], bars["close"], bars["volume"],
@@ -286,6 +322,7 @@ class EarlyScanner:
         if WARMUP_FROM <= t < dtime(9, 15) and not self.warmed:
             if self.day != today:
                 self.day, self.ctx, self.results, self.flagged = today, {}, {}, {}
+                self.updated, self.scanned = None, 0
             n = self.warm_up(now)
             self.warmed = True
             if n:
@@ -296,10 +333,12 @@ class EarlyScanner:
         bar = now.replace(minute=now.minute // 5 * 5, second=0, microsecond=0)
         if self.last_bar == bar or (now - bar).total_seconds() < SCAN_DELAY_S:
             return False
-        self.last_bar = bar
         t0 = time.time()
         n = self.scan_once(now)
-        log.debug("early mover round: %d stocks in %.0f s", n, time.time() - t0)
+        if n is None:                      # live prices not in yet: try this round again shortly
+            return False
+        self.last_bar = bar
+        log.info("Early mover round at %s: %d stocks scored in %.0f s.", bar.strftime("%H:%M"), n, time.time() - t0)
         return True
 
 

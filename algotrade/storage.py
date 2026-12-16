@@ -31,6 +31,9 @@ CREATE INDEX IF NOT EXISTS ix_cs_ts ON chain_summary(ts);
 CREATE INDEX IF NOT EXISTS ix_cr_ts ON chain_rows(ts);
 CREATE INDEX IF NOT EXISTS ix_c1_start ON candles_1m(start);
 CREATE INDEX IF NOT EXISTS ix_sig_time ON signals(time);
+CREATE TABLE IF NOT EXISTS paper_trades (id INTEGER PRIMARY KEY AUTOINCREMENT, day TEXT, time TEXT, underlying TEXT,
+  kind TEXT, action TEXT, option TEXT, status TEXT, reason TEXT, pnl REAL, data TEXT);
+CREATE INDEX IF NOT EXISTS ix_paper_day ON paper_trades(day);
 """
 
 
@@ -95,6 +98,33 @@ class Store:
             self.conn.execute(f"INSERT INTO signals ({','.join(cols)}) VALUES ({','.join('?' * len(cols))})",
                               [card.get(c) for c in cols])
             self.conn.commit()
+
+    # ---- paper trades (simulated: see algotrade/paper.py) ----------------------
+    PAPER_COLS = ("day", "time", "underlying", "kind", "action", "option", "status", "reason", "pnl", "data")
+
+    def paper_add(self, row: dict) -> int:
+        with self.lock:
+            cur = self.conn.execute(f"INSERT INTO paper_trades ({','.join(self.PAPER_COLS)}) VALUES "
+                                    f"({','.join('?' * len(self.PAPER_COLS))})", [row.get(c) for c in self.PAPER_COLS])
+            self.conn.commit()
+            return int(cur.lastrowid)
+
+    def paper_update(self, id_: int, row: dict) -> None:
+        with self.lock:
+            self.conn.execute(f"UPDATE paper_trades SET {', '.join(c + '=?' for c in self.PAPER_COLS)} WHERE id=?",
+                              [row.get(c) for c in self.PAPER_COLS] + [int(id_)])
+            self.conn.commit()
+
+    def paper_rows(self, day: str | None = None, statuses: tuple | None = None) -> pd.DataFrame:
+        """Paper trades and skipped alerts, oldest first."""
+        sql, args = "SELECT * FROM paper_trades WHERE 1=1", []
+        if day:
+            sql += " AND day=?"
+            args.append(day)
+        if statuses:
+            sql += f" AND status IN ({','.join('?' * len(statuses))})"
+            args += list(statuses)
+        return self.query(sql + " ORDER BY id", tuple(args))
 
     # ---- daily candle cache -------------------------------------------------
     def save_daily(self, symbol: str, df: pd.DataFrame) -> None:

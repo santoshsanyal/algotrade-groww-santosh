@@ -1,0 +1,407 @@
+"""🧾 Paper trading (algotrade/paper.py): simulated trades on the alerts, with strict risk limits. No orders."""
+import json
+import random
+import re
+import sys
+from dataclasses import replace
+from datetime import datetime
+from datetime import time as dtime
+from pathlib import Path
+
+import pandas as pd
+import pytest
+
+sys.path.insert(0, str(Path(__file__).parent))
+from mockgroww import MockGroww  # noqa: E402
+from test_e2e import _orb_path, _ticks, at_open, collector, home  # noqa: E402,F401  (fixtures)
+
+import algotrade.config as config  # noqa: E402
+from algotrade import paper  # noqa: E402
+from algotrade.paper import Day, Position, Rules, loss_at_stop  # noqa: E402
+from algotrade.ratelimit import RateLimiter  # noqa: E402
+from algotrade.storage import Store  # noqa: E402
+from algotrade.timeutil import IST  # noqa: E402
+
+REPO = Path(__file__).resolve().parent.parent
+RULES = Rules(capital=100000, risk_per_trade=1000, daily_max_loss=3000, max_trades=2, max_open=1)
+SIG = dict(underlying="NIFTY", kind="ORB", action="BUY CE", trading_symbol="NIFTY24500CE", entry=100.0,
+           stop_loss=94.0, lot_size=65)
+T0 = "2026-12-10T10:00:00+05:30"
+TEN = dtime(10, 0)
+
+
+def take(rules=RULES, sig=None, lots=None, day=None) -> tuple[Day, Position]:
+    d = day or Day(rules, "2026-12-10")
+    s = {**SIG, **(sig or {})}
+    n, why, code = d.decide(s, TEN)
+    assert lots or n, why
+    return d, d.open_position(s, lots or n, T0, note=why)
+
+
+def bar(p, o, h, lo, c, i=1):
+    p.step(f"2026-12-10T10:{5 * i:02d}:00+05:30", o, h, lo, c)
+
+
+# ---- managing one trade ---------------------------------------------------------------------------------
+def test_stop_loss_caps_the_loss_at_the_risk_per_trade():
+    d, p = take()
+    assert p.lots >= 1 and p.target == pytest.approx(100 + 2 * 6)
+    assert p.risk_rupees <= RULES.risk_per_trade
+    bar(p, 100, 101, 95, 96)
+    assert p.status == "open"
+    bar(p, 96, 97, 93, 93.5, 2)                       # through the stop: sold at the stop, not at the low
+    assert p.status == "closed" and p.reason == "stop-loss" and p.legs[-1]["price"] == 94.0
+    assert p.net() == pytest.approx(-p.risk_rupees, abs=0.01) and -p.net() <= RULES.risk_per_trade
+    assert p.r_mult() == pytest.approx(-1.0)
+
+
+def test_a_candle_touching_stop_and_target_counts_the_stop():
+    _, p = take()
+    bar(p, 100, 115, 93, 110)
+    assert p.reason == "stop-loss" and p.net() < 0
+
+
+def test_gap_below_the_stop_sells_at_the_open():
+    _, p = take()
+    bar(p, 90, 91, 89, 90)
+    assert p.reason == "stop-loss (gap)" and p.legs[-1]["price"] == 90
+    assert -p.net() > p.risk_rupees                   # a gap is the one way to lose more than planned
+
+
+def test_target_books_two_r():
+    _, p = take(lots=1)
+    bar(p, 101, 113, 100.5, 112)
+    assert p.reason == "target" and p.legs[-1]["price"] == 112
+    assert 1.2 < p.r_mult() < 2.0                     # 2R before slippage and charges, which take a good bite
+
+
+def test_break_even_half_booking_and_trailing():
+    d, p = take(sig={"stop_loss": 97.0}, lots=2)      # R = 3
+    bar(p, 100, 103.2, 99.5, 102.5)                   # +1R: half booked at 103, stop to break-even
+    assert p.be_done and len(p.legs) == 1 and p.legs[0]["qty"] == 65 and p.legs[0]["price"] == 103.0
+    assert p.stop == p.be_price and 100 < p.be_price < 103
+    assert p.stop_kind() == "break-even stop" and p.worst_case() > 0     # can no longer lose (gaps aside)
+    bar(p, 102.5, 105, 102, 104.8, 2)                 # best 105: stop trails 1R behind it
+    assert p.stop == pytest.approx(102.0) and p.stop_kind() == "trailing stop"
+    bar(p, 104.8, 104.9, 101, 101.5, 3)
+    assert p.status == "closed" and p.reason == "trailing stop" and p.legs[-1]["price"] == 102.0
+    assert p.net() > 0 and [m["why"] for m in p.stop_moves] == ["break-even", "trailing"]
+
+
+def test_break_even_stop_gives_back_about_nothing():
+    _, p = take(sig={"stop_loss": 97.0}, lots=1)
+    bar(p, 100, 103.1, 99.5, 102)
+    assert p.be_done and len(p.legs) == 0             # 1 lot can't be split
+    bar(p, 102, 102.2, 99, 99.5, 2)
+    assert p.reason == "break-even stop" and abs(p.net()) < 2
+
+
+def test_stop_raised_inside_a_candle_counts_when_it_closes_below():
+    """Up to +1R (stop to break-even), then down to close below break-even in the same candle: the price crossed
+    the new stop after it was set, so the trade is out at break-even, not at a later, lower open."""
+    _, p = take(sig={"stop_loss": 97.0}, lots=1)
+    bar(p, 100, 103.5, 99.0, 99.2)
+    assert p.status == "closed" and p.reason == "break-even stop" and abs(p.net()) < 2
+
+
+def test_live_ticks_sell_at_the_price_seen():
+    _, p = take(sig={"stop_loss": 97.0}, lots=1)
+    for px in (101, 102.5, 103.4, 105.5, 102.4):
+        p.step(T0, px, px, px, px, tick=True)
+    assert p.status == "closed" and p.reason == "trailing stop" and p.legs[-1]["price"] == 102.4
+    assert p.stop == pytest.approx(102.5)
+
+
+def test_position_survives_a_round_trip_to_the_database():
+    _, p = take(sig={"stop_loss": 97.0}, lots=2)
+    bar(p, 100, 103.2, 99.5, 102.5)
+    q = Position.from_json(p.to_row()["data"])
+    assert q.legs == p.legs and q.stop == p.stop and q.qty_open == p.qty_open and q.net() == pytest.approx(p.net())
+
+
+# ---- which alerts it takes -----------------------------------------------------------------------------------
+def _closed(d, sym, net_sign):
+    _, p = take(sig={"underlying": sym}, lots=1, day=d)
+    bar(p, 100, 113, 100, 112) if net_sign > 0 else bar(p, 100, 100, 93, 93)
+    return p
+
+
+@pytest.mark.parametrize("case,code", [
+    ("late", "late"), ("move", "level"), ("track", "track"), ("bad_stop", "no_stop"), ("lot_risk", "lot_risk"),
+    ("costs", "costs"), ("cash", "cash"), ("open", "max_open"), ("symbol", "symbol"), ("max_trades", "max_trades"),
+    ("streak", "streak"), ("daily", "daily_limit"), ("room", "room")])
+def test_every_skip_reason(case, code):
+    r, sig, at, edge = RULES, dict(SIG), TEN, None
+    d = Day(r, "2026-12-10")
+    if case == "late":
+        at = dtime(14, 31)
+    elif case == "move":
+        sig["kind"] = "MOVE"
+    elif case == "track":
+        edge = {"ORB": {"n": 40, "avg_r": -0.12}}
+    elif case == "bad_stop":
+        sig["stop_loss"] = 100.5
+    elif case == "lot_risk":
+        sig["stop_loss"] = 80.0                     # 1 lot loses ~₹1,400
+    elif case == "costs":
+        sig.update(entry=10.0, stop_loss=9.9)
+    elif case == "cash":
+        d = Day(replace(r, capital=5000), "2026-12-10")
+    elif case == "open":
+        take(sig={"underlying": "BANKNIFTY"}, lots=1, day=d)
+    elif case == "symbol":
+        _closed(d, "NIFTY", +1)
+    elif case == "max_trades":
+        d = Day(replace(r, stop_after_losses=0), "2026-12-10")
+        _closed(d, "A", +1), _closed(d, "B", -1)
+    elif case == "streak":
+        d = Day(replace(r, max_trades=5, daily_max_loss=10000), "2026-12-10")
+        _closed(d, "A", -1), _closed(d, "B", -1)
+    elif case == "daily":
+        d = Day(replace(r, max_trades=9, stop_after_losses=0, daily_max_loss=1000), "2026-12-10")
+        _closed(d, "A", -1), _closed(d, "B", -1)
+    elif case == "room":
+        d = Day(replace(r, max_open=2, daily_max_loss=1200), "2026-12-10")
+        take(sig={"underlying": "BANKNIFTY"}, lots=1, day=d)             # ~₹475 at risk while open: ~₹725 left
+        sig["stop_loss"] = 89.0                                         # 1 lot ~₹830: within ₹1,000, not ₹725
+    lots, why, got = d.decide(sig, at, edge)
+    assert lots == 0 and got == code, why
+    assert why and (why[0].isupper() or why[0].isdigit())
+
+
+def test_track_record_needs_enough_alerts_and_takes_winning_levels():
+    d = Day(RULES, "2026-12-10")
+    assert d.decide(SIG, TEN, {"ORB": {"n": 5, "avg_r": -0.5}})[0] > 0          # too few to judge
+    assert d.decide(SIG, TEN, {"ORB": {"n": 50, "avg_r": 0.08}})[0] > 0         # made money: taken
+    off = Day(replace(RULES, use_track_record=False), "2026-12-10")
+    assert off.decide(SIG, TEN, {"ORB": {"n": 50, "avg_r": -0.3}})[0] > 0
+
+
+def test_sizing_never_breaks_a_limit():
+    rng = random.Random(7)
+    for _ in range(3000):
+        r = Rules(capital=rng.choice([10000, 50000, 200000]), risk_per_trade=rng.choice([300, 1000, 2500]),
+                  daily_max_loss=rng.choice([500, 2000, 6000]), max_open=3, max_trades=5, stop_after_losses=0)
+        d = Day(r, "2026-12-10")
+        for _k in range(rng.randint(0, 2)):
+            e = rng.uniform(20, 300)
+            take(r, sig={"underlying": f"X{_k}", "entry": e, "stop_loss": e * 0.97, "lot_size": 15}, lots=1, day=d)
+        e = rng.uniform(2, 600)
+        s = dict(SIG, entry=e, stop_loss=e * rng.uniform(0.6, 0.99), lot_size=rng.choice([15, 30, 65, 75, 500, 1800]))
+        room, cash = d.room(), r.capital - d.cash_in_use()
+        lots, why, code = d.decide(s, TEN)
+        if lots:
+            loss = loss_at_stop(s["entry"], s["stop_loss"], lots * s["lot_size"], r.slippage, r.brokerage)
+            assert loss <= r.risk_per_trade + 1e-6 and loss <= room + 1e-6, why
+            assert lots * s["entry"] * (1 + r.slippage) * s["lot_size"] <= cash + 1e-6
+
+
+def test_daily_loss_never_passes_the_limit_without_gaps():
+    """Random days of alerts with continuous option prices (each candle opens at the last close): every trade
+    loses at most the risk per trade, and every day at most the daily limit, whatever the stops and trails do."""
+    rng = random.Random(11)
+    r = Rules(capital=200000, risk_per_trade=800, daily_max_loss=2000, max_trades=6, max_open=3, stop_after_losses=0,
+              levels=paper.ALL_LEVELS)
+    worst_day = 0.0
+    for day_n in range(250):
+        alerts, paths = [], {}
+        t0 = int(datetime(2026, 1, 1, 9, 30, tzinfo=IST).timestamp()) + day_n * 86400
+        for i in range(rng.randint(1, 7)):
+            ta = t0 + 300 * rng.randint(0, 50)
+            e = rng.uniform(40, 250)
+            path, px = [], e
+            for k in range(rng.randint(3, 60)):
+                o = px
+                c = max(0.5, o * (1 + rng.gauss(0, 0.06)))
+                path.append([ta + 300 * (k + 1), o, max(o, c) * (1 + rng.uniform(0, 0.03)), min(o, c) * (1 - rng.uniform(0, 0.03)), c])
+                px = c
+            aid = len(paths)
+            paths[aid] = path
+            alerts.append({"id": aid, "date": f"D{day_n:03d}", "time": datetime.fromtimestamp(ta, IST).isoformat(),
+                           "underlying": f"S{i}", "level": rng.choice(paper.ALL_LEVELS), "action": "BUY CE",
+                           "option": f"S{i}CE", "entry": round(e, 2), "stop_loss": round(e * rng.uniform(0.85, 0.97), 2),
+                           "lot_size": rng.choice([15, 25, 65]), "r_net": 0.0})
+        taken, _ = paper._replay(pd.DataFrame(alerts), paths, r, walk_forward=False)
+        for p in taken:
+            assert p.status == "closed"
+            assert -p.net() <= r.risk_per_trade + 0.01, (p.reason, p.net())
+        day = sum(p.net() for p in taken)
+        worst_day = min(worst_day, day)
+        assert day >= -r.daily_max_loss - 0.01, day
+    assert worst_day < -0.5 * r.daily_max_loss          # the test did reach the limit's neighbourhood
+
+
+# ---- the paper rules on past alerts ----------------------------------------------------------------------
+@pytest.fixture
+def alert_test_home(home):  # noqa: F811
+    from algotrade import backtest_alerts as bt
+
+    cfg = config.load_config()
+    store = Store(home / cfg["storage"]["sqlite_path"])
+    bt.run(MockGroww(intraday=True), store, cfg, RateLimiter(10**6, 10**7), days=15, stocks=2)
+    return cfg, store
+
+
+def test_alert_test_keeps_option_prices_for_paper(alert_test_home):
+    cfg, store = alert_test_home
+    tr, pt = store.plan_table("alert_test_trades"), store.plan_table("alert_test_paths")
+    priced = tr[tr["priced_with"] == "option prices"]
+    assert len(priced) > 20 and set(pt["id"]) == set(priced["id"])
+    path = json.loads(pt["path"].iloc[0])
+    assert len(path[0]) == 5 and all(a[0] < b[0] for a, b in zip(path, path[1:]))
+
+
+def test_paper_test_matches_the_alert_test_and_reports_losses(alert_test_home):
+    from algotrade import backtest_alerts as bt
+
+    cfg, store = alert_test_home
+    out = paper.paper_test(store, cfg)
+    assert out["state"] == "done" and [v["code"] for v in out["variants"]] == ["rules", "plain", "every"]
+    every = out["variants"][2]
+    s = bt.summarise(store.plan_table("alert_test_trades"), cfg)
+    assert every["trades"] == s["tested"] and every["net"] == pytest.approx(s["pnl"], abs=1)   # same engine, same costs
+    main = out["main"]
+    assert main["trades"] + main["skipped"] == out["alerts"]
+    assert main["losses"] == sum(1 for t in main["trades_list"] if t["net"] < 0)              # losers are listed
+    assert main["largest_loss"] >= -cfg["capital"] * cfg["risk"]["risk_per_trade_pct"] / 100 * 1.5
+    assert {x["code"] for x in main["skip_reasons"]} <= set(paper.SKIP_LABELS)
+
+
+def test_paper_test_is_walk_forward(alert_test_home, monkeypatch):
+    cfg, store = alert_test_home
+    seen = []
+    real = paper.level_edge
+
+    def spy(df):
+        seen.append(df["date"].max() if len(df) else None)
+        return real(df)
+
+    monkeypatch.setattr(paper, "level_edge", spy)
+    alerts = paper.priced_alerts(store, cfg)
+    paths = {int(i): json.loads(p) for i, p in store.plan_table("alert_test_paths")[["id", "path"]].values}
+    days = sorted(alerts["date"].unique())
+    seen.clear()
+    paper._replay(alerts, paths, paper.rules_from(cfg))
+    assert len(seen) == len(days)
+    for d, last in zip(days, seen):
+        assert last is None or last < d                 # only earlier days
+
+
+def test_paper_test_without_paths_or_alert_test(home):  # noqa: F811
+    cfg = config.load_config()
+    store = Store(home / cfg["storage"]["sqlite_path"])
+    assert paper.paper_test(store, cfg)["state"] == "no_alert_test"
+    store.save_tables({"alert_test_trades": pd.DataFrame([{"date": "2026-12-10", "priced_with": "estimate", "r_gross": 1.0,
+                                                           "entry": None, "stop_loss": None, "lot_size": 65}]),
+                       "alert_test_meta": pd.DataFrame([{"json": json.dumps({"ran_at": "x", "from": "a", "to": "b"})}])})
+    assert paper.paper_test(store, cfg)["state"] == "no_paths"
+
+
+# ---- live paper trading ---------------------------------------------------------------------------------
+class FakeFno:
+    """Option prices only (get_ltp on FNO, or the option chain); fails the test on anything order-like."""
+
+    def __init__(self, ltp=None, chain=None):
+        self.ltp, self.chain, self.calls = dict(ltp or {}), dict(chain or {}), []
+
+    def __getattr__(self, name):
+        if "order" in name.lower():
+            raise AssertionError(f"paper trading must never call {name}")
+        raise AttributeError(name)
+
+    def get_ltp(self, segment, exchange_trading_symbols, timeout=None):
+        self.calls.append(("ltp", segment))
+        assert segment == "FNO"
+        return {k: self.ltp[k.split("_", 1)[1]] for k in exchange_trading_symbols if k.split("_", 1)[1] in self.ltp}
+
+    def get_option_chain(self, exchange, underlying, expiry_date, timeout=None):
+        self.calls.append(("chain", underlying))
+        return {"underlying_ltp": 1, "strikes": {"24500": {"CE": {"trading_symbol": o, "ltp": v}
+                                                           for o, v in self.chain.items()}}}
+
+
+def _trader(home, g=None, now=None, **paper_cfg):  # noqa: F811
+    cfg = config.load_config()
+    cfg["paper"] = {**cfg.get("paper", {}), **paper_cfg}
+    store = Store(home / cfg["storage"]["sqlite_path"])
+    return paper.PaperTrader(store, cfg, g, now=now or _at(datetime(2026, 12, 10).date(), 9, 0)), store, cfg
+
+
+def _at(day, hh, mm):
+    return datetime(day.year, day.month, day.day, hh, mm, tzinfo=IST)
+
+
+def test_paper_trader_takes_manages_and_survives_a_restart(home):  # noqa: F811
+    day = datetime(2026, 12, 10).date()
+    pt, store, cfg = _trader(home)
+    p = pt.on_card(dict(SIG, time=T0), expiry="2026-12-15", now=_at(day, 10, 1))
+    assert p is not None and p.id and store.paper_rows(statuses=("open",)).shape[0] == 1
+    pt.on_price("NIFTY24500CE", 106.5, now=_at(day, 10, 20))
+    assert p.be_done and p.stop == p.be_price
+    assert pt.on_card(dict(SIG, underlying="BANKNIFTY", trading_symbol="BN1CE"), now=_at(day, 10, 25)) is None
+    skip = store.paper_rows(statuses=("skipped",))
+    assert "already open" in skip["reason"].iloc[0]
+    # restart: the open trade and today's count come back from the database
+    pt2, _, _ = _trader(home, now=_at(day, 10, 30))
+    assert [x.id for x in pt2.book.open()] == [p.id] and pt2.book.open()[0].be_done
+    pt2.on_price("NIFTY24500CE", 112.5, now=_at(day, 10, 40))
+    row = store.paper_rows(statuses=("closed",)).iloc[0]
+    assert row["reason"] == "target" and row["pnl"] > 0
+
+
+def test_open_trade_from_an_earlier_day_is_closed_at_its_last_price(home):  # noqa: F811
+    day = datetime(2026, 12, 10).date()
+    pt, store, _ = _trader(home)
+    p = pt.on_card(dict(SIG), now=_at(day, 10, 1))
+    pt.on_price(p.option, 98.0, now=_at(day, 11, 0))
+    pt.restore(_at(datetime(2026, 12, 11).date(), 9, 0))           # the next morning
+    row = store.paper_rows().iloc[0]
+    assert row["status"] == "closed" and "last seen price ₹98.00" in row["reason"] and row["pnl"] < 0
+
+
+def test_poll_prices_from_fno_ltp_then_option_chain_and_square_off(home):  # noqa: F811
+    day = datetime(2026, 12, 10).date()
+    g = FakeFno(ltp={"NIFTY24500CE": 101.0})
+    pt, store, cfg = _trader(home, g)
+    p = pt.on_card(dict(SIG), expiry="2026-12-15", now=_at(day, 10, 1))
+    assert pt.poll_once(_at(day, 10, 2)) == 1 and p.last_price == 101.0 and g.calls[-1] == ("ltp", "FNO")
+    g.ltp.clear()
+    g.chain["NIFTY24500CE"] = 102.0                                  # get_ltp misses it: the option chain has it
+    assert pt.poll_once(_at(day, 10, 3)) == 1 and p.last_price == 102.0 and ("chain", "NIFTY") in g.calls
+    pt._chain_at.clear()
+    pt.poll_once(_at(day, 15, 10))                                   # 3:10 PM: sold at the last price
+    assert p.status == "closed" and p.reason == "3:10 PM exit" and p.legs[-1]["price"] == 102.0
+
+
+def test_paper_trading_off_takes_nothing(home):  # noqa: F811
+    pt, store, _ = _trader(home, enabled=False)
+    assert pt.on_card(dict(SIG), now=_at(datetime(2026, 12, 10).date(), 10, 1)) is None
+    assert store.paper_rows().empty
+
+
+def test_collector_offers_every_alert_to_paper_trading(collector):  # noqa: F811
+    c, g = collector()
+    assert c.paper is not None
+    spot = float(g.series["NIFTY"]["close"].iloc[-1])
+    _ticks(c, at_open(), _orb_path(spot))
+    sig = c.store.query("SELECT * FROM signals")
+    rows = c.store.paper_rows()
+    assert len(sig) >= 1 and len(rows) == len(sig)          # each alert: a paper trade or the reason it was skipped
+    assert set(rows["status"]) <= {"open", "closed", "skipped"} and rows["reason"].notna().all()
+
+
+def test_no_order_code_anywhere():
+    """The project gives guidance and paper trades only: no code calls Groww's order APIs."""
+    pat = re.compile(r"\b(place_order|modify_order|cancel_order|place_gtt|smart_order)\b")
+    hits = [f"{f}:{i}" for f in list((REPO / "algotrade").glob("*.py")) + list((REPO / "webapp").rglob("*.py"))
+            for i, line in enumerate(f.read_text().splitlines(), 1) if pat.search(line)]
+    assert hits == []
+
+
+def test_paper_settings_from_the_dashboard(home):  # noqa: F811
+    config.save_settings(paper_levels="orb, move, junk", paper_breakeven_at_r=0, paper_last_entry="13:45",
+                         max_trades_per_day=3)
+    r = paper.rules_from(config.apply_settings(config.load_config(), {"paper_stop_after_losses": "x"}))
+    assert r.levels == ("ORB", "MOVE") and r.breakeven_at_r == 0 and r.last_entry == dtime(13, 45)
+    assert r.max_trades == 3 and r.stop_after_losses == 2          # a bad value is ignored, the default stays
+    assert any("Fast move" in x for x in paper.describe(r))

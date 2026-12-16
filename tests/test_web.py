@@ -242,3 +242,41 @@ def test_early_test_button(client, monkeypatch):
     seen.clear()
     client.post("/api/early-test/run", json={"days": 30, "reuse": True})
     assert seen["args"][-1] == "--reuse" and client.get("/api/early-test").json()["has_download"] is True
+
+
+def test_paper_trades_page(client, monkeypatch):
+    """🧾 Paper trades: today's open trade with its stop moved, closed and skipped alerts, all trades so far,
+    the rules, and saving new rules (which restarts the collector)."""
+    import demo_home
+    from mockgroww import MockGroww
+
+    from algotrade import backend
+    from algotrade import config as cfgmod
+    from webapp import server
+
+    demo_home.paper_demo(server.store(), cfgmod.load_config(), client.demo_at, MockGroww())
+    p = client.get("/api/paper").json()
+    assert p["enabled"] and len(p["rules"]) >= 8 and p["limits"]["risk_per_trade"] == 1000
+    d = p["day"]
+    assert d["is_today"] and d["day"] == client.demo_at.date().isoformat() and d["trades"] == 2
+    assert len(d["open"]) == 1 and d["open"][0]["stop_kind"] in ("break-even stop", "trailing stop")
+    assert d["closed"][0]["reason"] == "stop-loss" and d["closed"][0]["net"] < 0         # the loss is shown
+    assert d["stopped"] and "2 of 2" in d["stopped"] and {s["code"] for s in d["skipped"]} >= {"max_trades", "late"}
+    h = p["history"]
+    assert h["trades"] >= 5 and h["losses"] >= 2 and h["wins"] >= 2 and len(h["equity"]) == h["trades"]
+    assert {x["code"] for x in h["skip_reasons"]} >= {"level", "lot_risk"}
+    s = client.get("/api/status").json()["paper"]
+    assert s["today"] == 2 and s["open"] == 1 and s["last"]["option"]
+    assert client.get("/api/paper/test").json()["state"] == "no_alert_test"
+
+    calls = []
+    monkeypatch.setattr(backend, "running_pid", lambda: 4242)
+    monkeypatch.setattr(backend, "stop", lambda: calls.append("stop"))
+    monkeypatch.setattr(backend, "start", lambda: calls.append("start"))
+    r = client.post("/api/paper/settings", json={"paper_levels": ["ORB", "MOVE"], "paper_trail_r": 0,
+                                                 "max_trades_per_day": 3, "paper_last_entry": "13:5"}).json()
+    assert r["saved"] and r["restarted"] and calls == ["stop", "start"]
+    assert r["settings"]["levels"] == ["ORB", "MOVE"] and r["settings"]["trail_r"] == 0 and r["settings"]["last_entry"] == "13:05"
+    assert client.get("/api/paper").json()["limits"]["max_trades"] == 3
+    assert client.post("/api/paper/settings", json={"paper_last_entry": "lunch"}).status_code == 400
+    assert client.post("/api/paper/settings", json={"max_trades_per_day": 0}).status_code == 422

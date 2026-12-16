@@ -132,6 +132,13 @@ class Collector:
         from .early_live import EarlyScanner
 
         self.early = EarlyScanner(self)           # 🚀 Early mover score, every 5 minutes in market hours
+        self.paper = None                         # 🧾 paper trading on the alerts (simulated: never sends an order)
+        try:
+            from .paper import PaperTrader
+
+            self.paper = PaperTrader(self.store, cfg, self.groww, self.limiter, self.gate)
+        except Exception as e:
+            log.warning("Paper trading is off for this session: %s: %s", type(e).__name__, e)
 
     # ---- prices --------------------------------------------------------------------------------
     def _session_bounds(self, d: date) -> tuple[datetime, datetime]:
@@ -486,6 +493,7 @@ class Collector:
                 if card:
                     card.reason += note
                     self.store.signal(card.as_dict())
+                    self._paper_card(card, info, exp)
                     log.warning("SIGNAL: %s %s near ₹%.2f, stop-loss ₹%.2f, target ₹%.2f, %d lot(s), exit by %s. %s %s",
                                 card.action, card.trading_symbol, card.entry, card.stop_loss, card.target,
                                 card.lots, card.exit_by, "" if card.status == "TAKE" else f"[{card.status}]",
@@ -493,6 +501,20 @@ class Collector:
             except Exception as e:
                 if not self.gate.hit("option chain", e):
                     log.warning("breakout card %s failed: %s", symbol, e)
+
+    def _paper_card(self, card, info: dict, exp) -> None:
+        """Offer the alert to paper trading (a simulated trade, or the reason it is skipped). Never stops alerts."""
+        if self.paper is None:
+            return
+        try:
+            self.paper.on_card(card.as_dict(), exchange=info.get("exchange", "NSE"),
+                               expiry=exp.isoformat() if hasattr(exp, "isoformat") else exp)
+        except Exception as e:
+            log.warning("Paper trading could not handle the %s alert: %s: %s", card.underlying, type(e).__name__, e)
+
+    def paper_loop(self) -> None:
+        if self.paper is not None:
+            self.paper.loop(self.stop)
 
     def run_job(self, job: tuple) -> None:
         kind, symbol = job[0], job[1]
@@ -728,7 +750,7 @@ class Collector:
 
     def run(self) -> None:
         for target in (self.heartbeat, self.plan_loop, self.price_poll_loop, self.state_loop, self.prices_loop,
-                       self.worker, self.restart_loop, self.early.loop):
+                       self.worker, self.restart_loop, self.early.loop, self.paper_loop):
             threading.Thread(target=target, daemon=True).start()
         self.start_feed()
         self.chain_loop()

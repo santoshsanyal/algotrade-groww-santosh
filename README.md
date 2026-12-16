@@ -28,6 +28,13 @@ safety rules, step by step with screenshots.
    (vs 1 in 20 of other movers), but they kept going after the flag only about half the time. **↩ Lost VWAP** marks
    a mover back on the wrong side of VWAP (from 9:40), which kept going less often. Tested on past days in Track
    record (`python -m algotrade.backtest_early --days 60`; `--reuse` re-scores the last download without Groww calls).
+   **🧾 Paper trading** takes the alerts as simulated trades, **never sending an order**: only the steadier levels
+   (fast moves left out, and levels that lost money in the alert test), sized so a stop-loss costs at most your risk
+   per trade (a lot that would cost more is skipped, never forced), a daily loss limit that counts open trades at
+   their stop, at most 2 trades a day, a stop after 2 losses in a row, break-even and half booking at +1R, a
+   trailing stop, the 2R target and the 3:10 PM exit, all on live option prices with slippage and charges. The
+   same rules are replayed on the alert test's past alerts (walk-forward) with every losing trade listed
+   (`python -m algotrade.paper`). No rules can promise zero losses; these cap them.
 2. **After 3:35 PM: the next-day plan.** It scores every F&O underlying and **every NSE stock** (series EQ, BE and
    BZ, about 2,000+) on trend, momentum, volatility, volume and OI, and gives entry, stop-loss and target levels, a
    quantity sized to your risk per trade, and a plain-English "why" and "what could go wrong". Nothing is dropped
@@ -81,6 +88,9 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
 - **⚡ Live market**: breakout alert cards (copy the option symbol in one click, optional sound and desktop
   notification), today's movers, option-chain scanner (PCR, max pain, OI walls), and a status line showing how many
   symbols have fresh prices and from where. Outside market hours it shows the last session.
+- **🧾 Paper trades**: today's paper P&L, the daily loss limit used, open trades with their live stop (break-even or
+  trailing), closed trades and every skipped alert with the reason; all paper trades so far; the rules (editable);
+  and the rules replayed on past alerts next to "every alert, no limits".
 - **🗓 Tomorrow's plan**: market mood gauge, plan summary with past win rate, ⭐ Top picks (liquid stocks only), and
   every F&O / stock idea as cards or a sortable, paged table, with filters for direction, grade, liquidity and
   symbol. Search finds any symbol, including ones the plan could not rate (with the reason).
@@ -129,6 +139,7 @@ API doesn't support MCX trading).
 | `algotrade/backtest_alerts.py` | Live alert rules replayed on past 5-minute candles and option prices |
 | `algotrade/early.py`, `early_live.py`, `backtest_early.py` | 🚀 Early mover score, its live scanner, and its test on past days |
 | `algotrade/breakout.py`, `risk.py` | Breakout detector, trade cards, sizing |
+| `algotrade/paper.py` | 🧾 Paper trading: the rules, the live paper trader, and the rules replayed on past alerts |
 | `algotrade/health.py` | Health check of every Groww feature the tool uses |
 | `algotrade/auth.py`, `instruments.py`, `optionchain.py`, `candles.py`, `indicators.py` | Groww login, universe, data helpers |
 | `tests/mockgroww.py` | A realistic fake Groww used by the tests and the demo |
@@ -139,4 +150,5 @@ API doesn't support MCX trading).
   gets at most 45% of it so live prices and alerts are never starved.
 - The local database (`data/`, SQLite in WAL mode) keeps 3 days of option-chain rows and ticks and 30 days of
   1-minute candles and summaries; older rows are removed at each daily start. Logs rotate at 5 MB.
-- No order-placing code exists, by design: signals only. The dashboard listens on localhost only.
+- No order-placing code exists, by design: signals and paper trades only (a test checks that no code calls an order
+  API). The dashboard listens on localhost only.

@@ -9,13 +9,14 @@ How to set up AlgoTrade and use it every trading day, in plain words. The screen
 3. [First run: the Health check](#first-run-the-health-check)
 4. [Your daily routine](#your-daily-routine)
 5. [Live market tab: acting on an alert](#live-market-tab-acting-on-an-alert)
-6. [Tomorrow's plan tab](#tomorrows-plan-tab)
-7. [The detail panel (click any card)](#the-detail-panel-click-any-card)
-8. [Track record: testing the rules on past data](#track-record-testing-the-rules-on-past-data)
-9. [Settings](#settings)
-10. [Logs and troubleshooting](#logs-and-troubleshooting)
-11. [Safety and risk rules](#safety-and-risk-rules)
-12. [Quick reference: words and symbols](#quick-reference-words-and-symbols)
+6. [Paper trades tab: practice with strict loss limits](#paper-trades-tab-practice-with-strict-loss-limits)
+7. [Tomorrow's plan tab](#tomorrows-plan-tab)
+8. [The detail panel (click any card)](#the-detail-panel-click-any-card)
+9. [Track record: testing the rules on past data](#track-record-testing-the-rules-on-past-data)
+10. [Settings](#settings)
+11. [Logs and troubleshooting](#logs-and-troubleshooting)
+12. [Safety and risk rules](#safety-and-risk-rules)
+13. [Quick reference: words and symbols](#quick-reference-words-and-symbols)
 
 ## What the app does
 
@@ -138,6 +139,33 @@ Nobody can know for sure that a stock will be the day's big gainer. The **Early 
 - Not in the score: news (Groww has no news feed) and option IV (Groww keeps no past IV to test it on). When option IV has jumped since yesterday, the reasons mention it as a note.
 - **↩ Lost VWAP** (from 9:40 AM): the stock has fallen back through VWAP, the day's average traded price (for a falling stock: climbed back above it). On past days these kept going less often than movers still holding VWAP, so don't chase them. **Holding VWAP** means it is still on the side of its move.
 - **What it is for, and what it is not.** On 60 past days (September to December 2026, all F&O stocks), about 1 in 4 stocks flagged 🚀 at 9:45 ended the day 5% or more that way, against about 1 in 20 of the other stocks moving 1% to 6%, and about 1 in 5 of the day's 5%+ movers were already flagged by 9:20. So it finds stocks **in play**. But the flagged stocks kept going in the same direction after the flag only about half the time: **it does not tell you which way a stock goes next, so it is not a buy or sell signal.** No sign in the score, and no other weighting, did better on days that were held back for checking. Simply sorting by the biggest % move did about as well at finding the day's big movers. Check the latest numbers in **Track record**, and always use a stop.
+
+## Paper trades tab: practice with strict loss limits
+
+The **🧾 Paper trades** tab practises on the live alerts for you, with fake money. When an alert fires, the app decides whether to take it under a strict set of rules, "buys" the option at the alert's price, and manages the trade on live option prices: stop-loss, break-even, trailing stop, target and the 3:10 PM exit. **No order is ever sent to Groww.** It is the way to see how the alerts and the rules would have treated your money before you risk any.
+
+![Paper trades: today's open trade with a trailing stop, a closed loss and skipped alerts (demo prices)](img/paper.png)
+
+**No rules can promise zero losses.** Every option trade can lose. What these rules do is decide in advance how much one trade and one day are allowed to lose, and keep to it:
+
+- **Every trade has a stop-loss**, from the alert. A trade is sized so that, if the stop is hit, it loses at most your **risk per trade** (⚙ Settings), slippage and charges included. If even 1 lot would lose more, the alert is **skipped**. (The alert cards on the Live tab still show 1 lot; paper trading never forces it.)
+- **Daily loss limit (kill switch).** A new trade must fit inside what is left of the day's limit, counting every open trade as if its stop were hit. Once the limit is used up, nothing more is taken that day.
+- **At most 2 trades a day, 1 open at a time, one per symbol**, and it **stops for the day after 2 losing trades in a row**.
+- **Only the steadier alerts.** Opening range, yesterday's high/low and tight 1-hour range breakouts. **Fast moves are left out**: buying after a big move is riskier. Once the alert test has 20 or more past alerts for a level, a level whose alerts **lost money after costs** is skipped too.
+- **No new trades after 2:30 PM**, and none where charges and slippage would eat more than half of the planned risk (very cheap options).
+- **Protecting a winner.** At +1R (the trade is up by as much as it risked) it books half the lots when there are 2 or more, and moves the stop to **break-even** (entry plus charges), so the rest can't turn into a loss unless the price jumps straight past the stop. Then the stop **trails 1R behind the best price**. The rest is sold at the 2R target or at 3:10 PM.
+
+On the tab you see today's paper P&L, how much of the daily loss limit is used (open trades counted at their stop), each open trade with its current stop (🔒 break-even or 📈 trailing), every closed trade with how it ended, and **every skipped alert with the reason**. Below that, all paper trades so far: win rate, net ₹ after costs, the biggest loss, the worst day, the worst drawdown and every losing trade.
+
+**Change the paper rules** at the bottom of the tab (which alerts, trades a day, losses in a row, break-even, trailing, target, last entry time). Risk per trade and the daily loss limit are in ⚙ Settings. Saving restarts the collector; open paper trades are kept.
+
+**Your paper rules on past alerts.** The same rules replayed on the ⚡ live alert test (Track record): every past alert priced with the real option's past prices, day by day in the order they fired, with the same skips, sizes, daily limit and stop moves. A level is judged only on alerts from earlier days, so it never peeks at the future. It also shows the same alerts without break-even and trailing, and every alert with no limits, so you can see what each part of the rules did. If your alert test is older than this tab, run it again once (10 to 20 minutes) so it keeps the option prices the paper test needs. In the terminal: `python -m algotrade.paper --trades 30`.
+
+![The paper rules on past alerts, compared with taking every alert (demo prices)](img/paper-test.png)
+
+**With a small account, check that 1 lot fits.** With ₹10,000 of capital, 1% risk per trade is ₹100, and almost no index option lot fits: a NIFTY lot (65) with a ₹5 premium stop already risks about ₹450 with slippage and charges. The tab then shows most alerts as "1 lot would lose about ₹… at the stop-loss, more than your risk per trade". That is the rule working. Either keep watching on paper, or raise the risk per trade in ⚙ Settings to an amount you would really accept losing on one trade.
+
+Paper trading needs the collector running during market hours (it starts with the dashboard). If the app isn't running at 3:10 PM, an open paper trade is closed at its last seen price when the app next starts, and marked so.
 
 ## Tomorrow's plan tab
 
@@ -294,6 +322,7 @@ These rules matter more than any single alert.
 - **Risk about 1% of your capital per trade.** The lot counts on each card already follow this. Taking more lots than the card says raises your risk.
 - **Use only money you can afford to lose.** Options can go to zero, and a gap can jump past your stop.
 - **Test before you trust.** Run the alert test on the Track record tab and read the result. If it shows a loss over many days, treat the alerts as ideas to study, not trades to take.
+- **Paper trade first.** Let the 🧾 Paper trades tab run for a few weeks. Move to real money only if the paper results, losing trades included, are ones you could live with.
 - **No strategy guarantees profit.** Losing days and losing weeks will happen, even with good rules.
 - **The dashboard is private to your computer.** It runs on `localhost` and no one else on the internet can open it.
 

@@ -19,6 +19,44 @@ def _bool(v) -> bool:
     return bool(v)
 
 
+def _int0(v) -> int:
+    """A whole number, 0 or more."""
+    n = int(float(v))
+    if n < 0:
+        raise ValueError(v)
+    return n
+
+
+def _int1(v) -> int:
+    """A whole number, 1 or more."""
+    n = _int0(v)
+    if n < 1:
+        raise ValueError(v)
+    return n
+
+
+def _float0(v) -> float:
+    """A number, 0 or more (0 switches a paper trading step off)."""
+    f = float(v)
+    if not (0 <= f < float("inf")):
+        raise ValueError(v)
+    return f
+
+
+def _hhmm(v) -> str:
+    h, m = str(v).strip().split(":")
+    if not (0 <= int(h) < 24 and 0 <= int(m) < 60):
+        raise ValueError(v)
+    return f"{int(h):02d}:{int(m):02d}"
+
+
+def _levels(v) -> list:
+    """Alert levels for paper trading: a list or a comma-separated string of ORB, PDH, PDL, RANGE, MOVE."""
+    items = v.split(",") if isinstance(v, str) else list(v)
+    out = [str(x).strip().upper() for x in items if str(x).strip().upper() in ("ORB", "PDH", "PDL", "RANGE", "MOVE")]
+    return list(dict.fromkeys(out))
+
+
 # settings.json key -> (config section or None for top level, key, type)
 SETTING_KEYS = {
     "capital": (None, "capital", float),
@@ -28,6 +66,18 @@ SETTING_KEYS = {
     "include_sme": ("shares", "include_sme", _bool),
     "include_bse_indices": ("universe", "include_bse_indices", _bool),
     "commodities": ("universe", "commodities", _bool),
+    # paper trading (see algotrade/paper.py)
+    "max_trades_per_day": ("risk", "max_trades_per_day", _int1),
+    "max_open_positions": ("risk", "max_open_positions", _int1),
+    "paper_enabled": ("paper", "enabled", _bool),
+    "paper_levels": ("paper", "levels", _levels),
+    "paper_use_track_record": ("paper", "use_track_record", _bool),
+    "paper_last_entry": ("paper", "last_entry", _hhmm),
+    "paper_stop_after_losses": ("paper", "stop_after_losses", _int0),
+    "paper_breakeven_at_r": ("paper", "breakeven_at_r", _float0),
+    "paper_book_half": ("paper", "book_half", _bool),
+    "paper_trail_r": ("paper", "trail_r", _float0),
+    "paper_target_r": ("paper", "target_r", float),
 }
 
 

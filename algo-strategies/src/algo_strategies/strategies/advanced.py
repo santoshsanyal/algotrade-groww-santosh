@@ -35,18 +35,18 @@ class ADXRSI(Strategy):
         adx_level: float = 35.0
         rsi_level: float = 50.0
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return ind.adx(df, p.adx_n, legacy=p.legacy).assign(rsi=ind.rsi(df["close"], p.rsi_n, legacy=p.legacy))
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         p = self.params
         strong = x["adx"] > p.adx_level
         buy = strong & (x["plus_di"] < x["minus_di"]) & (x["rsi"] < p.rsi_level)
         sell = strong & (x["plus_di"] > x["minus_di"]) & (x["rsi"] > p.rsi_level)
         return buy, sell
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(panels=(
             Panel(f"ADX {p.adx_n}", (Line("plus_di", "+DI", "#26a69a", width=1.5),
@@ -85,14 +85,14 @@ class BollingerKeltnerRSI(Strategy):
         if self.params.mode not in ("expansion", "squeeze"):
             raise ValueError("mode must be 'expansion' or 'squeeze'")
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         self._check_mode()
         bb = ind.bollinger(df["close"], p.bb_n, p.bb_k).add_prefix("bb_")
         kc = ind.keltner(df, p.kc_n, p.kc_k, p.kc_atr_n, legacy=p.legacy).add_prefix("kc_")
         return pd.concat([bb, kc], axis=1).assign(rsi=ind.rsi(df["close"], p.rsi_n, legacy=p.legacy))
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         p = self.params
         if p.mode == "squeeze":
             band = (x["bb_lower"] > x["kc_lower"]) & (x["bb_upper"] < x["kc_upper"])
@@ -100,7 +100,7 @@ class BollingerKeltnerRSI(Strategy):
             band = (x["bb_lower"] < x["kc_lower"]) & (x["bb_upper"] > x["kc_upper"])
         return band & (x["rsi"] < p.lower), band & (x["rsi"] > p.upper)
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(
             overlays=(Line("bb_upper", "UPPER BB", "black", "--", 1.3),
@@ -135,25 +135,25 @@ class BollingerStochastic(Strategy):
         lower: float = 30.0
         upper: float = 70.0
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         bb = ind.bollinger(df["close"], p.bb_n, p.bb_k)
         return pd.concat([bb, ind.stoch(df, p.k, smooth_k=1, d=p.d)], axis=1)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         p, c, k, d = self.params, df["close"], x["k"], x["d"]
         lower_band = x["middle"] if self.legacy else x["lower"]
         buy = crosses_below(k, p.lower) & crosses_below(d, p.lower) & (c < lower_band)
         sell = crosses_above(k, p.upper) & crosses_above(d, p.upper) & (c > x["upper"])
         return buy, sell
 
-    def finalize(self, signals):
+    def finalize(self, signals: pd.Series) -> pd.Series:
         if self.legacy and len(signals):
             signals = signals.copy()
             signals.iloc[-1] = -1
         return signals
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(
             overlays=(Line("upper", "UPPER BB", "black", "--", 1.5), Line("middle", "MIDDLE BB", "grey", "-", 1.2),
@@ -188,21 +188,21 @@ class StochasticMACD(Strategy):
         threshold: float = 2.0
         normalize: bool = False
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         m = ind.macd(df["close"], p.fast, p.slow, p.signal)
         if p.normalize:
             m = m.mul(100.0 / df["close"], axis=0)
         return pd.concat([ind.stoch(df, p.k, smooth_k=1, d=p.d), m], axis=1)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         p = self.params
         t = p.threshold
         buy = (x["k"] < p.lower) & (x["d"] < p.lower) & (x["macd"] < -t) & (x["signal"] < -t)
         sell = (x["k"] > p.upper) & (x["d"] > p.upper) & (x["macd"] > t) & (x["signal"] > t)
         return buy, sell
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(panels=(
             Panel("STOCHASTIC", (Line("k", "%K", "deepskyblue"), Line("d", "%D", "orange")), hlines=(p.lower, p.upper)),
@@ -226,16 +226,16 @@ class WilliamsRMACD(Strategy):
         slow: int = 26
         signal: int = 9
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return ind.macd(df["close"], p.fast, p.slow, p.signal).assign(williams_r=ind.williams_r(df, p.n))
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         p, wr = self.params, x["williams_r"]
         return (crosses_below(wr, p.level) & (x["macd"] > x["signal"]),
                 crosses_above(wr, p.level) & (x["macd"] < x["signal"]))
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(panels=(
             Panel(f"WILLIAMS %R {p.n}", (Line("williams_r", "%R", "#2196f3"),), hlines=(p.level,)),

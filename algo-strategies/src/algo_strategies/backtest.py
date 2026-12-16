@@ -241,3 +241,34 @@ def compare(prices: pd.DataFrame, start: str | pd.Timestamp | None = None, confi
     if bench is not None:
         table.loc["buy_and_hold"] = bench
     return table.sort_values(sort_by, ascending=False, na_position="last")
+
+
+def legacy_vs_corrected(prices: pd.DataFrame, start: str | pd.Timestamp | None = None,
+                        config: BacktestConfig | None = None,
+                        strategies: Iterable[str] | None = None) -> pd.DataFrame:
+    """Every strategy twice on the same prices: as the original scripts ran it and as corrected here.
+
+    *Legacy*: the original rules and quirks (``legacy=True``), only the history the original fetched, fully invested
+    before the first signal, each bar's position applied to that bar's own return, no costs. *Corrected*: the fixed
+    rules, indicators warmed up on earlier bars, flat start, next-bar returns, and ``config``'s costs (none by default,
+    so the two columns differ only by the fixes).
+
+    Returns one row per strategy (in catalogue order) plus ``buy_and_hold``, with total return, CAGR, Sharpe, max
+    drawdown and number of trades for each mode.
+    """
+    corrected_cfg = replace(config or BacktestConfig(), legacy=False)
+    legacy_cfg = BacktestConfig(legacy=True, periods_per_year=corrected_cfg.periods_per_year,
+                                risk_free_rate=corrected_cfg.risk_free_rate)
+    keys = ("total_return", "cagr", "sharpe", "max_drawdown", "trades")
+    rows: dict[str, dict[str, float]] = {}
+    bench: pd.Series | None = None
+    for name in strategies or names():
+        old = run_strategy(create(name, legacy=True), prices, start, legacy_cfg).metrics["strategy"]
+        new = run_strategy(create(name), prices, start, corrected_cfg)
+        rows[name] = {**{f"legacy_{k}": old[k] for k in keys}, **{f"corrected_{k}": new.metrics["strategy"][k]
+                                                                    for k in keys}}
+        bench = new.metrics["buy_and_hold"] if bench is None else bench
+    table = pd.DataFrame(rows).T
+    if bench is not None:
+        table.loc["buy_and_hold"] = {f"{mode}_{k}": bench[k] for mode in ("legacy", "corrected") for k in keys}
+    return table

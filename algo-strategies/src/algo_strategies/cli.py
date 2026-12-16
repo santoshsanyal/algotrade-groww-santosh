@@ -5,6 +5,7 @@
     algo-bt run keltner --legacy --commission-bps 5 --slippage-bps 5
     algo-bt run stoch_macd -p normalize=true -p threshold=1.0
     algo-bt batch --symbol AAPL --start 2020-01-01 --sort sharpe
+    algo-bt legacy --symbol AAPL --start 2020-01-01 --markdown
 """
 
 from __future__ import annotations
@@ -18,7 +19,7 @@ from pathlib import Path
 import pandas as pd
 
 from . import __version__
-from .backtest import METRICS, BacktestConfig, compare, format_metrics, run_strategy
+from .backtest import METRICS, BacktestConfig, compare, format_metrics, legacy_vs_corrected, run_strategy
 from .data import SOURCES, DataError, get_prices
 from .strategies import REGISTRY, get, names, parse_params
 
@@ -55,6 +56,11 @@ def build_parser() -> argparse.ArgumentParser:
     batch.add_argument("--symbol", default="AAPL")
     _data_args(batch)
     batch.add_argument("--sort", default="sharpe", choices=list(METRICS), help="ranking column (default sharpe)")
+    leg = sub.add_parser("legacy", help="every strategy as the original scripts ran it next to the corrected version")
+    leg.add_argument("--symbol", default="AAPL")
+    _data_args(leg)
+    leg.add_argument("--markdown", action="store_true", help="print a Markdown table (for the README)")
+    leg.add_argument("--save-csv", default=None, metavar="FILE", help="also save the raw numbers as CSV")
     return ap
 
 
@@ -133,6 +139,41 @@ def _cmd_batch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _pct(v: float) -> str:
+    return "-" if v != v else f"{v:+.1%}"
+
+
+def _cmd_legacy(args: argparse.Namespace) -> int:
+    warmup = max(max(REGISTRY[n].legacy_warmup_days, REGISTRY[n].warmup_days) for n in names())
+    prices = _load(args, args.symbol, warmup)
+    cfg = dataclasses.replace(_config(args), legacy=False)
+    table = legacy_vs_corrected(prices, start=args.start, config=cfg)
+    if args.save_csv:
+        table.to_csv(args.save_csv, index_label="strategy")
+    window = prices.index[prices.index >= pd.Timestamp(args.start)]
+    costs = args.commission_bps + args.slippage_bps
+    rows, order = [], names()
+    for n, r in table.iterrows():
+        cls = REGISTRY.get(n)
+        label = f"{order.index(n) + 1}. {cls.title}" if cls else "Buy and hold"
+        rows.append([label, _pct(r["legacy_total_return"]), _pct(r["corrected_total_return"]),
+                     f"{r['legacy_sharpe']:.2f}", f"{r['corrected_sharpe']:.2f}",
+                     f"{int(r['legacy_trades'])}", f"{int(r['corrected_trades'])}"])
+    head = ["Strategy", "Legacy return", "Corrected return", "Legacy Sharpe", "Corrected Sharpe", "Legacy trades",
+            "Corrected trades"]
+    print(f"{args.symbol}, {window[0].date()} to {window[-1].date()}. Legacy = the original scripts (start invested, "
+          f"same-bar returns, no costs). Corrected = flat start, next-bar returns, {costs:g} bps a trade.\n")
+    if args.markdown:
+        print("| " + " | ".join(head) + " |")
+        print("|" + "|".join(["---"] + ["---:"] * (len(head) - 1)) + "|")
+        for row in rows:
+            print("| " + " | ".join(row) + " |")
+    else:
+        print(pd.DataFrame(rows, columns=head).to_string(index=False))
+    print("\nResearch output on past prices, not advice. No orders are placed.")
+    return 0
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
@@ -140,6 +181,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             return _cmd_list()
         if args.command == "run":
             return _cmd_run(args)
+        if args.command == "legacy":
+            return _cmd_legacy(args)
         return _cmd_batch(args)
     except (DataError, KeyError, ValueError) as e:
         print(f"error: {e.args[0] if e.args else e}", file=sys.stderr)

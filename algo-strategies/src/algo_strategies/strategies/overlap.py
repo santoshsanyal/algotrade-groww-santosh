@@ -23,14 +23,14 @@ class SMACrossover(Strategy):
         fast: int = 20
         slow: int = 50
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return pd.DataFrame({"sma_fast": ind.sma(df["close"], p.fast), "sma_slow": ind.sma(df["close"], p.slow)})
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return x["sma_fast"] > x["sma_slow"], x["sma_slow"] > x["sma_fast"]
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(overlays=(Line("sma_fast", f"SMA {p.fast}", "#ff9800", "--", 1.8),
                                   Line("sma_slow", f"SMA {p.slow}", "#2196f3", "--", 1.8)))
@@ -48,17 +48,17 @@ class SuperTrendStrategy(Strategy):
         n: int = 10
         multiplier: float = 3.0
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         st = ind.supertrend(df, p.n, p.multiplier, legacy=p.legacy)
         up = st["direction"] > 0
         down = ~up & st["direction"].notna()
         return st.assign(st_up=st["supertrend"].where(up), st_down=st["supertrend"].where(down))
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         c = df["close"]
         return crosses_above(c, x["supertrend"]), crosses_below(c, x["supertrend"])
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         return PlotSpec(overlays=(Line("st_up", "ST UPTREND", "green", "-", 2.0),
                                   Line("st_down", "ST DOWNTREND", "r", "-", 2.0)))

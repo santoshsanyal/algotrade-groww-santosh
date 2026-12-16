@@ -47,8 +47,9 @@ def state_machine(buy: pd.Series, sell: pd.Series, sell_requires_long: bool = Fa
     originals' ``if buy ... elif sell``). So a signal fires only on the first bar of a new state and never repeats.
     ``sell_requires_long=True`` ignores sells until the first buy (Stochastics + MACD). NaN conditions count as False.
     """
-    b = buy.fillna(False).to_numpy(dtype=bool)
-    s = sell.fillna(False).to_numpy(dtype=bool)
+    # "boolean" (nullable) first: fillna on an object Series warns in pandas 2.2
+    b = buy.astype("boolean").fillna(False).to_numpy(dtype=bool)
+    s = sell.astype("boolean").fillna(False).to_numpy(dtype=bool)
     raw = np.where(b, 1, np.where(s, -1, 0)).astype(np.int8)
     if sell_requires_long:
         first_buy = int(np.argmax(raw == 1)) if (raw == 1).any() else len(raw)

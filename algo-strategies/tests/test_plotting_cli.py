@@ -101,3 +101,15 @@ def test_cli_errors(capsys, csv_file):
     assert main(["run", "rsi", "--csv", str(csv_file), "-p", "colour=blue"]) == 2
     assert "no parameter" in capsys.readouterr().err
     assert main(["run", "rsi", "--csv", str(csv_file), "--start", "2030-01-01"]) == 2
+
+
+def test_cli_legacy_vs_corrected_markdown(capsys, csv_file, tmp_path):
+    out_csv = tmp_path / "legacy.csv"
+    assert main(["legacy", "--csv", str(csv_file), "--start", "2019-01-01", "--markdown",
+                 "--save-csv", str(out_csv)]) == 0
+    out = capsys.readouterr().out
+    assert "| Strategy | Legacy return | Corrected return |" in out
+    assert "| 1. Awesome Oscillator |" in out and "| 23. Williams %R + MACD |" in out
+    assert "| Buy and hold |" in out
+    saved = pd.read_csv(out_csv, index_col="strategy")
+    assert len(saved) == 24 and "legacy_total_return" in saved.columns

@@ -15,10 +15,12 @@ from algo_strategies.backtest import (
     compare,
     format_metrics,
     held_positions,
+    legacy_vs_corrected,
     performance,
     run_strategy,
 )
 from algo_strategies.signals import to_positions
+from algo_strategies.strategies import create, names
 from conftest import make_ohlcv
 
 IDX = pd.bdate_range("2024-01-01", periods=5)
@@ -132,3 +134,21 @@ def test_legacy_strategy_sees_only_its_original_history():
     assert legacy.indicators["ao"].isna().iloc[0]  # no warm-up in the original AO script
     fixed = run_strategy(st.create("ao"), prices, start=start)
     assert fixed.indicators["ao"].notna().all()
+
+
+def test_legacy_vs_corrected_isolates_the_fixes():
+    prices = make_ohlcv(n=1500, seed=3)
+    start = prices.index[900]
+    table = legacy_vs_corrected(prices, start=start)
+    assert list(table.index[:-1]) == names() and table.index[-1] == "buy_and_hold"
+    # each column agrees with a direct run in that mode
+    old = run_strategy(create("macd", legacy=True), prices, start, BacktestConfig(legacy=True))
+    new = run_strategy(create("macd"), prices, start, BacktestConfig())
+    assert table.loc["macd", "legacy_total_return"] == pytest.approx(old.metrics.loc["total_return", "strategy"])
+    assert table.loc["macd", "corrected_total_return"] == pytest.approx(new.metrics.loc["total_return", "strategy"])
+    bh = table.loc["buy_and_hold"]
+    assert bh["legacy_total_return"] == pytest.approx(bh["corrected_total_return"])
+    costly = legacy_vs_corrected(prices, start=start, config=BacktestConfig(commission_bps=10),
+                                 strategies=["macd"])
+    assert costly.loc["macd", "corrected_total_return"] < table.loc["macd", "corrected_total_return"]
+    assert costly.loc["macd", "legacy_total_return"] == table.loc["macd", "legacy_total_return"]

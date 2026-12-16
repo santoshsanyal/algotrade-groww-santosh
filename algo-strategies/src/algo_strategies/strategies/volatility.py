@@ -4,6 +4,8 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
+import pandas as pd
+
 from .. import indicators as ind
 from ..signals import crosses_above, crosses_below
 from .base import BaseParams, Line, PlotSpec, Strategy
@@ -22,15 +24,15 @@ class BollingerBandsStrategy(Strategy):
         k: float = 2.0
         ddof: int = 1
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return ind.bollinger(df["close"], p.n, p.k, p.ddof)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         c = df["close"]
         return crosses_below(c, x["lower"]), crosses_above(c, x["upper"])
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         return PlotSpec(overlays=(Line("upper", "UPPER BB", "black", "--", 1.5),
                                   Line("middle", "MIDDLE BB", "grey", "-", 1.2),
                                   Line("lower", "LOWER BB", "black", "--", 1.5)))
@@ -55,11 +57,11 @@ class KeltnerChannelStrategy(Strategy):
         k: float = 2.0
         atr_n: int = 10
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return ind.keltner(df, p.n, p.k, p.atr_n, legacy=p.legacy)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         c = df["close"]
         if self.legacy:  # look-ahead, as in the original: uses tomorrow's close
             nxt = c.shift(-1)
@@ -67,7 +69,7 @@ class KeltnerChannelStrategy(Strategy):
         prev_c = c.shift(1)
         return (prev_c < x["lower"].shift(1)) & (c > prev_c), (prev_c > x["upper"].shift(1)) & (c < prev_c)
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         n = self.params.n
         return PlotSpec(overlays=(Line("upper", f"KC UPPER {n}", "#ef5350", "--", 1.5),
                                   Line("middle", f"KC MIDDLE {n}", "grey", "-", 1.2),

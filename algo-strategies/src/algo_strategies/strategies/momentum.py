@@ -30,7 +30,7 @@ class AwesomeOscillator(Strategy):
         p = self.params
         return pd.DataFrame({"ao": ind.ao(df, p.fast, p.slow, legacy=p.legacy)})
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return crosses_above(x["ao"], 0), crosses_below(x["ao"], 0)
 
     def plot_spec(self) -> PlotSpec:
@@ -50,13 +50,13 @@ class CommodityChannelIndex(Strategy):
         lower: float = -150.0
         upper: float = 150.0
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame({"cci": ind.cci(df, self.params.n)})
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return crosses_below(x["cci"], self.params.lower), crosses_above(x["cci"], self.params.upper)
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(panels=(Panel(f"CCI {p.n}", (Line("cci", "CCI", "#2196f3"),), hlines=(p.lower, p.upper)),))
 
@@ -74,15 +74,15 @@ class CoppockCurve(Strategy):
         wma_n: int = 10
         bars: int = 4
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return pd.DataFrame({"coppock": ind.coppock(df["close"], p.roc_long, p.roc_short, p.wma_n)})
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         cc, k = x["coppock"], self.params.bars
         return held(cc, k, below=0) & (cc > 0), held(cc, k, above=0) & (cc < 0)
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         return PlotSpec(panels=(Panel("COPPOCK CURVE", hist="coppock", hlines=(0,)),))
 
 
@@ -97,14 +97,14 @@ class DisparityIndex(Strategy):
         n: int = 14
         bars: int = 4
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame({"disparity": ind.disparity(df["close"], self.params.n)})
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         di, k = x["disparity"], self.params.bars
         return held(di, k, below=0) & (di > 0), held(di, k, above=0) & (di < 0)
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         return PlotSpec(panels=(Panel(f"DISPARITY INDEX {self.params.n}", hist="disparity", hlines=(0,)),))
 
 
@@ -121,14 +121,14 @@ class KnowSureThing(Strategy):
         smas: tuple[int, ...] = (10, 10, 10, 15)
         signal: int = 9
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return ind.kst(df["close"], tuple(p.rocs), tuple(p.smas), p.signal)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return crosses_above(x["kst"], x["signal"]), crosses_below(x["kst"], x["signal"])
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         return PlotSpec(panels=(Panel("KST", (Line("kst", "KST", "#2196f3"), Line("signal", "SIGNAL", "#ff9800"))),))
 
 
@@ -144,14 +144,14 @@ class MACDStrategy(Strategy):
         slow: int = 26
         signal: int = 9
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return ind.macd(df["close"], p.fast, p.slow, p.signal)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return x["macd"] > x["signal"], x["macd"] < x["signal"]
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         return PlotSpec(panels=(Panel("MACD", (Line("macd", "MACD", "grey", width=1.5),
                                                Line("signal", "SIGNAL", "skyblue", width=1.5)), hist="hist"),))
 
@@ -168,13 +168,13 @@ class RSIStrategy(Strategy):
         lower: float = 30.0
         upper: float = 70.0
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame({"rsi": ind.rsi(df["close"], self.params.n, legacy=self.legacy)})
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return crosses_below(x["rsi"], self.params.lower), crosses_above(x["rsi"], self.params.upper)
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(panels=(Panel(f"RSI {p.n}", (Line("rsi", "RSI", "orange"),), hlines=(p.lower, p.upper)),))
 
@@ -191,13 +191,13 @@ class RelativeVigorIndex(Strategy):
     class Params(BaseParams):
         n: int = 10
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         return ind.rvi(df, self.params.n, legacy=self.legacy)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return crosses_above(x["rvi"], x["signal"]), crosses_below(x["rvi"], x["signal"])
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         return PlotSpec(panels=(Panel("RVI", (Line("rvi", "RVI", "#2196f3"), Line("signal", "SIGNAL", "#ff9800"))),))
 
 
@@ -216,15 +216,15 @@ class StochasticOscillator(Strategy):
         lower: float = 20.0
         upper: float = 80.0
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return ind.stoch(df, p.k, p.smooth_k, p.d)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         p, k, d = self.params, x["k"], x["d"]
         return (k < p.lower) & (d < p.lower) & (k < d), (k > p.upper) & (d > p.upper) & (k > d)
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(panels=(Panel("STOCHASTIC", (Line("k", "%K", "deepskyblue"), Line("d", "%D", "orange")),
                                       hlines=(p.lower, p.upper)),))
@@ -243,14 +243,14 @@ class TrueStrengthIndex(Strategy):
         short: int = 13
         signal: int = 12
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         p = self.params
         return ind.tsi(df["close"], p.long, p.short, p.signal)
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return crosses_above(x["tsi"], x["signal"]), crosses_below(x["tsi"], x["signal"])
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         return PlotSpec(panels=(Panel("TSI", (Line("tsi", "TSI", "orange"), Line("signal", "SIGNAL", "#2196f3")),
                                       hlines=(0,)),))
 
@@ -268,13 +268,13 @@ class WilliamsR(Strategy):
         lower: float = -80.0
         upper: float = -20.0
 
-    def compute(self, df):
+    def compute(self, df: pd.DataFrame) -> pd.DataFrame:
         return pd.DataFrame({"williams_r": ind.williams_r(df, self.params.n)})
 
-    def rules(self, df, x):
+    def rules(self, df: pd.DataFrame, x: pd.DataFrame) -> tuple[pd.Series, pd.Series]:
         return crosses_below(x["williams_r"], self.params.lower), crosses_above(x["williams_r"], self.params.upper)
 
-    def plot_spec(self):
+    def plot_spec(self) -> PlotSpec:
         p = self.params
         return PlotSpec(panels=(Panel(f"WILLIAMS %R {p.n}", (Line("williams_r", "%R", "#2196f3"),),
                                       hlines=(p.lower, p.upper)),))

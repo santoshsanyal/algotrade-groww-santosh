@@ -162,11 +162,64 @@ def test_every_skip_reason(case, code):
         _closed(d, "A", -1), _closed(d, "B", -1)
     elif case == "room":
         d = Day(replace(r, max_open=2, daily_max_loss=1200), "2026-12-10")
-        take(sig={"underlying": "BANKNIFTY"}, lots=1, day=d)             # ~₹475 at risk while open: ~₹725 left
-        sig["stop_loss"] = 89.0                                         # 1 lot ~₹830: within ₹1,000, not ₹725
+        take(sig={"underlying": "BANKNIFTY"}, lots=1, day=d)    # ~₹575 at risk while open (with the gap allowance): ~₹625 left
+        sig["stop_loss"] = 90.0                                # 1 lot ~₹900 with the allowance: within ₹1,000, not ₹625
     lots, why, got = d.decide(sig, at, edge)
     assert lots == 0 and got == code, why
     assert why and (why[0].isupper() or why[0].isdigit())
+
+
+def test_a_stop_jumped_by_the_gap_allowance_stays_within_the_limit():
+    """The option can open below the stop (a jump between two candles). Sizing leaves room for a jump of 0.25R, so
+    that still loses at most the risk per trade; a bigger jump loses more, and the paper test shows it."""
+    for entry, stop, lot in ((100.0, 94.0, 65), (47.2, 44.07, 700), (210.0, 150.0, 15), (8.0, 6.5, 1800)):
+        r = replace(RULES, risk_per_trade=20000, daily_max_loss=60000, capital=10**7, max_lots=0)
+        d, p = take(r, sig={"entry": entry, "stop_loss": stop, "lot_size": lot})
+        R = entry - stop
+        bar(p, stop - 0.25 * R, stop - 0.2 * R, stop - 0.3 * R, stop - 0.25 * R)
+        assert p.reason == "stop-loss (gap)" and -r.risk_per_trade <= p.net() < -0.8 * r.risk_per_trade
+    r0 = replace(RULES, gap_allowance_r=0.0)
+    d, p = take(r0)                                          # no allowance: the same jump breaks the limit
+    bar(p, 92.5, 93.0, 92.0, 92.5)
+    assert p.net() < -r0.risk_per_trade
+
+
+def test_lots_are_capped():
+    r = replace(RULES, risk_per_trade=50000, daily_max_loss=150000, capital=10**7)
+    lots, why, _ = Day(r, "2026-12-10").decide(SIG, TEN)
+    assert lots == 10 and "10-lot cap" in why
+    assert Day(replace(r, max_lots=3), "2026-12-10").decide(SIG, TEN)[0] == 3
+    assert Day(replace(r, max_lots=0), "2026-12-10").decide(SIG, TEN)[0] > 10           # 0 = no cap
+
+
+def test_warnings_for_limits_that_cannot_work():
+    assert paper.warnings(RULES) == []                                                   # ₹1,000 a trade, ₹3,000 a day
+    small = paper.warnings(Rules(capital=10000, risk_per_trade=500, daily_max_loss=200))
+    assert any("smaller than your risk per trade" in w for w in small) and any("5%" in w for w in small)
+    big = paper.warnings(Rules(capital=10**6, risk_per_trade=10**5, daily_max_loss=10**5))
+    assert any("10% of your capital" in w and "41%" in w for w in big) and any("daily loss limit is 10%" in w for w in big)
+
+
+def test_what_ifs_change_one_rule_then_all():
+    codes = [c for c, _, _ in paper.what_ifs(RULES)]
+    assert codes == ["now", "move", "cost20", "cost10", "before1", "all"]
+    allr = paper.what_ifs(RULES)[-1][2]
+    assert "MOVE" in allr.levels and allr.max_cost_r == 0.1 and allr.last_entry == dtime(13, 0)
+    done = replace(RULES, levels=paper.ALL_LEVELS, max_cost_r=0.1, last_entry=dtime(12, 0))
+    assert [c for c, _, _ in paper.what_ifs(done)] == ["now"]
+
+
+def test_trade_money_adds_up():
+    d, p = take(replace(RULES, risk_per_trade=3000, daily_max_loss=9000))
+    bar(p, 100, 107, 99.5, 106.5, 1)                    # +1R: half booked, stop to break-even
+    bar(p, 106.5, 109, 105, 105.5, 2)
+    v = p.view()
+    assert v["premium"] == pytest.approx(p.fill * p.qty, abs=0.01) and v["sold_qty"] == p.qty - p.qty_open
+    assert v["gross"] - v["slippage"] - v["charges"] == pytest.approx(v["net"], abs=0.05)
+    p.close("2026-12-10T15:10:00+05:30", 104.0, "3:10 PM exit")
+    v = p.view()
+    assert v["exit_avg"] is not None and v["orders"] == 3
+    assert v["gross"] - v["slippage"] - v["charges"] == pytest.approx(v["net"], abs=0.05)
 
 
 def test_track_record_needs_enough_alerts_and_takes_winning_levels():
@@ -191,9 +244,11 @@ def test_sizing_never_breaks_a_limit():
         room, cash = d.room(), r.capital - d.cash_in_use()
         lots, why, code = d.decide(s, TEN)
         if lots:
-            loss = loss_at_stop(s["entry"], s["stop_loss"], lots * s["lot_size"], r.slippage, r.brokerage)
+            jumped = s["stop_loss"] - r.gap_allowance_r * (s["entry"] - s["stop_loss"])     # a stop jumped by 0.25R
+            loss = loss_at_stop(s["entry"], jumped, lots * s["lot_size"], r.slippage, r.brokerage)
             assert loss <= r.risk_per_trade + 1e-6 and loss <= room + 1e-6, why
             assert lots * s["entry"] * (1 + r.slippage) * s["lot_size"] <= cash + 1e-6
+            assert lots <= r.max_lots
 
 
 def test_daily_loss_never_passes_the_limit_without_gaps():
@@ -285,6 +340,60 @@ def test_paper_test_is_walk_forward(alert_test_home, monkeypatch):
     assert len(seen) == len(days)
     for d, last in zip(days, seen):
         assert last is None or last < d                 # only earlier days
+
+
+def _store_with_alerts(home, alerts, paths):  # noqa: F811
+    cfg = config.load_config()
+    store = Store(home / cfg["storage"]["sqlite_path"])
+    store.save_tables({"alert_test_trades": pd.DataFrame(alerts),
+                       "alert_test_paths": pd.DataFrame([{"id": i, "path": json.dumps(p)} for i, p in paths.items()]),
+                       "alert_test_meta": pd.DataFrame([{"json": json.dumps({"ran_at": "t1", "from": alerts[0]["date"],
+                                                                              "to": alerts[-1]["date"]})}])})
+    return cfg, store
+
+
+def _alert(i, day, hh, mm, entry, stop, exit_, kind="ORB", lot=65):
+    t = datetime(2026, 11, day, hh, mm, tzinfo=IST)
+    return {"id": i, "date": t.date().isoformat(), "time": t.isoformat(), "underlying": f"S{i}", "level": kind,
+            "action": "BUY CE", "option": f"S{i}-CE", "expiry": "2026-11-27", "lot_size": lot, "entry": entry,
+            "stop_loss": stop, "target": entry + 2 * (entry - stop), "exit": exit_, "exit_time": None, "result": "x",
+            "r_gross": (exit_ - entry) / (entry - stop), "priced_with": "option prices"}
+
+
+def test_paper_test_shows_trades_over_the_limit_and_what_ifs(home):  # noqa: F811
+    """A stop jumped by 1R is shown as a trade over the limit (the verdict must not call the losses small), and
+    the what-if table replays one change at a time with each half of the period."""
+    alerts, paths = [], {}
+    for i, day in enumerate((3, 4, 5, 6, 9, 10)):
+        alerts.append(_alert(i, day, 10, 0, 100.0, 90.0, 80.0 if i == 0 else 120.0))
+        t = int(datetime(2026, 11, day, 10, 5, tzinfo=IST).timestamp())
+        paths[i] = [[t, 99, 101, 97, 98], [t + 300, 80, 82, 79, 80]] if i == 0 else [[t, 100, 121, 99, 120]]
+    cfg, store = _store_with_alerts(home, alerts, paths)
+    out = paper.paper_test(store, cfg)
+    m = out["main"]
+    assert out["state"] == "done" and m["trades"] == 6 and m["gap_exits"] == 1
+    assert len(m["over_limit"]) == 1 and m["over_limit"][0]["option"] == "S0-CE" and m["over_limit"][0]["net"] < -1000
+    assert m["trades_list"][-1]["expiry"] == "2026-11-27" and m["trades_list"][-1]["premium"] > 0
+    w = {x["code"]: x for x in out["what_ifs"]}
+    assert w["now"]["trades"] == m["trades"] and w["now"]["sum_r"] == pytest.approx(sum(t["r"] for t in m["trades_list"]), abs=0.05)
+    assert w["now"]["n_first"] + w["now"]["n_second"] == 6 and out["split_day"] == "2026-11-06"
+    assert out["lot_fit"]["alerts"] == 6 and out["warnings"] == []
+
+
+def test_paper_report_runs_read_only(home, capsys):  # noqa: F811
+    from algotrade import paper_report
+
+    alerts = [_alert(i, 3 + i, 10, 0, 100.0, 90.0, 120.0 if i % 2 else 85.0) for i in range(4)]
+    paths = {i: [[int(datetime(2026, 11, 3 + i, 10, 5, tzinfo=IST).timestamp()), 100, 121 if i % 2 else 101,
+                  99 if i % 2 else 84, 120 if i % 2 else 85]] for i in range(4)}
+    cfg, store = _store_with_alerts(home, alerts, paths)
+    before = (home / cfg["storage"]["sqlite_path"]).stat().st_mtime
+    rep = paper_report.report(store, cfg)
+    paper_report._print(rep)
+    assert rep["state"] == "done" and len(rep["all_trades"]) == 4 and rep["what_ifs"][0]["code"] == "now"
+    assert rep["gaps"]["trades"] == 4 and rep["rupees_10k_rules"]["capital"] == 10000
+    assert "What if" in capsys.readouterr().out
+    assert (home / cfg["storage"]["sqlite_path"]).stat().st_mtime == before
 
 
 def test_paper_test_without_paths_or_alert_test(home):  # noqa: F811
@@ -400,8 +509,9 @@ def test_no_order_code_anywhere():
 
 def test_paper_settings_from_the_dashboard(home):  # noqa: F811
     config.save_settings(paper_levels="orb, move, junk", paper_breakeven_at_r=0, paper_last_entry="13:45",
-                         max_trades_per_day=3)
+                         max_trades_per_day=3, paper_max_cost_r=0.15, paper_max_lots=0, paper_gap_allowance_r=0.5)
     r = paper.rules_from(config.apply_settings(config.load_config(), {"paper_stop_after_losses": "x"}))
     assert r.levels == ("ORB", "MOVE") and r.breakeven_at_r == 0 and r.last_entry == dtime(13, 45)
     assert r.max_trades == 3 and r.stop_after_losses == 2          # a bad value is ignored, the default stays
+    assert r.max_cost_r == 0.15 and r.max_lots == 0 and r.gap_allowance_r == 0.5
     assert any("Fast move" in x for x in paper.describe(r))

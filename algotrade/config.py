@@ -78,6 +78,9 @@ SETTING_KEYS = {
     "paper_book_half": ("paper", "book_half", _bool),
     "paper_trail_r": ("paper", "trail_r", _float0),
     "paper_target_r": ("paper", "target_r", float),
+    "paper_max_cost_r": ("paper", "max_cost_r", float),
+    "paper_max_lots": ("paper", "max_lots", _int0),
+    "paper_gap_allowance_r": ("paper", "gap_allowance_r", _float0),
 }
 
 

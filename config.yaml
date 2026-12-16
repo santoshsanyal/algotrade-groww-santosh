@@ -52,7 +52,10 @@ paper:                      # 🧾 Paper trading: simulated trades on the live a
   last_entry: "14:30"       # no new paper trades after this; open ones are sold at session.square_off_by
   one_per_symbol: true      # at most one paper trade per symbol a day
   stop_after_losses: 2      # losing trades in a row that end the day (0 = off)
-  max_cost_r: 0.5           # skip when charges + slippage would eat more than this share of 1R
+  max_cost_r: 0.5           # skip when charges + slippage would eat more than this share of 1R (0.2 = 20%)
+  max_lots: 10              # lots a trade at most (0 = no cap): big orders don't fill at the alert's price
+  gap_allowance_r: 0.25     # size each trade so the loss stays within risk_per_trade even if the price jumps this
+                            # many R past the stop-loss before it sells (about 1 in 10 stop-outs jump past it)
   breakeven_at_r: 1.0       # at +1R: book half (2+ lots) and move the stop to break-even (0 = off)
   book_half: true
   trail_r: 1.0              # then trail the stop this many R behind the best price (0 = off)

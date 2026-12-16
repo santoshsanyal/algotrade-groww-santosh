@@ -145,7 +145,7 @@ def describe(r: Rules) -> list[str]:
            f"Every trade has a stop-loss. It is sized so the stop-loss costs at most {rupee(r.risk_per_trade)} with "
            f"slippage and charges" + (f", even if the price jumps {r.gap_allowance_r:g}R past the stop before it sells"
                                       if r.gap_allowance_r > 0 else "")
-           + f"; if 1 lot would cost more, the alert is skipped." + (f" At most {r.max_lots} lot{'s' if r.max_lots != 1 else ''} a trade."
+           + "; if 1 lot would cost more, the alert is skipped." + (f" At most {r.max_lots} lot{'s' if r.max_lots != 1 else ''} a trade."
                                                                     if r.max_lots else ""),
            f"Daily loss limit {rupee(r.daily_max_loss)}: a new trade must fit in what is left, counting open trades at "
            f"their stop-loss. Once it is used up, no more trades that day.",

@@ -5,7 +5,7 @@ from __future__ import annotations
 
 import re
 import sys
-from datetime import timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
@@ -75,9 +75,64 @@ def early_demo(store, cfg, now, rows: list[dict], trend=None, test_days: int = 0
         backtest_early.run(MockGroww(intraday=True), store, cfg, RateLimiter(10**6, 10**7), days=test_days, stocks=0)
 
 
+def paper_demo(store, cfg, now, g) -> None:
+    """Paper trades made by the real paper trader (algotrade/paper.py) on demo alerts: three earlier sessions with
+    wins and losses, and today a loss, an open trade past +1R (stop at break-even) and skipped alerts."""
+    from algotrade.breakout import Breakout, make_card
+    from algotrade.optionchain import chain_to_frame
+    from algotrade.paper import PaperTrader
+    from algotrade.timeutil import prev_trading_day
+
+    pt = PaperTrader(store, cfg)
+    pt.edge = {}            # the fake market's alert test loses on every level, which would skip every demo alert
+    lots = {"NIFTY": 65, "BANKNIFTY": 30, "SBIN": 750, "RELIANCE": 500, "TCS": 175}
+
+    def card(sym, up, kind, at, move_pct=0.0009):
+        spot, ch = chain_to_frame(g.get_option_chain("NSE", sym, g.expiry.isoformat()))
+        lvl = spot * (0.9995 if up else 1.0005)
+        b = Breakout(at, sym, "UP" if up else "DOWN", kind, lvl, spot, spot * 0.002,
+                     spot * (1 - move_pct) if up else spot * (1 + move_pct))
+        return make_card(b, ch, lots[sym], cfg).as_dict()
+
+    def trade(c, at, moves):
+        """Offer the card at `at`, then feed option prices (in R from the entry) a few minutes apart."""
+        p = pt.on_card(c, expiry=g.expiry.isoformat(), now=at)
+        if p is None:
+            return
+        r = p.entry - p.stop0
+        for i, m in enumerate(moves, 1):
+            pt.on_price(p.option, round(p.entry + m * r, 2), now=at + timedelta(minutes=4 * i))
+
+    d = now.date()
+    days = []
+    for _ in range(3):
+        d = prev_trading_day(d)
+        days.append(d)
+    at = lambda day, hh, mm: now.replace(year=day.year, month=day.month, day=day.day, hour=hh, minute=mm)  # noqa: E731
+    d3, d2, d1 = days[::-1]
+    trade(card("NIFTY", True, "ORB", at(d3, 9, 40)), at(d3, 9, 41), [0.4, 0.9, 1.2, 1.6, 2.1])           # target
+    trade(card("RELIANCE", False, "PDL", at(d3, 11, 5)), at(d3, 11, 6), [0.3, -0.4, 1.1, 0.7, 0.45, 0.38])  # break-even
+    trade(card("BANKNIFTY", False, "ORB", at(d2, 9, 50)), at(d2, 9, 51), [-0.3, -0.7, -1.05])            # stop-loss
+    trade(card("TCS", True, "MOVE", at(d2, 10, 30)), at(d2, 10, 31), [])                                 # skipped
+    trade(card("SBIN", True, "RANGE", at(d2, 12, 15)), at(d2, 12, 16), [0.5, 1.2, 1.9, 1.4, 0.6])        # trailing
+    trade(card("NIFTY", False, "PDL", at(d1, 10, 10)), at(d1, 10, 11), [0.2, -0.5, -1.1])                # stop-loss
+    trade(card("BANKNIFTY", True, "PDH", at(d1, 10, 40)), at(d1, 10, 41), [0.6, 1.1, 0.4])              # 2 losses: off
+    trade(card("TCS", False, "ORB", at(d1, 13, 0)), at(d1, 13, 1), [])                                  # skipped
+    for p in pt.book.open():
+        pt.on_price(p.option, p.last_price, now=at(d1, 15, 10))                       # 3:10 PM exit
+    today = now.date()
+    trade(card("SBIN", True, "ORB", at(today, 9, 35)), at(today, 9, 36), [-0.2, -0.6, -1.02])           # stop-loss
+    trade(card("NIFTY", True, "PDH", at(today, 11, 5)), at(today, 11, 6), [0.3, 0.8, 1.15, 1.4, 1.25])  # open
+    trade(card("BANKNIFTY", True, "RANGE", at(today, 12, 20)), at(today, 12, 21), [])                   # one open
+    for s in store.query("SELECT * FROM signals WHERE time >= ? ORDER BY time", (today.isoformat(),)).to_dict("records"):
+        pt.on_card(s, now=datetime.fromisoformat(s["time"]) + timedelta(minutes=5))   # today's live alert cards
+    for p in pt._day(now).open():
+        pt.on_price(p.option, p.last_price, now=now)                                 # priced just now
+
+
 def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int = 0, extra_fno: int = 0,
           fast_move: bool = False,
-          alert_test: bool = False, early: bool = False):
+          alert_test: bool = False, early: bool = False, paper: bool = False):
     """Returns the demo's 'now' (see demo_session). extras=True switches on ETFs, SME, BSE indices and MCX;
     extra_stocks/extra_fno add a generated market of that size (stress tests); alert_test=True also tests the
     live alerts on 40 past days (Track record tab); early=True adds live early mover scores (BEL and TATASTEEL
@@ -168,6 +223,8 @@ def build(home: Path, fast: bool = True, extras: bool = False, extra_stocks: int
     if alert_test:
         from algotrade import backtest_alerts
         backtest_alerts.run(MockGroww(intraday=True), store, cfg, RateLimiter(10**6, 10**7), days=40, stocks=6)
+    if paper:
+        paper_demo(store, cfg, now, g)
     return now
 
 
@@ -183,7 +240,8 @@ if __name__ == "__main__":
     ap.add_argument("--alert-test", action="store_true", help="also test the live alerts on 40 past days")
     ap.add_argument("--fast-move", action="store_true", help="add a fast-move alert (BEL up 4%)")
     ap.add_argument("--early", action="store_true", help="add live early mover scores and their past-days test")
+    ap.add_argument("--paper", action="store_true", help="add paper trades (3 past sessions and today)")
     a = ap.parse_args()
     print("demo ready, session at", build(Path(a.home), fast=not a.full, extras=a.extras, extra_stocks=a.stocks,
                                          extra_fno=a.fno, alert_test=a.alert_test, fast_move=a.fast_move,
-                                         early=a.early))
+                                         early=a.early, paper=a.paper))

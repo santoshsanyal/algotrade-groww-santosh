@@ -15,7 +15,7 @@ import threading
 from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
-from typing import Optional
+from typing import List, Optional
 
 import numpy as np
 import pandas as pd
@@ -121,6 +121,7 @@ def universe_view(c: dict) -> dict:
 def settings_view(c: dict) -> dict:
     r = c["risk"]
     return {"capital": c["capital"], "risk_per_trade_pct": r["risk_per_trade_pct"],
+            "max_trades_per_day": r.get("max_trades_per_day", 2), "max_open_positions": r.get("max_open_positions", 1),
             "daily_max_loss_pct": r["daily_max_loss_pct"],
             "risk_per_trade": round(c["capital"] * r["risk_per_trade_pct"] / 100),
             "daily_max_loss": round(c["capital"] * r["daily_max_loss_pct"] / 100),
@@ -152,6 +153,10 @@ def status():
     latest = s.query("SELECT underlying, action, trading_symbol, entry, time FROM signals WHERE time >= ? "
                      "ORDER BY time DESC LIMIT 1", (now.date().isoformat(),))
     early = ((_live_prices_file(now.date()) or {}).get("early") or {}) if pid else {}
+    pp = s.query("SELECT COUNT(*) AS n, MAX(id) AS last, SUM(status='open') AS open FROM paper_trades "
+                 "WHERE day=? AND status != 'skipped'", (now.date().isoformat(),))
+    last_p = s.query("SELECT id, underlying, option, status, reason, pnl FROM paper_trades WHERE status != 'skipped' "
+                     "ORDER BY id DESC LIMIT 1")
     return clean({
         "now": now.isoformat(), "market_open": is_market_open(c, now),
         "collector": {"running": bool(pid), "pid": pid, **cstate},
@@ -160,6 +165,8 @@ def status():
         "alerts": {"today": int(al["n"].iloc[0]) if not al.empty else 0,
                    "last": records(latest)[0] if not latest.empty else None},
         "early": {"session": early.get("session"), "flagged": early.get("flagged") or []},
+        "paper": {"today": int(pp["n"].iloc[0] or 0), "open": int(pp["open"].iloc[0] or 0),
+                  "last": records(last_p)[0] if not last_p.empty else None},
         "settings": settings_view(c),
         "last_log": last.iloc[0].to_dict() if not last.empty else None,
     })
@@ -282,6 +289,63 @@ def alert_test_run(r: Optional[AlertTestRun] = None):
     (d / bt.STATUS_FILE).write_text(json.dumps({"state": "running", "message": "Starting ...", "pid": p.pid,
                                                 "updated": now_ist().isoformat()}))
     return {"started": True, "pid": p.pid}
+
+
+# ---- paper trading (simulated trades on the alerts: never sends an order) -------------------------------
+@app.get("/api/paper")
+def paper_account():
+    from algotrade import paper
+
+    return fast_json(paper.account_view(store(), cfg(), now_ist()))
+
+
+@app.get("/api/paper/test")
+def paper_test():
+    from algotrade import backtest_alerts as bt
+    from algotrade import paper
+
+    out = paper.paper_test(store(), cfg())
+    return fast_json({**out, "status": bt.read_status(config.ROOT), "plan_running": prep_status().get("running", False)})
+
+
+class PaperSettings(BaseModel):
+    paper_enabled: Optional[bool] = None
+    paper_levels: Optional[List[str]] = None
+    paper_use_track_record: Optional[bool] = None
+    paper_last_entry: Optional[str] = None
+    paper_stop_after_losses: Optional[int] = Field(None, ge=0, le=20)
+    paper_breakeven_at_r: Optional[float] = Field(None, ge=0, le=10)
+    paper_book_half: Optional[bool] = None
+    paper_trail_r: Optional[float] = Field(None, ge=0, le=10)
+    paper_target_r: Optional[float] = Field(None, ge=0.5, le=10)
+    max_trades_per_day: Optional[int] = Field(None, ge=1, le=50)
+    max_open_positions: Optional[int] = Field(None, ge=1, le=20)
+
+
+PAPER_KEYS = ("paper_enabled", "paper_levels", "paper_use_track_record", "paper_last_entry", "paper_stop_after_losses",
+              "paper_breakeven_at_r", "paper_book_half", "paper_trail_r", "paper_target_r", "max_trades_per_day",
+              "max_open_positions")
+
+
+@app.post("/api/paper/settings")
+def save_paper_settings(s: PaperSettings):
+    from algotrade import paper
+
+    vals = {k: getattr(s, k) for k in PAPER_KEYS if getattr(s, k) is not None}
+    if "paper_last_entry" in vals:
+        try:
+            vals["paper_last_entry"] = config._hhmm(vals["paper_last_entry"])
+        except (ValueError, TypeError):
+            raise HTTPException(400, "Last entry time must look like 14:30.")
+    config.save_settings(**vals)
+    restarted = False
+    if backend.running_pid():   # the collector reads the rules at start
+        backend.stop()
+        backend.start()
+        restarted = True
+    c = cfg()
+    return {"saved": True, "restarted": restarted, "settings": paper.paper_settings(c),
+            "rules": paper.describe(paper.rules_from(c))}
 
 
 # ---- early mover score tested on past days ------------------------------------------------------

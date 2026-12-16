@@ -5,6 +5,15 @@ from dataclasses import dataclass, field
 from datetime import date
 
 
+def charges(buy_value: float, sell_value: float, orders: int = 2, brokerage: float = 20.0) -> float:
+    """Approximate charges on NSE options (rupees) for buy_value bought and sell_value sold in `orders` orders:
+    brokerage per order, STT 0.1% of the sell value, exchange charges ~0.0355% and SEBI fee on turnover, stamp
+    duty 0.003% on the buy, and 18% GST on brokerage, exchange charges and SEBI fee."""
+    turnover = buy_value + sell_value
+    exch, sebi = 0.000355 * turnover, 0.000001 * turnover
+    return orders * brokerage + 0.001 * sell_value + exch + sebi + 0.00003 * buy_value + 0.18 * (orders * brokerage + exch + sebi)
+
+
 def lots_for_risk(capital: float, risk_pct: float, entry: float, stop: float, lot_size: int) -> int:
     """Max whole lots so that (entry - stop) * qty <= capital * risk_pct%. 0 means skip the trade."""
     per_unit = abs(entry - stop)

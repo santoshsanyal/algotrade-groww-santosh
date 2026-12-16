@@ -55,6 +55,7 @@ function switchTab(name) {
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   ({ live: () => { loadLive(); if (!S.earlyTest) loadEarlyTest(); }, plan: loadPlan, commodities: loadPlan,
+     paper: () => { S.paperKey = null; loadPaper(); loadPaperTest(); if (!S.alertTest) api("/api/alert-test").then((a) => { S.alertTest = a; }).catch(() => {}); },
      track: () => { loadPlan(); loadAlertTest(); loadEarlyTest(); }, logs: loadLogs, health: renderHealth })[name]?.();
 }
 
@@ -103,6 +104,7 @@ async function pollStatus() {
     if (S.tab === "plan" && p.running) renderPlanHero();
     checkAlerts(S.status.alerts);
     checkEarly(S.status.early);
+    checkPaper(S.status.paper);
   } catch (e) { pill($("#pill-collector"), "bad", "Dashboard server not reachable"); }
 }
 
@@ -1150,6 +1152,229 @@ function waitHealth() {
   hcTimer = setTimeout(async () => { S.health = await api("/api/health"); if (S.tab === "health") renderHealth(true); if (S.health.running) waitHealth(); }, 1500);
 }
 
+// ---------- 🧾 paper trading: simulated trades on the alerts (nothing here sends an order) ----------
+let ptTimer = null, paperCharts = [];
+const PLEVELS = [["ORB", "Opening range"], ["PDH", "Yesterday's high"], ["PDL", "Yesterday's low"], ["RANGE", "Tight 1-hour range"], ["MOVE", "Fast move"]];
+const pnlCls = (v) => (Number(v) > 0.5 ? "up" : Number(v) < -0.5 ? "down" : "");
+const rText = (v) => (isNum(v) ? (v >= 0 ? "+" : "") + fmt(v) + "R" : "–");
+
+async function loadPaper() {
+  try { S.paper = await api("/api/paper"); } catch (e) { S.paper = { error: e.message }; }
+  if (S.tab !== "paper") return;
+  const key = JSON.stringify(S.paper);
+  if (key === S.paperKey && $("#view-paper").children.length) return;
+  S.paperKey = key;
+  renderPaper();
+}
+async function loadPaperTest() {
+  try { S.paperTest = await api("/api/paper/test"); } catch (e) { S.paperTest = { error: e.message }; }
+  if (S.tab === "paper") { S.paperKey = null; renderPaper(); }
+  clearTimeout(ptTimer);
+  const st = (S.paperTest && S.paperTest.status) || {};
+  if (st.running && S.tab === "paper") ptTimer = setTimeout(loadPaperTest, 3000);
+}
+function checkPaper(p) {
+  if (!p) return;
+  const last = p.last || {}, key = `${last.id}|${last.status}|${last.reason}`;
+  if (S.paperSeen === undefined) { S.paperSeen = key; return; }        // first poll: don't announce earlier ones
+  if (key === S.paperSeen || !last.id) return;
+  S.paperSeen = key;
+  const msg = last.status === "open" ? `🧾 Paper trade opened: ${esc(last.option)} (simulated, no order sent)`
+    : `🧾 Paper trade closed: ${esc(last.option)}, ${esc(last.reason)} · <b class="${pnlCls(last.pnl)}">${rupee(last.pnl)}</b>`;
+  toast(`${msg} <button class="btn small" data-goto="paper">Open</button>`, last.status === "open" || last.pnl >= 0 ? "ok" : "");
+  if (S.tab === "paper") loadPaper();
+}
+
+function paperPosHTML(p) {
+  const ce = String(p.action).includes("CE");
+  const stopChip = p.stop_kind === "stop-loss" ? `<span class="chip r">Stop-loss ₹${fmt(p.stop)}</span>`
+    : `<span class="chip g" title="${p.stop_kind === "break-even stop" ? "Moved to entry plus charges: the rest of this trade can't lose unless the price jumps past it" : "Following the best price " + fmt(p.trail_r, 1) + "R behind"}">${p.stop_kind === "break-even stop" ? "🔒 Break-even stop" : "📈 Trailing stop"} ₹${fmt(p.stop)}</span>`;
+  return `<div class="alert" data-sym="${esc(p.underlying)}">
+    <div class="row"><span class="chip ${ce ? "g" : "r"}">${esc(p.action)}</span><span class="chip">${esc(p.level_name)}</span><span class="chip b">PAPER</span>
+      <span class="muted small">since ${timeIST(p.opened_at)} IST</span>${p.stale === "price" ? `<span class="chip a" title="No new option price for over a minute: the stop-loss and target are checked again when prices come back">price not updating</span>`
+        : p.stale === "unclosed" ? `<span class="chip a" title="The collector wasn't running at the exit time. It sells this paper trade at its last seen price when it starts.">not closed: collector was off at exit time</span>` : ""}<span class="grow"></span>
+      <b class="${pnlCls(p.net)}" style="font-size:18px">${rupee(p.net)}</b><span class="muted small">${rText(p.r)}</span></div>
+    <div class="big" style="margin:8px 0 4px">${esc(p.option)}</div>
+    <div class="levels"><div class="lv e"><div class="k">Bought at</div><div class="v num">₹${fmt(p.entry)}</div></div>
+      <div class="lv"><div class="k">Now</div><div class="v num">₹${fmt(p.last_price)}</div></div>
+      <div class="lv t"><div class="k">Target</div><div class="v num">₹${fmt(p.target)}</div></div></div>
+    <div class="chips">${stopChip}<span class="chip">${fmt0(p.qty_open)} of ${fmt0(p.qty)} open · ${fmt0(p.lots)} lot × ${fmt0(p.lot_size)}</span>
+      <span class="chip ${p.worst_case < 0 ? "r" : "g"}" title="If the stop is hit now (gaps aside), after slippage and charges">If stopped now: ${rupee(p.worst_case)}</span></div>
+    ${(p.legs || []).length ? `<div class="small muted">${p.legs.map((l) => `${timeIST(l.time)} sold ${fmt0(l.qty)} at ₹${fmt(l.price)} (${esc(l.why)})`).join(" · ")}</div>` : ""}
+    <div class="small" style="color:#c9d1e6">${esc(p.note)}</div></div>`;
+}
+
+function paperTradesTable(list, max = 400) {
+  if (!list || !list.length) return `<div class="muted small" style="padding:10px">None yet.</div>`;
+  return `<div class="table-wrap" style="max-height:460px"><table><thead><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Level</th><th>Option</th><th>Lots</th><th>Entry</th><th>Stop</th><th>Target</th><th>How it ended</th><th>₹ net</th><th>R</th></tr></thead><tbody>
+    ${list.slice(0, max).map((p) => `<tr data-sym="${esc(p.underlying)}"><td>${esc(p.day)}</td><td>${timeIST(p.opened_at)}</td><td><b>${esc(p.underlying)}</b></td><td>${esc(p.level_name)}</td>
+      <td class="small ${String(p.action).includes("CE") ? "up" : "down"}">${esc(p.action)} ${esc(p.option)}</td><td class="n">${fmt0(p.lots)}</td><td class="n">${fmt(p.entry)}</td><td class="n">${fmt(p.stop0)}</td><td class="n">${fmt(p.target)}</td>
+      <td class="small ${p.status === "open" ? "muted" : p.net >= 0 ? "up" : "down"}" title="${esc((p.legs || []).map((l) => `${timeIST(l.time)} sold ${l.qty} at ₹${fmt(l.price)}: ${l.why}`).join("\n"))}">${p.status === "open" ? "open" : esc(p.reason)}${(p.legs || []).length > 1 ? " · half booked" : ""}</td>
+      <td class="n ${pnlCls(p.net)}">${rupee(p.net)}</td><td class="n ${pnlCls(p.r)}">${rText(p.r)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+function skippedTable(list, max = 300) {
+  if (!list || !list.length) return `<div class="muted small" style="padding:10px">None.</div>`;
+  return `<div class="table-wrap" style="max-height:360px"><table><thead><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Alert</th><th>Why it was skipped</th></tr></thead><tbody>
+    ${list.slice(0, max).map((s) => `<tr data-sym="${esc(s.underlying)}"><td>${esc(s.day)}</td><td>${timeIST(s.time)}</td><td><b>${esc(s.underlying)}</b></td><td class="small">${esc(s.action)} ${esc(s.option || "")} · ${esc(LEVEL_NAME[s.kind] || s.kind)}</td>
+      <td class="small" style="white-space:normal;min-width:300px">${esc(s.reason)}</td></tr>`).join("")}</tbody></table></div>`;
+}
+function paperTiles(x) {
+  return `<div class="stats" style="margin:10px 0">
+    <div class="stat"><div class="k">Trades</div><div class="v">${fmt0(x.trades)}</div></div>
+    <div class="stat" title="Trades that made money after slippage and charges"><div class="k">Won / lost</div><div class="v"><span class="up">${fmt0(x.wins)}</span> / <span class="down">${fmt0(x.losses)}</span></div></div>
+    <div class="stat"><div class="k">Win rate</div><div class="v">${fmt0(x.win_rate)}%</div></div>
+    <div class="stat" title="After slippage and charges"><div class="k">Net result</div><div class="v ${pnlCls(x.net)}">${rupee(x.net)}</div></div>
+    <div class="stat" title="Average per trade in multiples of its planned risk"><div class="k">Average</div><div class="v ${pnlCls(x.avg_r)}">${rText(x.avg_r)}</div></div>
+    <div class="stat" title="Total won ÷ total lost; above 1 makes money"><div class="k">Profit factor</div><div class="v ${x.profit_factor >= 1 ? "up" : x.profit_factor != null ? "down" : ""}">${x.profit_factor != null ? fmt(x.profit_factor) : "–"}</div></div>
+    <div class="stat"><div class="k">Biggest loss</div><div class="v ${pnlCls(x.largest_loss)}">${rupee(x.largest_loss)}</div></div>
+    <div class="stat"><div class="k">Worst day</div><div class="v ${pnlCls(x.worst_day)}">${rupee(x.worst_day)}</div></div>
+    <div class="stat" title="Largest fall from a high point of the running total"><div class="k">Worst drawdown</div><div class="v ${x.max_drawdown > 0.5 ? "down" : ""}">${rupee(-x.max_drawdown)}</div></div>
+    <div class="stat"><div class="k">Losing days</div><div class="v">${fmt0(x.losing_days)} of ${fmt0(x.days)}</div></div></div>`;
+}
+function smallTable(title, head, rows) {
+  if (!rows.length) return "";
+  return `<div class="panel"><div class="panel-title"><h3>${title}</h3></div><div class="table-wrap"><table><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div></div>`;
+}
+function drawPaperEquity(id, eq) {
+  const el = $("#" + id);
+  if (!el || !eq || eq.length < 2) return;
+  const ch = LightweightCharts.createChart(el, {
+    autoSize: true, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
+    grid: { vertLines: { color: "#161f36" }, horzLines: { color: "#161f36" } }, rightPriceScale: { borderColor: "#22304f" },
+    timeScale: { borderColor: "#22304f", timeVisible: true, secondsVisible: false }, crosshair: { mode: 0 }, localization: { priceFormatter: (p) => rupee(p) },
+  });
+  let last = 0;
+  const pts = eq.map((e) => { let t = Math.floor(new Date(e.time).getTime() / 1000) + 19800; if (t <= last) t = last + 1; last = t; return { time: t, value: e.value }; });
+  const up = pts[pts.length - 1].value >= 0;
+  const ser = ch.addAreaSeries({ lineColor: up ? "#22c55e" : "#f05252", topColor: up ? "rgba(34,197,94,.25)" : "rgba(240,82,82,.25)", bottomColor: "rgba(0,0,0,0)", lineWidth: 2, priceLineVisible: false });
+  ser.setData(pts);
+  ser.createPriceLine({ price: 0, color: "#4a5578", lineWidth: 1, lineStyle: 2, axisLabelVisible: false });
+  ch.timeScale().fitContent();
+  paperCharts.push(ch);
+}
+
+function paperTestHTML() {
+  const T = S.paperTest;
+  if (!T) return `<div class="skeleton"></div>`;
+  if (T.error) return `<div class="panel empty">Could not load the paper test: ${esc(T.error)}</div>`;
+  const st = T.status || {};
+  const runBtn = `<button class="btn primary" id="pt-run" ${st.running ? "disabled" : ""}>${st.running ? "Testing…" : T.state === "done" ? "↻ Run the alert test again" : "▶ Run the alert test"}</button>`;
+  const head = `<div class="panel-title"><h3>🧪 Your paper rules on past alerts</h3><div class="row">${runBtn}</div></div>`;
+  const prog = st.running ? `<div class="small">${esc(st.message || "Starting…")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>` :
+    (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin:6px 0">⚠️ ${esc(st.message)}</div>` : "";
+  const how = `<div class="small muted" style="margin-top:8px">How it works: it takes the alerts from the ⚡ live alert test (every past alert, priced with the real option's past 5-minute prices from Groww)
+    and replays them day by day in the order they fired, with exactly the rules above: the same skips, sizes, daily limit and stop moves the live paper trader uses.
+    A level is judged only on alerts from <b>earlier</b> days (no peeking at the future). Where a 5-minute candle can't tell the order, it assumes the worse case: a stop touched in the same candle as the target counts first.
+    Slippage and charges are taken off every trade. Past results don't guarantee future ones, and no rules can promise zero losses.</div>`;
+  if (T.state === "no_alert_test") return `<div class="panel" style="margin-top:16px">${head}${prog}<div class="small">This needs the ⚡ live alert test first: it downloads past 5-minute candles and option prices from Groww (about 10–20 minutes, in the background), then these rules are replayed on them in a second.</div>${how}</div>`;
+  if (T.state === "no_paths") return `<div class="panel" style="margin-top:16px">${head}${prog}<div class="small">Your last alert test was run before paper trading existed, so it didn't keep each option's prices after the alert. Run it again (about 10–20 minutes) and these results fill in.</div>${how}</div>`;
+  const m = T.meta || {}, x = T.main || {}, V = T.variants || [];
+  const verdict = !x.trades ? `<div class="panel warn">No alert passed the rules in this period (${fmt0(x.skipped)} skipped, reasons below). With your risk per trade of ${rupee(T.risk_per_trade)}, check whether 1 lot fits: that is the most common reason.</div>` :
+    `<div class="panel ${x.net > 0 ? "" : "warn"}" style="margin-bottom:12px">${x.net > 0 ? "✅" : "⚠️"} Over ${fmt0(T.days)} past trading days these rules took <b>${fmt0(x.trades)}</b> of ${fmt0(T.alerts)} alerts:
+      <b class="up">${fmt0(x.wins)} won</b> and <b class="down">${fmt0(x.losses)} lost</b>, <b class="${pnlCls(x.net)}">${rupee(x.net)}</b> in total after costs.
+      The biggest single loss was ${rupee(x.largest_loss)} and the worst day ${rupee(x.worst_day)} (your limits: ${rupee(T.risk_per_trade)} a trade, ${rupee(T.daily_max_loss)} a day).
+      ${x.net > 0 ? "" : " <b>The rules kept the losses small, but they did not make money on these days.</b> Keep it on paper."} ${x.days_limit_hit ? `The kill switch stopped trading on ${fmt0(x.days_limit_hit)} day${x.days_limit_hit === 1 ? "" : "s"}.` : ""}</div>`;
+  const vrows = V.map((v) => `<tr><td style="white-space:normal"><b>${esc(v.name)}</b></td><td class="n">${fmt0(v.trades)}</td><td class="n">${fmt0(v.win_rate)}%</td><td class="n ${pnlCls(v.net)}">${rupee(v.net)}</td>
+    <td class="n ${pnlCls(v.avg_r)}">${rText(v.avg_r)}</td><td class="n">${v.profit_factor != null ? fmt(v.profit_factor) : "–"}</td><td class="n ${pnlCls(v.largest_loss)}">${rupee(v.largest_loss)}</td><td class="n ${pnlCls(v.worst_day)}">${rupee(v.worst_day)}</td><td class="n down">${rupee(-v.max_drawdown)}</td><td class="n">${fmt0(v.losing_days)} of ${fmt0(v.days)}</td></tr>`);
+  const comp = smallTable("Compared with", ["", "Trades", "Win rate", "Net ₹", "Avg", "Profit factor", "Biggest loss", "Worst day", "Worst drawdown", "Losing days"], vrows);
+  const skips = smallTable("Why alerts were skipped", ["Reason", "Alerts"], (x.skip_reasons || []).map((r) => `<tr><td>${esc(r.label)}</td><td class="n">${fmt0(r.alerts)}</td></tr>`));
+  const exits = smallTable("How trades ended", ["Exit", "Trades", "₹ net"], (x.by_exit || []).map((r) => `<tr><td>${esc(r.exit)}</td><td class="n">${fmt0(r.trades)}</td><td class="n ${pnlCls(r.net)}">${rupee(r.net)}</td></tr>`));
+  const levels = smallTable("By level", ["Level", "Trades", "Win rate", "Avg", "₹ net"], (x.by_level || []).map((r) => `<tr><td>${esc(r.name)}</td><td class="n">${fmt0(r.trades)}</td><td class="n">${fmt0(r.win_rate)}%</td><td class="n ${pnlCls(r.avg_r)}">${rText(r.avg_r)}</td><td class="n ${pnlCls(r.net)}">${rupee(r.net)}</td></tr>`));
+  const byDay = smallTable("By day", ["Day", "Trades", "Won", "Lost", "₹ net"], (x.by_day || []).map((d) => `<tr><td>${esc(d.day)}</td><td class="n">${fmt0(d.trades)}</td><td class="n up">${fmt0(d.wins)}</td><td class="n down">${fmt0(d.losses)}</td><td class="n ${pnlCls(d.net)}">${rupee(d.net)}</td></tr>`));
+  return `<div class="panel" style="margin-top:16px">${head}${prog}
+    <div class="small muted">Alerts ${esc(m.from)} to ${esc(m.to)} (${fmt0(T.days)} days with priced alerts) on ${fmt0((m.symbols || []).length)} symbols · alert test ran ${esc(String(m.ran_at || "").slice(0, 16).replace("T", " "))} IST.</div>
+    ${paperTiles(x)}${verdict}
+    ${(x.equity || []).length > 1 ? `<div class="panel" style="margin-bottom:12px"><div class="panel-title"><h3>Running total of the paper trades</h3><span class="muted small">₹ after costs</span></div><div id="pt-chart" style="height:220px"></div></div>` : ""}
+    ${comp}<div class="grid2" style="margin-top:12px">${skips}${exits}${levels}${byDay}</div>
+    <div class="panel"><div class="panel-title"><h3>Every paper trade on past alerts</h3><span class="muted small">newest first · losing trades included</span></div>${paperTradesTable(x.trades_list, 600)}</div>
+    <details style="margin-top:10px"><summary class="small muted" style="cursor:pointer">Skipped alerts and why (${fmt0(x.skipped)})</summary>${skippedTable(x.skipped_list, 600)}</details>
+    ${how}</div>`;
+}
+
+function paperRulesForm(P) {
+  const s = P.settings || {}, L = P.limits || {}, lv = new Set(s.levels || []);
+  return `<details class="panel" style="margin-top:16px" ${S.paperEdit ? "open" : ""} id="pr-box"><summary style="cursor:pointer"><b>⚙ Change the paper rules</b> <span class="muted small">risk per trade and daily loss limit are in Settings</span></summary>
+    <form id="pr-form" style="margin-top:12px">
+      <div class="row" style="align-items:flex-start;gap:26px">
+        <div><div class="small muted" style="margin-bottom:4px">Alerts to take</div>${PLEVELS.map(([k, n]) => `<label class="row small" style="gap:6px;margin:3px 0"><input type="checkbox" name="lv_${k}" ${lv.has(k) ? "checked" : ""}> ${esc(n)}${k === "MOVE" ? ` <span class="muted">(riskier)</span>` : ""}</label>`).join("")}
+          <label class="row small" style="gap:6px;margin:8px 0 0"><input type="checkbox" name="paper_use_track_record" ${s.use_track_record ? "checked" : ""}> Skip levels that lost money in the alert test</label></div>
+        <div class="small"><label class="row" style="justify-content:space-between">Trades a day <input type="number" name="max_trades_per_day" min="1" max="50" value="${esc(L.max_trades)}" style="width:70px"></label>
+          <label class="row" style="justify-content:space-between">Open at a time <input type="number" name="max_open_positions" min="1" max="20" value="${esc(L.max_open)}" style="width:70px"></label>
+          <label class="row" style="justify-content:space-between">Stop after losses in a row <input type="number" name="paper_stop_after_losses" min="0" max="20" value="${esc(s.stop_after_losses)}" style="width:70px"></label>
+          <label class="row" style="justify-content:space-between">No new trades after <input type="text" name="paper_last_entry" value="${esc(s.last_entry)}" style="width:70px" pattern="\\d{1,2}:\\d{2}"></label></div>
+        <div class="small"><label class="row" style="justify-content:space-between">Break-even at +R (0 = off) <input type="number" name="paper_breakeven_at_r" min="0" max="10" step="0.25" value="${esc(s.breakeven_at_r)}" style="width:70px"></label>
+          <label class="row" style="gap:6px"><input type="checkbox" name="paper_book_half" ${s.book_half ? "checked" : ""}> Book half there (2+ lots)</label>
+          <label class="row" style="justify-content:space-between">Trail the stop R behind (0 = off) <input type="number" name="paper_trail_r" min="0" max="10" step="0.25" value="${esc(s.trail_r)}" style="width:70px"></label>
+          <label class="row" style="justify-content:space-between">Target at +R <input type="number" name="paper_target_r" min="0.5" max="10" step="0.25" value="${esc(s.target_r)}" style="width:70px"></label></div>
+      </div>
+      <div class="row" style="margin-top:12px"><label class="row small" style="gap:6px"><input type="checkbox" name="paper_enabled" ${P.enabled ? "checked" : ""}> Paper trading on</label><span class="grow"></span>
+        <button class="btn" type="button" data-open="settings">⚙ Risk per trade and daily limit</button><button class="btn primary" type="submit">Save rules</button></div>
+      <div class="small muted" style="margin-top:6px">Saving restarts the collector (a few seconds). Open paper trades are kept.</div>
+    </form></details>`;
+}
+
+function renderPaper() {
+  const el = $("#view-paper"), P = S.paper;
+  if (!el) return;
+  paperCharts.forEach((c) => { try { c.remove(); } catch (_) { /* gone */ } }); paperCharts = [];
+  if (!P) { el.innerHTML = `<div class="skeleton"></div>`; return; }
+  if (P.error) { el.innerHTML = `<div class="panel empty">Could not load paper trading: ${esc(P.error)}</div>`; return; }
+  const D = P.day || {}, H = P.history || {}, L = P.limits || {}, c = (S.status && S.status.collector) || {};
+  const used = Math.max(0, -Math.min(0, D.worst_case || 0)), usedPct = L.daily_max_loss ? Math.min(100, (100 * used) / L.daily_max_loss) : 0;
+  const state = !P.enabled ? `<span class="chip">Off</span>` : D.stopped ? `<span class="chip r" style="white-space:normal">⛔ ${esc(D.stopped)}</span>`
+    : !c.running ? `<span class="chip a">Collector not running: start it to paper trade</span>` : `<span class="chip g">Active: waiting for alerts</span>`;
+  const banner = `<div class="panel warn" style="margin-bottom:16px"><b>🧾 Paper trading: practice only.</b> These trades are simulated on live option prices. <b>No order is ever sent to Groww</b> and nothing here touches your money.
+    No rules can promise zero losses. These rules cap what one trade (<b>${rupee(L.risk_per_trade)}</b>) and one day (<b>${rupee(L.daily_max_loss)}</b>) can lose, and every losing trade is shown below.</div>`;
+  const today = `<div class="panel" style="margin-bottom:16px"><div class="panel-title"><h3>${D.is_today ? "Today" : "Last session"} · ${esc(D.day || "")}</h3>${state}</div>
+    <div class="stats">
+      <div class="stat" title="Closed trades plus open ones at their last price, after slippage and charges"><div class="k">Paper P&amp;L</div><div class="v ${pnlCls((D.realised || 0) + (D.open_pnl || 0))}">${rupee((D.realised || 0) + (D.open_pnl || 0))}</div></div>
+      <div class="stat"><div class="k">Trades</div><div class="v">${fmt0(D.trades)} of ${fmt0(L.max_trades)}</div></div>
+      <div class="stat" title="Closed losses plus open trades counted at their stop-loss"><div class="k">Daily loss limit used</div><div class="v">${rupee(used)} <span class="muted small">of ${rupee(L.daily_max_loss)}</span></div>
+        <div class="bar" style="margin-top:6px"><i style="width:${usedPct}%;background:${usedPct >= 80 ? "var(--red)" : usedPct >= 50 ? "var(--amber)" : "var(--green)"}"></i></div></div>
+      <div class="stat"><div class="k">Risk per trade</div><div class="v">${rupee(L.risk_per_trade)}</div></div></div>
+    <div style="margin-top:12px">${(D.open || []).length ? D.open.map(paperPosHTML).join("") : `<div class="muted small">No open paper trade.${P.enabled ? " When an alert passes the rules, it is bought here at the alert's price and managed on live prices." : ""}</div>`}</div>
+    ${(D.closed || []).length ? `<h4 style="margin:14px 0 6px">Closed</h4>${paperTradesTable(D.closed)}` : ""}
+    ${(D.skipped || []).length ? `<h4 style="margin:14px 0 6px">Alerts skipped (${fmt0(D.skipped.length)})</h4>${skippedTable(D.skipped)}` : ""}</div>`;
+  const hist = !H.trades && !(H.trades_list || []).length ? `<div class="panel empty" style="margin-bottom:16px"><div class="big">🧾</div>No paper trades yet. They start with the next live alert that passes the rules (market hours, with the collector running).</div>` :
+    `<div class="panel" style="margin-bottom:16px"><div class="panel-title"><h3>All paper trades so far</h3><span class="muted small">after slippage and charges</span></div>
+      ${paperTiles(H)}${(H.equity || []).length > 1 ? `<div id="pa-chart" style="height:200px;margin-bottom:12px"></div>` : ""}
+      <div class="grid2">${smallTable("By day", ["Day", "Trades", "Won", "Lost", "₹ net"], (H.by_day || []).map((d) => `<tr><td>${esc(d.day)}</td><td class="n">${fmt0(d.trades)}</td><td class="n up">${fmt0(d.wins)}</td><td class="n down">${fmt0(d.losses)}</td><td class="n ${pnlCls(d.net)}">${rupee(d.net)}</td></tr>`))}
+        ${smallTable("Why alerts were skipped", ["Reason", "Alerts"], (H.skip_reasons || []).map((r) => `<tr><td>${esc(r.label)}</td><td class="n">${fmt0(r.alerts)}</td></tr>`))}</div>
+      ${paperTradesTable(H.trades_list)}</div>`;
+  const rules = `<div class="panel"><div class="panel-title"><h3>The rules</h3><span class="muted small">same rules live and in the test below</span></div><ul class="why" style="font-size:13px">${(P.rules || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>`;
+  const keep = $$(".table-wrap", el).map((w) => w.scrollTop);
+  el.innerHTML = banner + today + hist + rules + paperRulesForm(P) + paperTestHTML();
+  $$(".table-wrap", el).forEach((w, i) => { if (keep[i]) w.scrollTop = keep[i]; });
+  drawPaperEquity("pa-chart", H.equity);
+  drawPaperEquity("pt-chart", S.paperTest && S.paperTest.main && S.paperTest.main.equity);
+  $("#pr-box").ontoggle = (e) => { S.paperEdit = e.target.open; };
+  $("#pr-form").onsubmit = savePaperRules;
+  const run = $("#pt-run");
+  if (run) run.onclick = async () => {
+    run.disabled = true;
+    try {
+      const set = (S.alertTest && S.alertTest.settings) || {};
+      const r = await api("/api/alert-test/run", { method: "POST", body: JSON.stringify({ days: set.days || 60, stocks: set.stocks ?? 20 }) });
+      toast(r.started ? "Running the alert test in the background (about 10–20 minutes). The paper results fill in when it's done." : esc(r.message));
+    } catch (e) { toast("Could not start the test: " + esc(e.message), "err"); }
+    loadPaperTest();
+  };
+}
+async function savePaperRules(e) {
+  e.preventDefault();
+  const F = e.target, num = (n) => +F[n].value;
+  const body = { paper_enabled: F.paper_enabled.checked, paper_levels: PLEVELS.map(([k]) => k).filter((k) => F["lv_" + k].checked),
+    paper_use_track_record: F.paper_use_track_record.checked, max_trades_per_day: num("max_trades_per_day"), max_open_positions: num("max_open_positions"),
+    paper_stop_after_losses: num("paper_stop_after_losses"), paper_last_entry: F.paper_last_entry.value, paper_breakeven_at_r: num("paper_breakeven_at_r"),
+    paper_book_half: F.paper_book_half.checked, paper_trail_r: num("paper_trail_r"), paper_target_r: num("paper_target_r") };
+  try {
+    const r = await api("/api/paper/settings", { method: "POST", body: JSON.stringify(body) });
+    toast(`✅ Paper rules saved${r.restarted ? "; collector restarted" : ""}.`, "ok");
+    S.paperEdit = false; S.paperKey = null;
+    await loadPaper(); loadPaperTest();
+  } catch (err) { toast("Could not save: " + esc(err.message), "err"); }
+}
+
 // ---------- settings, glossary, collector ----------
 const SWITCHES = ["include_etfs", "include_sme", "include_bse_indices", "commodities"];
 function openSettings() {
@@ -1218,8 +1443,9 @@ $("#intro-close").onclick = () => { localStorage.setItem("introSeen", "1"); $("#
 (async function init() {
   await pollStatus();
   const want = location.hash.slice(1);
-  switchTab(["live", "plan", "commodities", "track", "logs", "health"].includes(want) ? want : S.status && S.status.market_open ? "live" : "plan");
+  switchTab(["live", "paper", "plan", "commodities", "track", "logs", "health"].includes(want) ? want : S.status && S.status.market_open ? "live" : "plan");
   setInterval(pollStatus, 3000);
   setInterval(() => { if (!document.hidden && S.tab === "live") loadLive(); }, 2000);
   setInterval(() => { if (!document.hidden && S.tab === "logs") loadLogs(); }, 5000);
+  setInterval(() => { if (!document.hidden && S.tab === "paper" && ((S.status && S.status.market_open) || (S.paper && S.paper.day && (S.paper.day.open || []).length))) loadPaper(); }, 3000);
 })();

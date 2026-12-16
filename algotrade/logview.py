@@ -13,7 +13,7 @@ COLS = ["time", "source", "level", "message"]
 
 
 def classify(level: str, msg: str) -> str:
-    if msg.startswith(("SIGNAL", "BREAKOUT")):
+    if msg.startswith(("SIGNAL", "BREAKOUT", "PAPER")):
         return "SIGNAL"
     return {"WARNING": "WARNING", "ERROR": "ERROR", "CRITICAL": "ERROR"}.get(level, "INFO")
 

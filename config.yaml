@@ -42,6 +42,22 @@ momentum:                   # ⚡ fast-move alerts, fired straight from the live
   stock_steps: [3, 5, 7]    # % away from yesterday's close for an F&O stock (each step alerts once a day)
   index_steps: [1, 2]       # the same for indices (NIFTY, BANKNIFTY ...)
 
+paper:                      # 🧾 Paper trading: simulated trades on the live alerts. NO ORDERS ARE EVER SENT.
+  enabled: true             # sizing uses capital and risk above: risk_per_trade_pct caps each trade's stop-loss (1 lot
+                            # that would lose more is skipped), daily_max_loss_pct is the kill switch, and
+                            # max_trades_per_day / max_open_positions limit how many
+  levels: [ORB, PDH, PDL, RANGE]   # alerts it takes (MOVE = fast moves, left out: buying after a big move is riskier)
+  use_track_record: true    # skip a level whose past alerts lost money after costs in the alert test...
+  min_track_alerts: 20      # ...once it has at least this many past alerts
+  last_entry: "14:30"       # no new paper trades after this; open ones are sold at session.square_off_by
+  one_per_symbol: true      # at most one paper trade per symbol a day
+  stop_after_losses: 2      # losing trades in a row that end the day (0 = off)
+  max_cost_r: 0.5           # skip when charges + slippage would eat more than this share of 1R
+  breakeven_at_r: 1.0       # at +1R: book half (2+ lots) and move the stop to break-even (0 = off)
+  book_half: true
+  trail_r: 1.0              # then trail the stop this many R behind the best price (0 = off)
+  target_r: 2.0             # sell the rest at this many R
+
 alert_test:                 # ⚡ live alerts tested on past data (Track record tab)
   days: 60                  # past trading days to replay
   stocks: 20                # most-traded F&O stocks to include besides the indices

@@ -55,10 +55,9 @@ def settings(cfg: dict) -> dict:
 def round_trip_costs(buy: float, sell: float, qty: int, brokerage: float = 20.0) -> float:
     """Approximate charges for buying then selling an NSE option: brokerage per order (x2), STT 0.1% of the
     sell value, exchange charges ~0.0355% and SEBI fee on turnover, stamp duty 0.003% on the buy, 18% GST."""
-    bv, sv = buy * qty, sell * qty
-    exch = 0.000355 * (bv + sv)
-    sebi = 0.000001 * (bv + sv)
-    return 2 * brokerage + 0.001 * sv + exch + sebi + 0.00003 * bv + 0.18 * (2 * brokerage + exch + sebi)
+    from .risk import charges
+
+    return charges(buy * qty, sell * qty, 2, brokerage)
 
 
 # ---- status --------------------------------------------------------------------------------------------------
@@ -301,12 +300,18 @@ def run(groww=None, store=None, cfg=None, limiter=None, days: int | None = None,
                     raise RuntimeError("Groww refused historical data. " + PLAN_HELP) from e
                 log.warning("%s skipped: %s: %s", sym, type(e).__name__, e)
                 skipped[sym] = f"{type(e).__name__}: {e}"
+        paths = []
+        for i, row in enumerate(trades):      # each priced alert's option candles, for the paper trading test
+            row["id"] = i
+            path = row.pop("path", None)
+            if path:
+                paths.append({"id": i, "path": json.dumps(path, separators=(",", ":"))})
         tr = pd.DataFrame(trades)
         meta = {"ran_at": now_ist().isoformat(), "from": min(test_days).isoformat(), "to": end.isoformat(),
                 "days": len(test_days), "symbols": list(pick["underlying"]), "skipped": skipped,
                 "api_calls": api.calls, "slippage_pct": st["slippage_pct"],
                 "brokerage_per_order": st["brokerage_per_order"], "exit_by": exit_by.strftime("%H:%M")}
-        store.save_tables({"alert_test_trades": tr,
+        store.save_tables({"alert_test_trades": tr, "alert_test_paths": pd.DataFrame(paths),
                            "alert_test_meta": pd.DataFrame([{"json": json.dumps(meta)}])})
         s = summarise(tr, cfg)
         msg = (f"Done: {s['alerts']} past alerts on {len(pick)} symbols over {len(test_days)} trading days "
@@ -395,6 +400,10 @@ def _price_alert(b, sym, d, day, lot, exit_by, st, expiries, contracts, option_d
             sl = max(0.05, round(entry - DELTA * move, 2))
             target = round(entry + st["rr"] * (entry - sl), 2)
             px, when, why = simulate(opt, t, entry, sl, target, exit_by)
+            after = opt[(opt["time"] > t) & (opt["time"].dt.time < exit_by)]
+            row["path"] = [[int(pd.Timestamp(a).timestamp()), round(float(o), 2), round(float(h), 2), round(float(lo), 2),
+                            round(float(c), 2)] for a, o, h, lo, c in
+                           zip(after["time"], after["open"], after["high"], after["low"], after["close"])]
             row.update(option=pick[0], expiry=exp.isoformat(), entry=entry, stop_loss=sl, target=target,
                        exit=round(px, 2), exit_time=when.isoformat() if when is not None else None, result=why,
                        r_gross=round((px - entry) / (entry - sl), 3) if entry > sl else 0.0,

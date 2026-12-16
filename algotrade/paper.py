@@ -1,0 +1,904 @@
+"""🧾 Paper trading: practice trades on the live alerts, with strict risk limits.
+
+NOTHING HERE PLACES ORDERS. No function in this file (or anywhere in this project) calls Groww's order APIs.
+A paper trade is a row in the local database; its "fills" are live option prices, with slippage and charges
+taken off, so the result is close to what the same trade would have made.
+
+No set of rules can promise zero losses. These rules decide how much a single trade and a single day are
+allowed to lose, and they keep to it:
+
+1. Which alerts it takes: only the levels you allow (fast moves are left out by default), and once the alert
+   test has a track record, not a level whose past alerts lost money after costs. No new trades after 2:30 PM,
+   one trade per symbol a day.
+2. How much it risks: a trade is sized so that its stop-loss, with slippage and charges, costs at most your
+   risk per trade. If even one lot would cost more, the alert is skipped (live alert cards still show 1 lot).
+   It never risks more than what is left of today's loss limit, counting every open trade as if its stop were
+   hit, and never spends more cash than your capital. After N losing trades in a row, or once the daily loss
+   limit is used up, it stops for the day (the kill switch).
+3. How it manages a trade: the stop-loss is always there. At +1R it books half the lots (when there are 2 or
+   more) and moves the stop to break-even (entry plus charges), so the rest can't lose unless the price jumps
+   past the stop. Then the stop follows the best price 1R behind it. The rest is sold at the target, or at
+   3:10 PM.
+
+The same rules replay past alerts (paper_test): the alert test's real option prices, walk-forward (a level is
+judged only on alerts from earlier days), with slippage and charges, losing trades included.
+
+Run:  python -m algotrade.paper            (the paper rules on the last alert test, in the terminal)
+"""
+from __future__ import annotations
+
+import json
+import logging
+import math
+import threading
+from dataclasses import asdict, dataclass, field, fields, replace
+from datetime import datetime, time
+
+import pandas as pd
+
+from .risk import charges
+from .timeutil import IST, is_market_open, now_ist, parse_hhmm
+
+log = logging.getLogger("algotrade.paper")
+
+LEVEL_NAMES = {"ORB": "Opening range", "PDH": "Yesterday's high", "PDL": "Yesterday's low",
+               "RANGE": "Tight 1-hour range", "MOVE": "Fast move"}
+ALL_LEVELS = tuple(LEVEL_NAMES)
+DEFAULTS = {"enabled": True, "levels": ["ORB", "PDH", "PDL", "RANGE"], "use_track_record": True,
+            "min_track_alerts": 20, "last_entry": "14:30", "one_per_symbol": True, "stop_after_losses": 2,
+            "max_cost_r": 0.5, "breakeven_at_r": 1.0, "book_half": True, "trail_r": 1.0, "target_r": 2.0,
+            "poll_seconds": 3}
+TICK = 0.05                     # option price step on NSE
+
+
+def rupee(v: float) -> str:
+    return ("−₹" if v < -0.5 else "₹") + f"{abs(v):,.0f}"
+
+
+def exit_label(t: time) -> str:
+    """'3:10 PM exit' (the same words as the alert test)."""
+    return f"{t.hour % 12 or 12}:{t.minute:02d} {'PM' if t.hour >= 12 else 'AM'} exit"
+
+
+# ---- rules ------------------------------------------------------------------------------------------------
+@dataclass(frozen=True)
+class Rules:
+    capital: float = 100000.0
+    risk_per_trade: float = 1000.0         # ₹: a trade's stop-loss may cost at most this (slippage, charges in)
+    daily_max_loss: float = 3000.0         # ₹: the day's losses, open trades counted at their stop, stay within
+    max_trades: int = 2
+    max_open: int = 1
+    stop_after_losses: int = 2             # losing trades in a row that end the day (0 = off)
+    levels: tuple = ("ORB", "PDH", "PDL", "RANGE")
+    use_track_record: bool = True
+    min_track_alerts: int = 20
+    last_entry: time = time(14, 30)
+    exit_by: time = time(15, 10)
+    one_per_symbol: bool = True
+    max_cost_r: float = 0.5                # skip when charges + slippage eat more than this share of 1R
+    breakeven_at_r: float = 1.0            # 0 = off (then no half booking and no trailing either)
+    book_half: bool = True
+    trail_r: float = 1.0                   # 0 = off
+    target_r: float = 2.0
+    slippage: float = 0.005                # fraction of the premium, each side
+    brokerage: float = 20.0                # ₹ per order
+    limits: bool = True                    # False: take every alert at 1+ lot (the "every alert" comparison)
+    enabled: bool = True
+    poll_seconds: float = 3.0
+
+
+def paper_settings(cfg: dict) -> dict:
+    return {**DEFAULTS, **((cfg or {}).get("paper") or {})}
+
+
+def rules_from(cfg: dict) -> Rules:
+    p = paper_settings(cfg)
+    r = cfg.get("risk") or {}
+    cap = float(cfg.get("capital", 100000))
+    at = cfg.get("alert_test") or {}
+    levels = tuple(k for k in (p.get("levels") or []) if k in LEVEL_NAMES)
+    return Rules(
+        capital=cap, risk_per_trade=cap * float(r.get("risk_per_trade_pct", 1.0)) / 100,
+        daily_max_loss=cap * float(r.get("daily_max_loss_pct", 3.0)) / 100,
+        max_trades=max(1, int(r.get("max_trades_per_day", 2))), max_open=max(1, int(r.get("max_open_positions", 1))),
+        stop_after_losses=max(0, int(p["stop_after_losses"])), levels=levels,
+        use_track_record=bool(p["use_track_record"]), min_track_alerts=max(1, int(p["min_track_alerts"])),
+        last_entry=parse_hhmm(str(p["last_entry"])),
+        exit_by=parse_hhmm((cfg.get("session") or {}).get("square_off_by", "15:10")),
+        one_per_symbol=bool(p["one_per_symbol"]), max_cost_r=float(p["max_cost_r"]),
+        breakeven_at_r=max(0.0, float(p["breakeven_at_r"])), book_half=bool(p["book_half"]),
+        trail_r=max(0.0, float(p["trail_r"])), target_r=max(0.5, float(p["target_r"])),
+        slippage=float(p.get("slippage_pct", at.get("slippage_pct", 0.5))) / 100,
+        brokerage=float(p.get("brokerage_per_order", at.get("brokerage_per_order", 20))),
+        enabled=bool(p["enabled"]), poll_seconds=max(1.0, float(p["poll_seconds"])))
+
+
+def describe(r: Rules) -> list[str]:
+    """The rules in plain words (dashboard and CLI)."""
+    lv = ", ".join(LEVEL_NAMES[k] for k in r.levels) or "none"
+    out = [f"Takes only these alerts: {lv}." + ("" if "MOVE" in r.levels else " Fast moves are left out: buying after a big move is riskier."),
+           (f"Skips a level whose past alerts lost money after costs in the alert test (judged once it has "
+            f"{r.min_track_alerts}+ past alerts)." if r.use_track_record else "Doesn't look at the alert test's track record."),
+           f"Every trade has a stop-loss. It is sized so the stop-loss costs at most {rupee(r.risk_per_trade)} with "
+           f"slippage and charges; if 1 lot would cost more, the alert is skipped.",
+           f"Daily loss limit {rupee(r.daily_max_loss)}: a new trade must fit in what is left, counting open trades at "
+           f"their stop-loss. Once it is used up, no more trades that day.",
+           f"At most {r.max_trades} trade{'s' if r.max_trades != 1 else ''} a day and {r.max_open} open at a time"
+           + (", one per symbol" if r.one_per_symbol else "") + "."
+           + (f" Stops for the day after {r.stop_after_losses} losing trade{'s' if r.stop_after_losses != 1 else ''} in a row." if r.stop_after_losses else ""),
+           f"Skips a trade when charges and slippage would eat more than {r.max_cost_r:.0%} of 1R.",
+           f"Never spends more than your {rupee(r.capital)} capital on option premiums."]
+    if r.breakeven_at_r > 0:
+        out.append(f"At +{r.breakeven_at_r:g}R: " + ("books half the lots (with 2 or more) and " if r.book_half else "")
+                   + "moves the stop to break-even (entry plus charges)"
+                   + (f", then trails it {r.trail_r:g}R behind the best price." if r.trail_r > 0 else "."))
+    out.append(f"Sells the rest at +{r.target_r:g}R (the target) or at {exit_label(r.exit_by)[:-5]}. No new trades "
+               f"after {exit_label(r.last_entry)[:-5]}.")
+    out.append(f"Costs: {r.slippage * 100:.1f}% slippage each way, ₹{r.brokerage:g} per order, STT, exchange charges, "
+               "stamp duty and GST.")
+    return out
+
+
+# ---- one paper trade --------------------------------------------------------------------------------------
+@dataclass
+class Position:
+    underlying: str
+    kind: str
+    action: str
+    option: str
+    lot_size: int
+    lots: int
+    entry: float                     # the option's price when the alert fired
+    stop0: float                     # the alert's stop-loss (premium)
+    target: float
+    opened_at: str                   # ISO time the trade was taken
+    day: str = ""
+    exchange: str = "NSE"
+    expiry: str | None = None
+    slippage: float = 0.005
+    brokerage: float = 20.0
+    be_at_r: float = 1.0
+    book_half: bool = True
+    trail_r: float = 1.0
+    note: str = ""                   # why it was taken (sizing)
+    id: int | None = None
+    status: str = "open"
+    reason: str = ""                 # how it ended
+    qty_open: int = -1
+    stop: float = 0.0
+    peak: float = 0.0
+    be_done: bool = False
+    legs: list = field(default_factory=list)        # sales: {"time", "qty", "price", "why"}
+    stop_moves: list = field(default_factory=list)  # {"time", "stop", "why"}
+    closed_at: str | None = None
+    last_price: float | None = None
+    last_time: str | None = None
+
+    def __post_init__(self):
+        if self.qty_open < 0:
+            self.qty_open = self.qty
+        self.stop = self.stop or self.stop0
+        self.peak = self.peak or self.entry
+        self.day = self.day or str(self.opened_at)[:10]
+
+    # -- numbers --
+    @property
+    def qty(self) -> int:
+        return int(self.lots) * int(self.lot_size)
+
+    @property
+    def r_unit(self) -> float:
+        return self.entry - self.stop0
+
+    @property
+    def fill(self) -> float:
+        return self.entry * (1 + self.slippage)
+
+    @property
+    def be_price(self) -> float:
+        """The price at which selling everything gets the entry and both sides' charges back."""
+        q = self.qty
+        if q <= 0:
+            return self.entry
+        c = charges(self.fill * q, self.fill * q, 2, self.brokerage)
+        return round(math.ceil(((self.fill * q + c) / (q * (1 - self.slippage))) / TICK - 1e-6) * TICK, 2)
+
+    def _sold(self) -> tuple[float, int]:
+        return sum(lg["qty"] * lg["price"] * (1 - self.slippage) for lg in self.legs), len(self.legs)
+
+    def net(self, mark: float | None = None) -> float:
+        """Rupees after slippage and charges. The open quantity is valued as if sold at `mark` now (default: the
+        last price)."""
+        sold, n = self._sold()
+        orders = 1 + n
+        if self.qty_open:
+            px = mark if mark is not None else (self.last_price if self.last_price is not None else self.entry)
+            sold += self.qty_open * px * (1 - self.slippage)
+            orders += 1
+        buy = self.fill * self.qty
+        return sold - buy - charges(buy, sold, orders, self.brokerage)
+
+    def worst_case(self) -> float:
+        """Net rupees if the open quantity were stopped out now (gaps aside)."""
+        return self.net(mark=self.stop) if self.status == "open" else self.net()
+
+    @property
+    def risk_rupees(self) -> float:
+        """The planned loss at the first stop-loss, with slippage and charges (1R in rupees)."""
+        return loss_at_stop(self.entry, self.stop0, self.qty, self.slippage, self.brokerage)
+
+    def r_mult(self, mark: float | None = None) -> float:
+        rr = self.risk_rupees
+        return self.net(mark) / rr if rr > 0 else 0.0
+
+    # -- events --
+    def _leg(self, t: str, q: int, price: float, why: str) -> None:
+        q = min(q, self.qty_open)
+        if q <= 0:
+            return
+        self.legs.append({"time": t, "qty": int(q), "price": round(float(price), 2), "why": why})
+        self.qty_open -= q
+        if self.qty_open == 0:
+            self.status, self.reason, self.closed_at = "closed", why, t
+
+    def _move_stop(self, t: str, stop: float, why: str) -> None:
+        stop = round(stop, 2)
+        if stop > self.stop + 1e-9:
+            self.stop = stop
+            self.stop_moves.append({"time": t, "stop": stop, "why": why})
+
+    def stop_kind(self) -> str:
+        if self.stop <= self.stop0 + 1e-9:
+            return "stop-loss"
+        return "break-even stop" if self.stop <= self.be_price + TICK + 1e-9 else "trailing stop"
+
+    def close(self, t: str, price: float, why: str) -> None:
+        if self.status == "open":
+            self._leg(t, self.qty_open, price, why)
+
+    def step(self, t: str, o: float, h: float, lo: float, c: float, tick: bool = False) -> None:
+        """One price update: a 5-minute option candle (backtest) or a live price (tick=True, o=h=l=c). Cautious
+        where a candle can't tell the order: a stop touched in the same candle as the target counts first, and a
+        jump past the target books only the target. A stop raised during a candle (at +1R, or trailing its high)
+        is hit in that candle only if the candle closed below it (the close comes after the high)."""
+        if self.status != "open":
+            return
+        o, h, lo, c = (float(x) for x in (o, h, lo, c))
+        self.last_price, self.last_time = c, t
+        if o <= self.stop:
+            return self.close(t, o, self.stop_kind() + ("" if tick else " (gap)"))
+        if o >= self.target:
+            return self.close(t, self.target, "target")
+        if lo <= self.stop:
+            return self.close(t, self.stop, self.stop_kind())
+        before = self.stop
+        R = self.r_unit
+        trigger = self.entry + self.be_at_r * R
+        if self.be_at_r > 0 and not self.be_done and R > 0 and h >= trigger:
+            if self.book_half and self.lots >= 2 and self.qty_open == self.qty:
+                half = self.lots // 2
+                self._leg(t, half * self.lot_size, c if tick else trigger,
+                          f"booked {half} of {self.lots} lots at +{self.be_at_r:g}R")
+            self.be_done = True
+            self._move_stop(t, min(self.be_price, trigger - TICK), "break-even")
+        if h >= self.target:
+            return self.close(t, self.target, "target")
+        self.peak = max(self.peak, h)
+        if self.be_done and self.trail_r > 0:
+            self._move_stop(t, self.peak - self.trail_r * R, "trailing")
+        if self.stop > before and c <= self.stop:
+            # the stop was raised when the candle reached its high, and the candle closed below it afterwards:
+            # the price crossed the new stop after it was set, so it was hit there
+            return self.close(t, self.stop, self.stop_kind())
+
+    # -- storage --
+    def to_row(self) -> dict:
+        return {"day": self.day, "time": self.opened_at, "underlying": self.underlying, "kind": self.kind,
+                "action": self.action, "option": self.option, "status": self.status, "reason": self.reason,
+                "pnl": round(self.net(), 2) if self.status == "closed" else None,
+                "data": json.dumps(asdict(self), default=str)}
+
+    @classmethod
+    def from_json(cls, data: str) -> "Position":
+        d = json.loads(data)
+        names = {f.name for f in fields(cls)}
+        return cls(**{k: v for k, v in d.items() if k in names})
+
+    def view(self) -> dict:
+        """What the dashboard shows for a trade."""
+        d = asdict(self)
+        d.update(qty=self.qty, fill=round(self.fill, 2), r_unit=round(self.r_unit, 2), be_price=round(self.be_price, 2),
+                 risk_rupees=round(self.risk_rupees, 2), net=round(self.net(), 2), r=round(self.r_mult(), 2),
+                 worst_case=round(self.worst_case(), 2), stop_kind=self.stop_kind(),
+                 level_name=LEVEL_NAMES.get(self.kind, self.kind))
+        return d
+
+
+def loss_at_stop(entry: float, stop: float, qty: int, slippage: float = 0.005, brokerage: float = 20.0) -> float:
+    """What a trade of `qty` loses if it is stopped out at `stop`: price, slippage both ways and charges."""
+    buy, sell = entry * (1 + slippage) * qty, stop * (1 - slippage) * qty
+    return max(0.0, buy - sell) + charges(buy, sell, 2, brokerage)
+
+
+# ---- one day: the limits ----------------------------------------------------------------------------------
+class Day:
+    """The trades taken on one day and the checks a new alert has to pass."""
+
+    def __init__(self, rules: Rules, day: str, taken: list[Position] | None = None):
+        self.rules, self.day = rules, day
+        self.taken: list[Position] = list(taken or [])
+
+    def open(self) -> list[Position]:
+        return [p for p in self.taken if p.status == "open"]
+
+    def realised(self) -> float:
+        return sum(p.net() for p in self.taken if p.status == "closed")
+
+    def worst_case(self) -> float:
+        """Today's result if every open trade were stopped out now: never better than the closed trades alone."""
+        return self.realised() + sum(min(0.0, p.worst_case()) for p in self.open())
+
+    def loss_streak(self) -> int:
+        n = 0
+        for p in sorted((p for p in self.taken if p.status == "closed"), key=lambda p: str(p.closed_at), reverse=True):
+            if p.net() >= 0:
+                break
+            n += 1
+        return n
+
+    def cash_in_use(self) -> float:
+        return sum(p.fill * p.qty_open for p in self.open())
+
+    def room(self) -> float:
+        return max(0.0, self.rules.daily_max_loss + min(0.0, self.worst_case()))
+
+    def stopped(self) -> str | None:
+        """Why no more trades will be taken today (the kill switch), or None."""
+        r = self.rules
+        if not r.limits:
+            return None
+        if self.realised() <= -r.daily_max_loss + 0.5:
+            return f"Daily loss limit reached ({rupee(self.realised())} of {rupee(-r.daily_max_loss)}). No more trades today."
+        if r.stop_after_losses and self.loss_streak() >= r.stop_after_losses:
+            return f"{self.loss_streak()} losing trades in a row. No more trades today."
+        if len(self.taken) >= r.max_trades:
+            return f"{len(self.taken)} of {r.max_trades} trades used. No more trades today."
+        return None
+
+    def decide(self, sig: dict, at: time, edge: dict | None = None) -> tuple[int, str, str]:
+        """(lots, why, code) for an alert card (entry, stop_loss, lot_size, kind, underlying). lots == 0: skip."""
+        r = self.rules
+        kind = str(sig.get("kind") or "")
+        name = LEVEL_NAMES.get(kind, kind or "This")
+        entry, stop, lot = float(sig.get("entry") or 0), float(sig.get("stop_loss") or 0), int(sig.get("lot_size") or 0)
+        if not (entry > 0 and 0 < stop < entry and lot > 0):
+            return 0, "No valid stop-loss on this alert.", "no_stop"
+        one = loss_at_stop(entry, stop, lot, r.slippage, r.brokerage)
+        if not r.limits:      # "every alert": sized like the alert cards and the alert test (1 lot at least)
+            return max(1, int(r.risk_per_trade // ((entry - stop) * lot))), "Every alert.", "taken"
+        if at > r.last_entry:
+            return 0, f"After {exit_label(r.last_entry)[:-5]}: too close to the {exit_label(r.exit_by)}.", "late"
+        if kind not in r.levels:
+            extra = " Buying after a big move is riskier." if kind == "MOVE" else ""
+            return 0, f"{name} alerts are not in your paper trading levels.{extra}", "level"
+        e = (edge or {}).get(kind) if r.use_track_record else None
+        if e and e["n"] >= r.min_track_alerts and e["avg_r"] <= 0:
+            return 0, (f"{name} alerts lost money after costs in the alert test ({e['avg_r']:+.2f}R per alert over "
+                       f"{e['n']} past alerts)."), "track"
+        stopped = self.stopped()
+        if stopped:
+            code = "daily_limit" if stopped.startswith("Daily") else "streak" if "in a row" in stopped else "max_trades"
+            return 0, stopped, code
+        if len(self.open()) >= r.max_open:
+            return 0, f"{len(self.open())} paper trade{'s are' if len(self.open()) > 1 else ' is'} already open (your limit is {r.max_open} at a time).", "max_open"
+        u = sig.get("underlying")
+        if r.one_per_symbol and any(p.underlying == u for p in self.taken):
+            return 0, f"Already traded {u} today.", "symbol"
+        cost_1r = charges(entry * lot, entry * lot, 2, r.brokerage) + 2 * r.slippage * entry * lot
+        if cost_1r > r.max_cost_r * (entry - stop) * lot:
+            return 0, (f"Charges and slippage (about {rupee(cost_1r)} a lot) would eat more than {r.max_cost_r:.0%} of the "
+                       f"planned {rupee((entry - stop) * lot)} risk."), "costs"
+        if one > r.risk_per_trade:
+            return 0, (f"1 lot would lose about {rupee(one)} at the stop-loss (with charges), more than your "
+                       f"{rupee(r.risk_per_trade)} risk per trade."), "lot_risk"
+        room = self.room()
+        if one > room:
+            return 0, (f"1 lot could lose {rupee(one)}, more than the {rupee(room)} left of today's {rupee(r.daily_max_loss)} "
+                       "loss limit (open trades counted at their stop-loss)."), "room"
+        cash, cost = r.capital - self.cash_in_use(), entry * (1 + r.slippage) * lot
+        if cost > cash:
+            return 0, f"1 lot costs {rupee(cost)}, more than the {rupee(cash)} of your capital not already in a trade.", "cash"
+        cap, lots = min(r.risk_per_trade, room), 1
+        while lots < 500 and loss_at_stop(entry, stop, (lots + 1) * lot, r.slippage, r.brokerage) <= cap \
+                and (lots + 1) * cost <= cash:
+            lots += 1
+        loss = loss_at_stop(entry, stop, lots * lot, r.slippage, r.brokerage)
+        return lots, f"{lots} lot{'s' if lots > 1 else ''}: loses about {rupee(loss)} if the stop-loss is hit.", "taken"
+
+    def open_position(self, sig: dict, lots: int, opened_at: str, note: str = "", exchange: str = "NSE",
+                      expiry: str | None = None) -> Position:
+        r = self.rules
+        entry, stop = float(sig["entry"]), float(sig["stop_loss"])
+        p = Position(underlying=str(sig["underlying"]), kind=str(sig.get("kind") or ""), action=str(sig.get("action") or ""),
+                     option=str(sig.get("trading_symbol") or sig.get("option") or ""), lot_size=int(sig["lot_size"]),
+                     lots=int(lots), entry=entry, stop0=stop, target=round(entry + r.target_r * (entry - stop), 2),
+                     opened_at=opened_at, day=self.day, exchange=exchange, expiry=expiry, slippage=r.slippage,
+                     brokerage=r.brokerage, be_at_r=r.breakeven_at_r, book_half=r.book_half and r.breakeven_at_r > 0,
+                     trail_r=r.trail_r if r.breakeven_at_r > 0 else 0.0, note=note)
+        self.taken.append(p)
+        return p
+
+
+def level_edge(alerts: pd.DataFrame) -> dict:
+    """{level: {"n", "avg_r"}} from priced alert-test rows (r_net = R after slippage and charges)."""
+    if alerts is None or alerts.empty or "r_net" not in alerts:
+        return {}
+    a = alerts[pd.to_numeric(alerts["r_net"], errors="coerce").notna()]
+    return {str(k): {"n": int(len(g)), "avg_r": round(float(g["r_net"].astype(float).mean()), 3)}
+            for k, g in a.groupby("level")}
+
+
+def priced_alerts(store, cfg) -> pd.DataFrame:
+    """The alert test's alerts priced with real option candles, with r_net at the current settings."""
+    from .backtest_alerts import with_rupees
+
+    tr = store.plan_table("alert_test_trades")
+    if tr.empty:
+        return tr
+    t = with_rupees(tr, cfg)
+    return t[(t["priced_with"] == "option prices") & t["r_net"].notna()].reset_index(drop=True)
+
+
+# ---- results ----------------------------------------------------------------------------------------------
+def stats(ps: list[Position]) -> dict:
+    """Win rate, rupees, R, drawdown and the worst day of a list of trades (closed ones only)."""
+    closed = sorted((p for p in ps if p.status == "closed"), key=lambda p: (str(p.closed_at), str(p.opened_at)))
+    out = {"trades": len(closed), "wins": 0, "losses": 0, "win_rate": 0.0, "net": 0.0, "avg": 0.0, "avg_r": 0.0,
+           "profit_factor": None, "max_drawdown": 0.0, "worst_day": 0.0, "best_day": 0.0, "days": 0,
+           "losing_days": 0, "largest_loss": 0.0, "largest_win": 0.0, "loss_streak": 0, "equity": [], "by_day": [],
+           "by_exit": [], "by_level": []}
+    if not closed:
+        return out
+    net = [p.net() for p in closed]
+    rs = [p.r_mult() for p in closed]
+    s = pd.Series(net)
+    eq = s.cumsum()
+    won, lost = s[s > 0].sum(), -s[s < 0].sum()
+    streak = best = 0
+    for v in net:
+        streak = streak + 1 if v < 0 else 0
+        best = max(best, streak)
+    days: dict[str, list] = {}
+    for p, v in zip(closed, net):
+        days.setdefault(p.day, []).append(v)
+    day_net = {d: sum(v) for d, v in days.items()}
+    exits: dict[str, list] = {}
+    for p, v in zip(closed, net):
+        exits.setdefault(p.reason.replace(" (gap)", ""), []).append(v)
+    levels: dict[str, list] = {}
+    for p, v, r in zip(closed, net, rs):
+        levels.setdefault(p.kind, []).append((v, r))
+    out.update(
+        wins=int((s > 0).sum()), losses=int((s < 0).sum()), win_rate=round(100 * float((s > 0).mean()), 1),
+        net=round(float(s.sum()), 2), avg=round(float(s.mean()), 2), avg_r=round(float(pd.Series(rs).mean()), 3),
+        profit_factor=round(float(won / lost), 2) if lost > 0 else None,
+        max_drawdown=round(float((eq.cummax().clip(lower=0) - eq).max()), 2),
+        worst_day=round(min(day_net.values()), 2), best_day=round(max(day_net.values()), 2), days=len(day_net),
+        losing_days=sum(1 for v in day_net.values() if v < 0), largest_loss=round(float(s.min()), 2),
+        largest_win=round(float(s.max()), 2), loss_streak=best,
+        equity=[{"time": p.closed_at, "value": round(float(v), 2)} for p, v in zip(closed, eq)],
+        by_day=[{"day": d, "trades": len(v), "wins": sum(1 for x in v if x > 0), "losses": sum(1 for x in v if x < 0),
+                 "net": round(sum(v), 2)} for d, v in sorted(days.items(), reverse=True)],
+        by_exit=sorted(({"exit": k, "trades": len(v), "net": round(sum(v), 2)} for k, v in exits.items()),
+                       key=lambda x: -x["trades"]),
+        by_level=sorted(({"level": k, "name": LEVEL_NAMES.get(k, k), "trades": len(v),
+                          "win_rate": round(100 * sum(1 for a, _ in v if a > 0) / len(v), 1),
+                          "avg_r": round(sum(b for _, b in v) / len(v), 3), "net": round(sum(a for a, _ in v), 2)}
+                         for k, v in levels.items()), key=lambda x: -x["trades"]))
+    return out
+
+
+# ---- live paper trading (inside the collector) ------------------------------------------------------------
+class PaperTrader:
+    """Takes paper trades on the collector's alert cards and manages them on live option prices. Simulated
+    only: it reads prices (get_ltp, or the option chain), it never sends an order."""
+
+    def __init__(self, store, cfg: dict, groww=None, limiter=None, gate=None, now: datetime | None = None):
+        self.store, self.cfg, self.groww, self.limiter, self.gate = store, cfg, groww, limiter, gate
+        self.rules = rules_from(cfg)
+        self.lock = threading.RLock()
+        self.book: Day | None = None
+        self.edge: dict = {}
+        self._chain_at: dict[int, float] = {}
+        self._price_misses: dict[int, int] = {}
+        try:
+            self.edge = level_edge(priced_alerts(store, cfg))
+        except Exception as e:
+            log.warning("Paper trading: the alert test's track record could not be read (%s).", e)
+        self.restore(now or now_ist())
+
+    @property
+    def enabled(self) -> bool:
+        return self.rules.enabled
+
+    # -- state --
+    def restore(self, now: datetime) -> None:
+        """Load today's paper trades (after a restart) and close any left open from an earlier day."""
+        today = now.date().isoformat()
+        rows = self.store.paper_rows(statuses=("open",))
+        for r in rows.itertuples(index=False):
+            p = Position.from_json(r.data)
+            p.id = int(r.id)
+            if p.day < today or now.time() >= self.rules.exit_by:
+                px = p.last_price if p.last_price is not None else p.entry
+                p.close(p.last_time or now.isoformat(), px,
+                        f"closed at its last seen price ₹{px:,.2f}: the app wasn't running at {self.rules.exit_by:%H:%M}")
+                self.store.paper_update(p.id, p.to_row())
+                log.warning("PAPER: %s %s closed at its last seen price ₹%.2f (the app wasn't running at the exit time). "
+                            "Net %s.", p.action, p.option, px, rupee(p.net()))
+        self.book = Day(self.rules, today, self._load_day(today))
+
+    def _load_day(self, day: str) -> list[Position]:
+        rows = self.store.paper_rows(day=day, statuses=("open", "closed"))
+        out = []
+        for r in rows.itertuples(index=False):
+            p = Position.from_json(r.data)
+            p.id = int(r.id)
+            out.append(p)
+        return out
+
+    def _day(self, now: datetime) -> Day:
+        today = now.date().isoformat()
+        if self.book is None or self.book.day != today:
+            self.book = Day(self.rules, today, self._load_day(today))
+        return self.book
+
+    def _save(self, p: Position) -> None:
+        try:
+            if p.id is None:
+                p.id = self.store.paper_add(p.to_row())
+            else:
+                self.store.paper_update(p.id, p.to_row())
+        except Exception as e:
+            log.warning("Paper trading: could not save a paper trade (%s).", e)
+
+    # -- alerts --
+    def on_card(self, card: dict, exchange: str = "NSE", expiry: str | None = None,
+                now: datetime | None = None) -> Position | None:
+        """A new alert card: take it as a paper trade or record why not. Returns the new trade, if taken."""
+        if not self.enabled:
+            return None
+        now = now or now_ist()
+        with self.lock:
+            day = self._day(now)
+            lots, why, code = day.decide(card, now.time(), self.edge)
+            if not lots:
+                row = {"day": day.day, "time": now.isoformat(), "underlying": card.get("underlying"),
+                       "kind": card.get("kind"), "action": card.get("action"), "option": card.get("trading_symbol"),
+                       "status": "skipped", "reason": why, "pnl": None,
+                       "data": json.dumps({"code": code, "signal_time": str(card.get("time")),
+                                           **{k: card.get(k) for k in ("entry", "stop_loss", "target", "lot_size", "lots")}},
+                                          default=str)}
+                try:
+                    self.store.paper_add(row)
+                except Exception as e:
+                    log.warning("Paper trading: could not save a skipped alert (%s).", e)
+                log.info("PAPER SKIP: %s %s. %s", card.get("action"), card.get("trading_symbol"), why)
+                return None
+            p = day.open_position(card, lots, now.isoformat(), note=why, exchange=exchange, expiry=expiry)
+            p.last_price, p.last_time = p.entry, now.isoformat()
+            self._save(p)
+            log.info("PAPER TRADE (simulated, no order sent): bought %d lot(s) of %s at ₹%.2f, stop-loss ₹%.2f, target "
+                     "₹%.2f. %s", p.lots, p.option, p.entry, p.stop0, p.target, why)
+            return p
+
+    # -- prices --
+    def on_price(self, option: str, price: float, now: datetime | None = None) -> int:
+        """A live price for an option: move every open paper trade on it. Returns trades updated."""
+        now = now or now_ist()
+        n = 0
+        with self.lock:
+            for p in self._day(now).open():
+                if p.option == option and price and price > 0:
+                    was = (p.status, p.stop, len(p.legs))
+                    p.step(now.isoformat(), price, price, price, price, tick=True)
+                    self._save(p)
+                    n += 1
+                    if (p.status, p.stop, len(p.legs)) != was:
+                        self._announce(p, was)
+        return n
+
+    def _announce(self, p: Position, was: tuple) -> None:
+        if p.status == "closed":
+            log.info("PAPER EXIT: %s %s, %s at ₹%.2f. Net %s (%+.2fR).", p.action, p.option, p.reason,
+                     p.legs[-1]["price"], rupee(p.net()), p.r_mult())
+        elif len(p.legs) > was[2]:
+            log.info("PAPER: %s %s, %s; stop-loss now ₹%.2f.", p.action, p.option, p.legs[-1]["why"], p.stop)
+        elif p.stop > was[1]:
+            log.info("PAPER: %s %s stop-loss moved to ₹%.2f (%s).", p.action, p.option, p.stop, p.stop_moves[-1]["why"])
+
+    def _ltp(self, opens: list[Position]) -> dict[str, float]:
+        """Latest option prices: one get_ltp call (FNO segment) for all, the option chain for any it misses."""
+        import time as _t
+
+        out: dict[str, float] = {}
+        if self.groww is None:
+            return out
+        keys = {f"{p.exchange}_{p.option}": p.option for p in opens}
+        try:
+            if self.limiter:
+                self.limiter.acquire()
+            resp = self.groww.get_ltp(segment="FNO", exchange_trading_symbols=tuple(keys)) or {}
+            for k, opt in keys.items():
+                v = resp.get(k)
+                v = v.get("ltp") if isinstance(v, dict) else v
+                if v is not None and float(v) > 0:
+                    out[opt] = float(v)
+        except Exception as e:
+            log.debug("paper get_ltp: %s", e)
+        for p in opens:
+            if p.option in out or not p.expiry or (self.gate and not self.gate.ok("option chain")):
+                continue
+            if _t.time() - self._chain_at.get(id(p), 0) < 2 * self.rules.poll_seconds:
+                continue
+            self._chain_at[id(p)] = _t.time()
+            try:
+                from .optionchain import chain_to_frame
+
+                if self.limiter:
+                    self.limiter.acquire()
+                _spot, ch = chain_to_frame(self.groww.get_option_chain(exchange=p.exchange, underlying=p.underlying,
+                                                                       expiry_date=p.expiry))
+                row = ch[ch["trading_symbol"] == p.option]
+                if not row.empty and pd.notna(row["ltp"].iloc[0]) and float(row["ltp"].iloc[0]) > 0:
+                    out[p.option] = float(row["ltp"].iloc[0])
+            except Exception as e:
+                log.debug("paper option chain %s: %s", p.option, e)
+        return out
+
+    def poll_once(self, now: datetime | None = None) -> int:
+        """Price every open paper trade once; at the exit time, sell what is still open. Returns trades priced."""
+        now = now or now_ist()
+        with self.lock:
+            opens = self._day(now).open()
+        if not opens:
+            return 0
+        prices = self._ltp(opens)
+        n = 0
+        for p in opens:
+            px = prices.get(p.option)
+            if px:
+                n += self.on_price(p.option, px, now) and 1
+                self._price_misses.pop(id(p), None)
+            else:
+                k = self._price_misses[id(p)] = self._price_misses.get(id(p), 0) + 1
+                if k in (10, 100):
+                    log.warning("PAPER: no live price for %s for a while; its stop-loss and target are checked when "
+                                "prices come back.", p.option)
+        if now.time() >= self.rules.exit_by:
+            with self.lock:
+                for p in self._day(now).open():
+                    px = p.last_price if p.last_price is not None else p.entry
+                    was = (p.status, p.stop, len(p.legs))
+                    p.close(now.isoformat(), px, exit_label(self.rules.exit_by))
+                    self._save(p)
+                    self._announce(p, was)
+        return n
+
+    def loop(self, stop: threading.Event) -> None:
+        while not stop.is_set():
+            try:
+                now = now_ist()
+                if self.enabled and (is_market_open(self.cfg, now) or (self.book and self.book.open())):
+                    self.poll_once(now)
+            except Exception as e:
+                log.warning("Paper trading error: %s: %s", type(e).__name__, e)
+            stop.wait(self.rules.poll_seconds)
+
+
+# ---- the dashboard's view of the paper account ------------------------------------------------------------
+def account_view(store, cfg: dict, now: datetime | None = None, limit: int = 500) -> dict:
+    rules = rules_from(cfg)
+    now = now or now_ist()
+    rows = store.paper_rows()
+    taken, skipped = [], []
+    for r in rows.itertuples(index=False):
+        if r.status == "skipped":
+            d = {}
+            try:
+                d = json.loads(r.data or "{}")
+            except ValueError:
+                pass
+            skipped.append({"id": int(r.id), "day": r.day, "time": r.time, "underlying": r.underlying, "kind": r.kind,
+                            "level_name": LEVEL_NAMES.get(r.kind, r.kind), "action": r.action, "option": r.option,
+                            "reason": r.reason, **{k: d.get(k) for k in ("code", "entry", "stop_loss", "target", "lot_size")}})
+            continue
+        p = Position.from_json(r.data)
+        p.id = int(r.id)
+        taken.append(p)
+    today = now.date().isoformat()
+    days = sorted({p.day for p in taken} | {s["day"] for s in skipped})
+    shown = today if (today in days or is_market_open(cfg, now) or not days) else days[-1]
+    book = Day(rules, shown, [p for p in taken if p.day == shown])
+    open_ = book.open()
+    market = is_market_open(cfg, now)
+    for p in open_:
+        try:
+            age = (now - datetime.fromisoformat(p.last_time)).total_seconds() if p.last_time else 0
+        except (TypeError, ValueError):
+            age = 0
+        p.stale = ("price" if market and age > 60 else
+                   "unclosed" if not market and (p.day < today or now.time() >= rules.exit_by) else "")
+    s = stats(taken)
+    closed_today = [p for p in book.taken if p.status == "closed"]
+    return {
+        "enabled": rules.enabled, "rules": describe(rules), "settings": paper_settings(cfg),
+        "limits": {"risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss),
+                   "max_trades": rules.max_trades, "max_open": rules.max_open, "capital": rules.capital},
+        "day": {"day": shown, "is_today": shown == today, "realised": round(book.realised(), 2),
+                "open_pnl": round(sum(p.net() for p in open_) , 2), "worst_case": round(book.worst_case(), 2),
+                "room": round(book.room(), 2), "trades": len(book.taken), "stopped": book.stopped(),
+                "loss_streak": book.loss_streak(),
+                "open": [dict(p.view(), stale=getattr(p, "stale", "")) for p in open_],
+                "closed": [p.view() for p in sorted(closed_today, key=lambda p: str(p.closed_at), reverse=True)],
+                "skipped": [x for x in skipped if x["day"] == shown][::-1]},
+        "history": {**{k: v for k, v in s.items()},
+                    "skipped": len(skipped),
+                    "trades_list": [p.view() for p in sorted(taken, key=lambda p: str(p.opened_at), reverse=True)][:limit],
+                    "skipped_list": skipped[::-1][:limit],
+                    "skip_reasons": _skip_counts(skipped)},
+    }
+
+
+SKIP_LABELS = {"late": "After the last entry time", "level": "Level not in your paper levels",
+               "track": "Level lost money in the alert test", "no_stop": "No valid stop-loss",
+               "daily_limit": "Daily loss limit reached", "streak": "Losing trades in a row",
+               "max_trades": "Trades per day used up", "max_open": "A trade was already open",
+               "symbol": "Already traded that symbol", "costs": "Charges too big for the risk",
+               "lot_risk": "1 lot risks more than your limit", "room": "Not enough of the daily limit left",
+               "cash": "Not enough capital for 1 lot"}
+
+
+def _skip_counts(skipped: list[dict]) -> list[dict]:
+    c: dict[str, int] = {}
+    for s in skipped:
+        c[s.get("code") or "other"] = c.get(s.get("code") or "other", 0) + 1
+    return sorted(({"code": k, "label": SKIP_LABELS.get(k, k), "alerts": v} for k, v in c.items()), key=lambda x: -x["alerts"])
+
+
+# ---- the paper rules on past alerts -----------------------------------------------------------------------
+def _replay(alerts: pd.DataFrame, paths: dict, rules: Rules, walk_forward: bool = True) -> tuple[list, list]:
+    """Replay the alert test's priced alerts day by day under `rules`, one decision at a time in the order they
+    fired, with every open trade moved through its option candles up to that moment (so the limits see exactly
+    what they would have seen live). The track record filter uses only earlier days."""
+    taken, skipped = [], []
+    if alerts.empty:
+        return taken, skipped
+    a = alerts.assign(t_epoch=pd.to_datetime(alerts["time"], utc=True).astype("int64") // 10**9).sort_values("t_epoch")
+    days = sorted(a["date"].unique())
+    for d in days:
+        edge = level_edge(a[a["date"] < d]) if (walk_forward and rules.use_track_record) else None
+        day = Day(rules, d)
+        bars: dict[int, list] = {}
+        pos: dict[int, int] = {}
+
+        def advance(until: float) -> None:
+            for p in day.open():
+                b, i = bars[id(p)], pos[id(p)]
+                while i < len(b) and b[i][0] + 300 <= until and p.status == "open":
+                    t = datetime.fromtimestamp(b[i][0] + 300, IST).isoformat()
+                    p.step(t, *b[i][1:5])
+                    i += 1
+                pos[id(p)] = i
+
+        for r in a[a["date"] == d].itertuples(index=False):
+            at = int(r.t_epoch) + 300                              # the alert candle's close: when it fired
+            advance(at)
+            sig = {"underlying": r.underlying, "kind": r.level, "action": r.action, "trading_symbol": r.option,
+                   "entry": r.entry, "stop_loss": r.stop_loss, "lot_size": r.lot_size}
+            when = datetime.fromtimestamp(at, IST)
+            lots, why, code = day.decide(sig, when.time(), edge)
+            if not lots:
+                skipped.append({"day": d, "time": when.isoformat(), "underlying": r.underlying, "kind": r.level,
+                                "action": r.action, "option": r.option, "reason": why, "code": code,
+                                "alert_r": None if pd.isna(r.r_net) else round(float(r.r_net), 3)})
+                continue
+            p = day.open_position(sig, lots, when.isoformat(), note=why)
+            p.last_price, p.last_time = p.entry, when.isoformat()
+            bars[id(p)] = paths.get(int(r.id), [])
+            pos[id(p)] = 0
+        advance(float("inf"))
+        for p in day.open():
+            px = p.last_price if p.last_price is not None else p.entry
+            last = datetime.fromtimestamp(bars[id(p)][-1][0] + 300, IST).isoformat() if bars[id(p)] else p.opened_at
+            p.close(last, px, exit_label(rules.exit_by) if bars[id(p)] else "no later prices")
+        taken += day.taken
+    return taken, skipped
+
+
+def variants(rules: Rules) -> list[tuple[str, str, Rules]]:
+    plain = replace(rules, breakeven_at_r=0.0, book_half=False, trail_r=0.0)
+    every = replace(rules, limits=False, levels=ALL_LEVELS, use_track_record=False, breakeven_at_r=0.0,
+                    book_half=False, trail_r=0.0, target_r=2.0)
+    return [("rules", "Your paper rules", rules),
+            ("plain", "Same, without break-even and trailing (stop or 2R target only)", plain),
+            ("every", "Every alert, no limits (as in the alert test)", every)]
+
+
+_test_cache: dict = {}
+
+
+def paper_test(store, cfg: dict) -> dict:
+    """The paper rules replayed on the last alert test (real option prices). Cached per alert test and rules."""
+    meta_t = store.plan_table("alert_test_meta")
+    meta = json.loads(meta_t["json"].iloc[0]) if not meta_t.empty else None
+    if not meta:
+        return {"state": "no_alert_test", "rules": describe(rules_from(cfg))}
+    rules = rules_from(cfg)
+    key = (meta.get("ran_at"), rules, id(store))
+    if key in _test_cache:
+        return _test_cache[key]
+    alerts = priced_alerts(store, cfg)
+    pt = store.plan_table("alert_test_paths")
+    if pt.empty or "id" not in alerts:
+        out = {"state": "no_paths", "meta": meta, "rules": describe(rules), "priced": int(len(alerts))}
+        _test_cache.clear()
+        _test_cache[key] = out
+        return out
+    paths = {int(i): json.loads(p) for i, p in zip(pt["id"], pt["path"])}
+    alerts = alerts[alerts["id"].isin(list(paths))]
+    res = []
+    main = None
+    for code, name, r in variants(rules):
+        taken, skipped = _replay(alerts, paths, r)
+        s = stats(taken)
+        res.append({"code": code, "name": name, **{k: s[k] for k in (
+            "trades", "wins", "losses", "win_rate", "net", "avg", "avg_r", "profit_factor", "max_drawdown",
+            "worst_day", "best_day", "days", "losing_days", "largest_loss", "loss_streak")}, "skipped": len(skipped)})
+        if code == "rules":
+            main = {**s, "skipped": len(skipped), "skip_reasons": _skip_counts(skipped),
+                    "trades_list": [p.view() for p in sorted(taken, key=lambda p: str(p.opened_at), reverse=True)],
+                    "skipped_list": skipped[::-1][:1500],
+                    "days_limit_hit": len({x["day"] for x in skipped if x["code"] in ("daily_limit", "streak")})}
+    out = {"state": "done", "meta": meta, "rules": describe(rules), "alerts": int(len(alerts)),
+           "days": int(alerts["date"].nunique()), "main": main, "variants": res,
+           "risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss)}
+    _test_cache.clear()
+    _test_cache[key] = out
+    return out
+
+
+def main(argv=None) -> None:
+    import argparse
+
+    from .config import ROOT, load_config
+    from .storage import Store
+
+    ap = argparse.ArgumentParser(description="Paper rules on the last alert test (no Groww calls, no orders).")
+    ap.add_argument("--trades", type=int, default=0, help="also print the last N trades")
+    a = ap.parse_args(argv)
+    cfg = load_config()
+    store = Store(ROOT / cfg["storage"]["sqlite_path"])
+    out = paper_test(store, cfg)
+    print("\n".join("• " + x for x in out["rules"]))
+    if out["state"] != "done":
+        print("\nNo results:", {"no_alert_test": "run the alert test first (python -m algotrade.backtest_alerts).",
+                                 "no_paths": "run the alert test again: it now saves the option prices the paper test needs."}[out["state"]])
+        return
+    m = out["meta"]
+    print(f"\nAlerts {m['from']} to {m['to']}: {out['alerts']} priced with real option prices on {out['days']} days.")
+    for v in out["variants"]:
+        pf = f"{v['profit_factor']:.2f}" if v["profit_factor"] is not None else "–"
+        print(f"\n{v['name']}\n  trades {v['trades']} (skipped {v['skipped']}), wins {v['wins']}, losses {v['losses']}, "
+              f"win rate {v['win_rate']}%, net {rupee(v['net'])}, avg {v['avg_r']:+.2f}R, profit factor {pf}, "
+              f"worst day {rupee(v['worst_day'])}, largest loss {rupee(v['largest_loss'])}, max drawdown "
+              f"{rupee(-v['max_drawdown'])}, losing days {v['losing_days']} of {v['days']}")
+    mm = out["main"]
+    print("\nWhy alerts were skipped:", ", ".join(f"{x['label']} {x['alerts']}" for x in mm["skip_reasons"]) or "none")
+    for p in mm["trades_list"][:a.trades]:
+        print(f"  {p['opened_at'][:16]} {p['underlying']:<10} {p['action']} {p['option']:<28} {p['lots']} lot "
+              f"entry {p['entry']:.2f} stop {p['stop0']:.2f} -> {p['reason']:<22} {rupee(p['net']):>8} ({p['r']:+.2f}R)")
+
+
+if __name__ == "__main__":
+    main()

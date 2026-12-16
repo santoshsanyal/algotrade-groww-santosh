@@ -1311,10 +1311,10 @@ function whatIfHTML(T) {
   const rows = W.map((w, i) => `<tr${i === 0 ? ' style="background:#121b31"' : ""}><td style="white-space:normal"><b>${esc(w.name)}</b></td><td class="n">${fmt0(w.trades)}</td>
     <td class="n ${pnlCls(w.sum_r)}">${w.sum_r > 0 ? "+" : ""}${fmt(w.sum_r, 1)}R</td><td class="n ${pnlCls(w.r_first)}">${w.r_first > 0 ? "+" : ""}${fmt(w.r_first, 1)}R <span class="muted small">(${fmt0(w.n_first)})</span></td>
     <td class="n ${pnlCls(w.r_second)}">${w.r_second > 0 ? "+" : ""}${fmt(w.r_second, 1)}R <span class="muted small">(${fmt0(w.n_second)})</span></td><td class="n ${pnlCls(w.net)}">${rupee(w.net)}</td>
-    <td class="n ${pnlCls(w.largest_loss)}">${rupee(w.largest_loss)}</td><td class="n down">${rupee(-w.max_drawdown)}</td><td>${i === 0 ? "" : held(w) ? `<span class="chip g">both halves</span>` : w.trades ? `<span class="chip">not both</span>` : ""}</td></tr>`);
+    <td class="n ${pnlCls(w.largest_loss)}">${rupee(w.largest_loss)}</td><td class="n ${w.max_drawdown > 0 ? "down" : ""}">${rupee(-w.max_drawdown)}</td><td>${i === 0 ? "" : held(w) ? `<span class="chip g">both halves</span>` : w.trades ? `<span class="chip">not both</span>` : ""}</td></tr>`);
   return `<div class="panel" style="margin-top:12px"><div class="panel-title"><h3>What if you changed one rule?</h3><span class="muted small">same past alerts · R = multiples of the planned loss</span></div>
     <div class="table-wrap"><table><thead><tr><th></th><th>Trades</th><th>Total</th><th>First half</th><th>Second half</th><th>Net ₹</th><th>Biggest loss</th><th>Worst drawdown</th><th></th></tr></thead><tbody>${rows.join("")}</tbody></table></div>
-    <div class="small muted" style="margin-top:6px">The period is split at ${esc(T.split_day || "")}. A change that helps in only one half is probably luck. Any rule picked because it looks best here will look better here than it does live, so try it on paper for a few weeks first.
+    <div class="small muted" style="margin-top:6px">The period is split at ${esc(T.split_day || "")}. A change that helps in only one half is probably luck. A filter also changes which later alerts get taken (trades a day, one open at a time), so results can jump around between similar settings. Any rule picked because it looks best here will look better here than it does live, so try it on paper for a few weeks first.
       Costs over X% of the planned loss means: skip alerts whose stop-loss is so close that slippage and charges eat a big part of it.</div></div>`;
 }
 

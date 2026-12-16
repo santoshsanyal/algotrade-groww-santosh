@@ -134,6 +134,8 @@ def report(store, cfg: dict) -> dict:
     rep["alert_test"] = {"from": out["meta"].get("from"), "to": out["meta"].get("to"), "alerts": out["alerts"],
                          "days": out["days"]}
     rep["variants"] = out["variants"]
+    rep["warnings"], rep["lot_fit"], rep["what_ifs"], rep["split_day"] = (out["warnings"], out["lot_fit"], out["what_ifs"],
+                                                                           out["split_day"])
     taken, skipped = _replay(alerts, paths, rules)
     closed = [p for p in taken if p.status == "closed"]
     rep["your_rules"] = {k: v for k, v in stats(taken).items() if k not in ("equity", "by_day")}
@@ -175,6 +177,16 @@ def _print(rep: dict) -> None:
     for v in rep["variants"]:
         print(f"  {v['name']}: {v['trades']} trades, {v['wins']} won, {v['losses']} lost, net {rupee(v['net'])}, "
               f"avg {v['avg_r']:+.2f}R, worst day {rupee(v['worst_day'])}, largest loss {rupee(v['largest_loss'])}")
+    for w in rep["warnings"]:
+        print("⚠", w)
+    f = rep["lot_fit"]
+    print(f"1 lot fits {f['fit_both']} of {f['alerts']} alerts (risk {f['fit_risk']}, cash {f['fit_cash']}); typical lot "
+          f"{rupee(f['median_lot_cost'])}, loses {rupee(f['median_lot_loss'])} at the stop")
+    print(f"What if (halves split at {rep['split_day']}):")
+    for w in rep["what_ifs"]:
+        print(f"  {w['name']:<50} {w['trades']:>4} trades {w['sum_r']:+7.1f}R (1st {w['r_first']:+.1f}R/{w['n_first']}, "
+              f"2nd {w['r_second']:+.1f}R/{w['n_second']}) net {rupee(w['net'])}, largest loss {rupee(w['largest_loss'])}, "
+              f"drawdown {rupee(-w['max_drawdown'])}")
     y = rep["your_rules"]
     print(f"\nYour rules: by exit {y['by_exit']}\n  by level {y['by_level']}\n  skipped {y['skip_reasons']}")
     print(f"  Net without the single worst trade: {rupee(rep['without_worst_trade']['net'])}")
@@ -211,8 +223,21 @@ def main(argv=None) -> None:
 
     ap = argparse.ArgumentParser(description="Why the paper test made or lost money (read-only, no Groww calls).")
     ap.add_argument("--json", help="also save the numbers to this file")
+    ap.add_argument("--capital", type=float, help="pretend capital for this report only (settings are not changed)")
+    ap.add_argument("--risk", type=float, help="risk per trade, %% of capital, for this report only")
+    ap.add_argument("--daily", type=float, help="daily loss limit, %% of capital, for this report only")
+    ap.add_argument("--levels", help="paper levels for this report only, e.g. ORB,PDH,PDL,RANGE,MOVE")
     a = ap.parse_args(argv)
     cfg = load_config()
+    if a.capital:
+        cfg["capital"] = a.capital
+    risk = cfg.setdefault("risk", {})
+    if a.risk:
+        risk["risk_per_trade_pct"] = a.risk
+    if a.daily:
+        risk["daily_max_loss_pct"] = a.daily
+    if a.levels:
+        cfg.setdefault("paper", {})["levels"] = [x.strip().upper() for x in a.levels.split(",") if x.strip()]
     rep = report(Store(ROOT / cfg["storage"]["sqlite_path"]), cfg)
     _print(rep)
     if a.json:

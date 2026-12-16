@@ -47,7 +47,7 @@ ALL_LEVELS = tuple(LEVEL_NAMES)
 DEFAULTS = {"enabled": True, "levels": ["ORB", "PDH", "PDL", "RANGE"], "use_track_record": True,
             "min_track_alerts": 20, "last_entry": "14:30", "one_per_symbol": True, "stop_after_losses": 2,
             "max_cost_r": 0.5, "breakeven_at_r": 1.0, "book_half": True, "trail_r": 1.0, "target_r": 2.0,
-            "poll_seconds": 3}
+            "max_lots": 10, "gap_allowance_r": 0.25, "poll_seconds": 3}
 TICK = 0.05                     # option price step on NSE
 
 
@@ -76,6 +76,8 @@ class Rules:
     exit_by: time = time(15, 10)
     one_per_symbol: bool = True
     max_cost_r: float = 0.5                # skip when charges + slippage eat more than this share of 1R
+    max_lots: int = 10                     # lots a trade at most (0 = no cap): big sizes don't fill at the alert price
+    gap_allowance_r: float = 0.25          # size for a stop that fills this many R lower (the price jumps past it)
     breakeven_at_r: float = 1.0            # 0 = off (then no half booking and no trailing either)
     book_half: bool = True
     trail_r: float = 1.0                   # 0 = off
@@ -106,11 +108,32 @@ def rules_from(cfg: dict) -> Rules:
         last_entry=parse_hhmm(str(p["last_entry"])),
         exit_by=parse_hhmm((cfg.get("session") or {}).get("square_off_by", "15:10")),
         one_per_symbol=bool(p["one_per_symbol"]), max_cost_r=float(p["max_cost_r"]),
+        max_lots=max(0, int(p["max_lots"])), gap_allowance_r=max(0.0, float(p["gap_allowance_r"])),
         breakeven_at_r=max(0.0, float(p["breakeven_at_r"])), book_half=bool(p["book_half"]),
         trail_r=max(0.0, float(p["trail_r"])), target_r=max(0.5, float(p["target_r"])),
         slippage=float(p.get("slippage_pct", at.get("slippage_pct", 0.5))) / 100,
         brokerage=float(p.get("brokerage_per_order", at.get("brokerage_per_order", 20))),
         enabled=bool(p["enabled"]), poll_seconds=max(1.0, float(p["poll_seconds"])))
+
+
+def warnings(r: Rules) -> list[str]:
+    """Settings that make the paper rules unworkable or reckless, in plain words (empty list: fine)."""
+    out = []
+    cap = r.capital or 0
+    if r.daily_max_loss < r.risk_per_trade:
+        out.append(f"Your daily loss limit ({rupee(r.daily_max_loss)}) is smaller than your risk per trade "
+                   f"({rupee(r.risk_per_trade)}), so every trade is cut down to {rupee(r.daily_max_loss)} or skipped. "
+                   "Set the daily limit to 2–3 times the risk per trade (Settings).")
+    pct = 100 * r.risk_per_trade / cap if cap else 0
+    if pct > 2.0 + 1e-9:
+        five = 100 * (1 - (1 - pct / 100) ** 5)
+        out.append(f"You risk {pct:g}% of your capital on each trade: 5 losing trades in a row (it happens often) would "
+                   f"lose about {five:.0f}% of it. Most traders risk 1–2% a trade.")
+    dpct = 100 * r.daily_max_loss / cap if cap else 0
+    if dpct > 6.0 + 1e-9:
+        out.append(f"Your daily loss limit is {dpct:g}% of your capital: three bad days would lose about "
+                   f"{100 * (1 - (1 - dpct / 100) ** 3):.0f}%. A daily limit of 2–5% is common.")
+    return out
 
 
 def describe(r: Rules) -> list[str]:
@@ -120,7 +143,10 @@ def describe(r: Rules) -> list[str]:
            (f"Skips a level whose past alerts lost money after costs in the alert test (judged once it has "
             f"{r.min_track_alerts}+ past alerts)." if r.use_track_record else "Doesn't look at the alert test's track record."),
            f"Every trade has a stop-loss. It is sized so the stop-loss costs at most {rupee(r.risk_per_trade)} with "
-           f"slippage and charges; if 1 lot would cost more, the alert is skipped.",
+           f"slippage and charges" + (f", even if the price jumps {r.gap_allowance_r:g}R past the stop before it sells"
+                                      if r.gap_allowance_r > 0 else "")
+           + f"; if 1 lot would cost more, the alert is skipped." + (f" At most {r.max_lots} lot{'s' if r.max_lots != 1 else ''} a trade."
+                                                                    if r.max_lots else ""),
            f"Daily loss limit {rupee(r.daily_max_loss)}: a new trade must fit in what is left, counting open trades at "
            f"their stop-loss. Once it is used up, no more trades that day.",
            f"At most {r.max_trades} trade{'s' if r.max_trades != 1 else ''} a day and {r.max_open} open at a time"
@@ -304,13 +330,29 @@ class Position:
         names = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in d.items() if k in names})
 
+    def money(self) -> dict:
+        """Where the rupees went: premium paid, sales, slippage, charges, before and after costs."""
+        q = self.qty
+        mark = self.last_price if self.last_price is not None else self.entry
+        sold_q = sum(lg["qty"] for lg in self.legs)
+        sold_px = sum(lg["qty"] * lg["price"] for lg in self.legs)
+        value = sold_px + self.qty_open * mark                     # at market prices, before slippage
+        buy, sold = self.fill * q, value * (1 - self.slippage)
+        orders = 1 + len(self.legs) + (1 if self.qty_open else 0)
+        return {"premium": round(buy, 2), "premium_at_alert_price": round(self.entry * q, 2),
+                "exit_avg": round(sold_px / sold_q, 2) if sold_q else None, "sold_qty": int(sold_q),
+                "gross": round(value - self.entry * q, 2),
+                "slippage": round(self.entry * q * self.slippage + value * self.slippage, 2),
+                "charges": round(charges(buy, sold, orders, self.brokerage), 2), "orders": orders}
+
     def view(self) -> dict:
         """What the dashboard shows for a trade."""
         d = asdict(self)
         d.update(qty=self.qty, fill=round(self.fill, 2), r_unit=round(self.r_unit, 2), be_price=round(self.be_price, 2),
                  risk_rupees=round(self.risk_rupees, 2), net=round(self.net(), 2), r=round(self.r_mult(), 2),
                  worst_case=round(self.worst_case(), 2), stop_kind=self.stop_kind(),
-                 level_name=LEVEL_NAMES.get(self.kind, self.kind))
+                 level_name=LEVEL_NAMES.get(self.kind, self.kind),
+                 stop_pct=round(100 * self.r_unit / self.entry, 1) if self.entry else None, **self.money())
         return d
 
 
@@ -349,8 +391,14 @@ class Day:
     def cash_in_use(self) -> float:
         return sum(p.fill * p.qty_open for p in self.open())
 
+    def at_risk(self) -> float:
+        """Today's result if every open trade sold at its stop minus the gap allowance (never better than the
+        closed trades alone): what the daily limit counts."""
+        g = self.rules.gap_allowance_r
+        return self.realised() + sum(min(0.0, p.net(mark=max(0.0, p.stop - g * p.r_unit))) for p in self.open())
+
     def room(self) -> float:
-        return max(0.0, self.rules.daily_max_loss + min(0.0, self.worst_case()))
+        return max(0.0, self.rules.daily_max_loss + min(0.0, self.at_risk()))
 
     def stopped(self) -> str | None:
         """Why no more trades will be taken today (the kill switch), or None."""
@@ -373,7 +421,8 @@ class Day:
         entry, stop, lot = float(sig.get("entry") or 0), float(sig.get("stop_loss") or 0), int(sig.get("lot_size") or 0)
         if not (entry > 0 and 0 < stop < entry and lot > 0):
             return 0, "No valid stop-loss on this alert.", "no_stop"
-        one = loss_at_stop(entry, stop, lot, r.slippage, r.brokerage)
+        worst = max(0.0, stop - r.gap_allowance_r * (entry - stop))      # where a jumped stop-loss might sell
+        one = loss_at_stop(entry, worst, lot, r.slippage, r.brokerage)
         if not r.limits:      # "every alert": sized like the alert cards and the alert test (1 lot at least)
             return max(1, int(r.risk_per_trade // ((entry - stop) * lot))), "Every alert.", "taken"
         if at > r.last_entry:
@@ -398,22 +447,27 @@ class Day:
         if cost_1r > r.max_cost_r * (entry - stop) * lot:
             return 0, (f"Charges and slippage (about {rupee(cost_1r)} a lot) would eat more than {r.max_cost_r:.0%} of the "
                        f"planned {rupee((entry - stop) * lot)} risk."), "costs"
+        jump = f" if the price jumps {r.gap_allowance_r:g}R past it" if r.gap_allowance_r > 0 else ""
         if one > r.risk_per_trade:
-            return 0, (f"1 lot would lose about {rupee(one)} at the stop-loss (with charges), more than your "
+            return 0, (f"1 lot could lose about {rupee(one)} at the stop-loss{jump} (with charges), more than your "
                        f"{rupee(r.risk_per_trade)} risk per trade."), "lot_risk"
         room = self.room()
         if one > room:
             return 0, (f"1 lot could lose {rupee(one)}, more than the {rupee(room)} left of today's {rupee(r.daily_max_loss)} "
-                       "loss limit (open trades counted at their stop-loss)."), "room"
+                       "loss limit (open trades counted at their stop-loss" + (", with the gap allowance" if r.gap_allowance_r > 0 else "")
+                       + ")."), "room"
         cash, cost = r.capital - self.cash_in_use(), entry * (1 + r.slippage) * lot
         if cost > cash:
             return 0, f"1 lot costs {rupee(cost)}, more than the {rupee(cash)} of your capital not already in a trade.", "cash"
-        cap, lots = min(r.risk_per_trade, room), 1
-        while lots < 500 and loss_at_stop(entry, stop, (lots + 1) * lot, r.slippage, r.brokerage) <= cap \
+        cap, lots, most = min(r.risk_per_trade, room), 1, r.max_lots or 500
+        while lots < most and loss_at_stop(entry, worst, (lots + 1) * lot, r.slippage, r.brokerage) <= cap \
                 and (lots + 1) * cost <= cash:
             lots += 1
         loss = loss_at_stop(entry, stop, lots * lot, r.slippage, r.brokerage)
-        return lots, f"{lots} lot{'s' if lots > 1 else ''}: loses about {rupee(loss)} if the stop-loss is hit.", "taken"
+        worse = loss_at_stop(entry, worst, lots * lot, r.slippage, r.brokerage)
+        return lots, (f"{lots} lot{'s' if lots > 1 else ''}: loses about {rupee(loss)} if the stop-loss is hit"
+                      + (f", {rupee(worse)}{jump}" if r.gap_allowance_r > 0 else "")
+                      + (f" (the {r.max_lots}-lot cap)" if r.max_lots and lots == r.max_lots else "") + "."), "taken"
 
     def open_position(self, sig: dict, lots: int, opened_at: str, note: str = "", exchange: str = "NSE",
                       expiry: str | None = None) -> Position:
@@ -732,7 +786,7 @@ def account_view(store, cfg: dict, now: datetime | None = None, limit: int = 500
     s = stats(taken)
     closed_today = [p for p in book.taken if p.status == "closed"]
     return {
-        "enabled": rules.enabled, "rules": describe(rules), "settings": paper_settings(cfg),
+        "enabled": rules.enabled, "rules": describe(rules), "warnings": warnings(rules), "settings": paper_settings(cfg),
         "limits": {"risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss),
                    "max_trades": rules.max_trades, "max_open": rules.max_open, "capital": rules.capital},
         "day": {"day": shown, "is_today": shown == today, "realised": round(book.realised(), 2),
@@ -803,7 +857,8 @@ def _replay(alerts: pd.DataFrame, paths: dict, rules: Rules, walk_forward: bool 
                                 "action": r.action, "option": r.option, "reason": why, "code": code,
                                 "alert_r": None if pd.isna(r.r_net) else round(float(r.r_net), 3)})
                 continue
-            p = day.open_position(sig, lots, when.isoformat(), note=why)
+            p = day.open_position(sig, lots, when.isoformat(), note=why,
+                                  expiry=None if pd.isna(getattr(r, "expiry", None)) else str(r.expiry))
             p.last_price, p.last_time = p.entry, when.isoformat()
             bars[id(p)] = paths.get(int(r.id), [])
             pos[id(p)] = 0
@@ -825,6 +880,53 @@ def variants(rules: Rules) -> list[tuple[str, str, Rules]]:
             ("every", "Every alert, no limits (as in the alert test)", every)]
 
 
+def what_ifs(rules: Rules) -> list[tuple[str, str, Rules]]:
+    """Your rules, then one change at a time, then the changes together (only changes that differ from now)."""
+    changes = []
+    if "MOVE" not in rules.levels:
+        changes.append(("move", "Also take fast-move alerts", lambda r: replace(r, levels=tuple(r.levels) + ("MOVE",))))
+    if rules.max_cost_r > 0.2 + 1e-9:
+        changes.append(("cost20", "Skip when costs are over 20% of the planned loss", lambda r: replace(r, max_cost_r=0.2)))
+    if rules.max_cost_r > 0.1 + 1e-9:
+        changes.append(("cost10", "Skip when costs are over 10% of the planned loss", lambda r: replace(r, max_cost_r=0.1)))
+    if rules.last_entry > time(13, 0):
+        changes.append(("before1", "No new trades after 1:00 PM", lambda r: replace(r, last_entry=time(13, 0))))
+    out = [("now", "Your rules as they are", rules)] + [(c, n, f(rules)) for c, n, f in changes]
+    together = [(c, f) for c, _, f in changes if not (c == "cost20" and any(x[0] == "cost10" for x in changes))]
+    if len(together) >= 2:
+        r = rules
+        for _, f in together:
+            r = f(r)
+        out.append(("all", "All of these together", r))
+    return out
+
+
+def _r_summary(taken: list, split: str | None) -> dict:
+    """R totals overall and in each half of the period (a change that helps in only one half is likely luck)."""
+    closed = [p for p in taken if p.status == "closed"]
+    first = sum(p.r_mult() for p in closed if split and p.day < split)
+    second = sum(p.r_mult() for p in closed if not split or p.day >= split)
+    return {"sum_r": round(first + second, 2), "r_first": round(first, 2), "r_second": round(second, 2),
+            "n_first": sum(1 for p in closed if split and p.day < split),
+            "n_second": sum(1 for p in closed if not split or p.day >= split)}
+
+
+def lot_fit(alerts: pd.DataFrame, rules: Rules) -> dict:
+    """How many past alerts 1 lot would fit: its stop-loss loss within the risk per trade, its cost within capital."""
+    if alerts.empty:
+        return {"alerts": 0}
+    cost, loss = [], []
+    for r in alerts.itertuples(index=False):
+        lot, e, st = int(r.lot_size), float(r.entry), float(r.stop_loss)
+        cost.append(e * (1 + rules.slippage) * lot)
+        loss.append(loss_at_stop(e, max(0.0, st - rules.gap_allowance_r * (e - st)), lot, rules.slippage, rules.brokerage))
+    c, lo = pd.Series(cost), pd.Series(loss)
+    ok_risk, ok_cash = lo <= rules.risk_per_trade, c <= rules.capital
+    return {"alerts": len(c), "fit_risk": int(ok_risk.sum()), "fit_cash": int(ok_cash.sum()),
+            "fit_both": int((ok_risk & ok_cash).sum()), "median_lot_cost": round(float(c.median())),
+            "median_lot_loss": round(float(lo.median()))}
+
+
 _test_cache: dict = {}
 
 
@@ -833,7 +935,7 @@ def paper_test(store, cfg: dict) -> dict:
     meta_t = store.plan_table("alert_test_meta")
     meta = json.loads(meta_t["json"].iloc[0]) if not meta_t.empty else None
     if not meta:
-        return {"state": "no_alert_test", "rules": describe(rules_from(cfg))}
+        return {"state": "no_alert_test", "rules": describe(rules_from(cfg)), "warnings": warnings(rules_from(cfg))}
     rules = rules_from(cfg)
     key = (meta.get("ran_at"), rules, id(store))
     if key in _test_cache:
@@ -841,7 +943,8 @@ def paper_test(store, cfg: dict) -> dict:
     alerts = priced_alerts(store, cfg)
     pt = store.plan_table("alert_test_paths")
     if pt.empty or "id" not in alerts:
-        out = {"state": "no_paths", "meta": meta, "rules": describe(rules), "priced": int(len(alerts))}
+        out = {"state": "no_paths", "meta": meta, "rules": describe(rules), "warnings": warnings(rules),
+               "priced": int(len(alerts))}
         _test_cache.clear()
         _test_cache[key] = out
         return out
@@ -859,10 +962,24 @@ def paper_test(store, cfg: dict) -> dict:
             main = {**s, "skipped": len(skipped), "skip_reasons": _skip_counts(skipped),
                     "trades_list": [p.view() for p in sorted(taken, key=lambda p: str(p.opened_at), reverse=True)],
                     "skipped_list": skipped[::-1][:1500],
-                    "days_limit_hit": len({x["day"] for x in skipped if x["code"] in ("daily_limit", "streak")})}
-    out = {"state": "done", "meta": meta, "rules": describe(rules), "alerts": int(len(alerts)),
-           "days": int(alerts["date"].nunique()), "main": main, "variants": res,
-           "risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss)}
+                    "days_limit_hit": len({x["day"] for x in skipped if x["code"] in ("daily_limit", "streak")}),
+                    "gap_exits": sum(1 for p in taken if p.status == "closed" and "(gap)" in p.reason),
+                    "over_limit": [p.view() for p in sorted(taken, key=lambda p: p.net())
+                                   if p.status == "closed" and p.net() < -r.risk_per_trade - 0.5]}
+    days = sorted(alerts["date"].unique())
+    split = days[len(days) // 2] if len(days) >= 2 else None
+    tried = []
+    for code, name, r in what_ifs(rules):
+        taken, skipped = _replay(alerts, paths, r)
+        s = stats(taken)
+        tried.append({"code": code, "name": name, **{k: s[k] for k in (
+            "trades", "wins", "losses", "net", "avg_r", "worst_day", "largest_loss", "max_drawdown")},
+            **_r_summary(taken, split)})
+    out = {"state": "done", "meta": meta, "rules": describe(rules), "warnings": warnings(rules),
+           "alerts": int(len(alerts)), "days": int(alerts["date"].nunique()), "main": main, "variants": res,
+           "what_ifs": tried, "split_day": split, "lot_fit": lot_fit(alerts, rules),
+           "risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss),
+           "capital": rules.capital}
     _test_cache.clear()
     _test_cache[key] = out
     return out
@@ -881,6 +998,8 @@ def main(argv=None) -> None:
     store = Store(ROOT / cfg["storage"]["sqlite_path"])
     out = paper_test(store, cfg)
     print("\n".join("• " + x for x in out["rules"]))
+    for w in out.get("warnings") or []:
+        print("⚠", w)
     if out["state"] != "done":
         print("\nNo results:", {"no_alert_test": "run the alert test first (python -m algotrade.backtest_alerts).",
                                  "no_paths": "run the alert test again: it now saves the option prices the paper test needs."}[out["state"]])
@@ -893,6 +1012,14 @@ def main(argv=None) -> None:
               f"win rate {v['win_rate']}%, net {rupee(v['net'])}, avg {v['avg_r']:+.2f}R, profit factor {pf}, "
               f"worst day {rupee(v['worst_day'])}, largest loss {rupee(v['largest_loss'])}, max drawdown "
               f"{rupee(-v['max_drawdown'])}, losing days {v['losing_days']} of {v['days']}")
+    f = out["lot_fit"]
+    print(f"\n1 lot fits {f['fit_both']} of {f['alerts']} alerts (risk within {rupee(out['risk_per_trade'])}: {f['fit_risk']}, "
+          f"cost within capital: {f['fit_cash']}). A typical lot costs {rupee(f['median_lot_cost'])} and loses "
+          f"{rupee(f['median_lot_loss'])} at its stop-loss.")
+    print(f"\nWhat if (R = planned losses; halves split at {out['split_day']}):")
+    for w in out["what_ifs"]:
+        print(f"  {w['name']:<52} {w['trades']:>4} trades  {w['sum_r']:+7.1f}R  (first half {w['r_first']:+.1f}R, "
+              f"second half {w['r_second']:+.1f}R)  net {rupee(w['net'])}, largest loss {rupee(w['largest_loss'])}")
     mm = out["main"]
     print("\nWhy alerts were skipped:", ", ".join(f"{x['label']} {x['alerts']}" for x in mm["skip_reasons"]) or "none")
     for p in mm["trades_list"][:a.trades]:

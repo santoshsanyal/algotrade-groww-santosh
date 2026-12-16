@@ -87,7 +87,7 @@ def paper_demo(store, cfg, now, g) -> None:
     pt.edge = {}            # the fake market's alert test loses on every level, which would skip every demo alert
     lots = {"NIFTY": 65, "BANKNIFTY": 30, "SBIN": 750, "RELIANCE": 500, "TCS": 175}
 
-    def card(sym, up, kind, at, move_pct=0.0009):
+    def card(sym, up, kind, at, move_pct=0.0007):
         spot, ch = chain_to_frame(g.get_option_chain("NSE", sym, g.expiry.isoformat()))
         lvl = spot * (0.9995 if up else 1.0005)
         b = Breakout(at, sym, "UP" if up else "DOWN", kind, lvl, spot, spot * 0.002,

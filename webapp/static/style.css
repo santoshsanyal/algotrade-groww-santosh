@@ -223,3 +223,17 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 @media (max-width: 1000px) { .grid2 { grid-template-columns: 1fr; } }
 .panel.warn { border-color: rgba(245, 165, 36, .45); background: rgba(245, 165, 36, .06); }
 #view-track select { margin-left: 4px; }
+/* paper trades: every detail of a trade */
+.btn.tiny { padding: 2px 8px; font-size: 11.5px; border-radius: 7px; }
+.link { cursor: pointer; text-decoration: underline dotted; text-underline-offset: 3px; }
+.pt-row { cursor: pointer; }
+.pt-row:hover td { background: #131d35; }
+.pt-open > td { background: #0f172c; padding: 0 !important; }
+.pt-detail { padding: 12px 14px; border-left: 3px solid var(--blue); white-space: normal; }
+.ptkvs { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 8px; margin-bottom: 10px; }
+.ptkv { background: var(--panel2); border-radius: 9px; padding: 7px 10px; }
+.ptkv .k { color: var(--muted); font-size: 11px; margin-bottom: 2px; }
+.ptkv .v { font-size: 13.5px; }
+table.mini { width: auto; margin: 4px 0 8px; font-size: 12.5px; }
+table.mini th, table.mini td { padding: 4px 10px; }
+.pt-detail .money { display: flex; flex-wrap: wrap; gap: 6px 16px; align-items: baseline; margin: 8px 0 4px; }

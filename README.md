@@ -149,6 +149,7 @@ API doesn't support MCX trading).
 | `algotrade/health.py` | Health check of every Groww feature the tool uses |
 | `algotrade/auth.py`, `instruments.py`, `optionchain.py`, `candles.py`, `indicators.py` | Groww login, universe, data helpers |
 | `tests/mockgroww.py` | A realistic fake Groww used by the tests and the demo |
+| `algo-strategies/` | Separate research package: 23 classic indicator strategies with a backtester and `algo-bt` CLI (US stocks via Twelve Data / Yahoo; no orders). See its [README](algo-strategies/README.md) |
 
 ## Safety
 - Secrets live only in `.env` (gitignored). The token cache `.token_cache.json` is gitignored too.

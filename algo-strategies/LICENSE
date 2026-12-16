@@ -1,11 +1,12 @@
 MIT License
 
 Copyright (c) 2026 algo_strategies contributors
+Copyright (c) Nikhil Adithyan (original strategy scripts)
 
-The trading rules re-implemented here come from the original repository of 23 standalone strategy scripts
-(Awesome_Oscillator.py ... Williams%R_MACD.py) by ORIGINAL_AUTHOR (name to be confirmed), whose work this package
-credits and builds on. This package is a re-implementation: shared modules, vectorized indicators, fixes listed in
-README.md, tests and a backtester.
+The trading rules and indicator definitions re-implemented here come from Nikhil Adithyan's 23 standalone strategy
+scripts in https://github.com/Nikhil-Adithyan/Algorithmic-Trading-with-Python (Awesome_Oscillator.py ...
+Williams%R_MACD.py), published under the MIT License. This package is a re-implementation that credits and builds on
+that work: shared modules, vectorized indicators, the fixes listed in README.md, tests and a backtester.
 
 Permission is hereby granted, free of charge, to any person obtaining a copy of this software and associated
 documentation files (the "Software"), to deal in the Software without restriction, including without limitation the

@@ -6,10 +6,12 @@ from the next bar.
 
 from __future__ import annotations
 
+from typing import Union
+
 import numpy as np
 import pandas as pd
 
-Level = pd.Series | float | int
+Level = Union[pd.Series, float, int]  # Union, not |: the console still runs Python 3.9
 
 
 def _prev(x: Level) -> Level:

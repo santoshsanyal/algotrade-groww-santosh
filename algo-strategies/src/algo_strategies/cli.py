@@ -36,6 +36,8 @@ def _data_args(p: argparse.ArgumentParser) -> None:
     p.add_argument("--commission-bps", type=float, default=0.0)
     p.add_argument("--slippage-bps", type=float, default=0.0)
     p.add_argument("--allow-short", action="store_true", help="go short on sell signals instead of flat")
+    p.add_argument("--execution", default="close", choices=("close", "next_open"),
+                   help="fill at the signal day's close (default, as the originals) or at the next day's open")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -75,7 +77,7 @@ def _load(args: argparse.Namespace, symbol: str, warmup_days: int) -> pd.DataFra
 
 def _config(args: argparse.Namespace) -> BacktestConfig:
     return BacktestConfig(commission_bps=args.commission_bps, slippage_bps=args.slippage_bps,
-                          allow_short=args.allow_short, legacy=args.legacy)
+                          allow_short=args.allow_short, legacy=args.legacy, execution=args.execution)
 
 
 def _cmd_list() -> int:

@@ -14,7 +14,7 @@ import re
 import time
 from collections.abc import Mapping
 from pathlib import Path
-from typing import Any
+from typing import Any, Union
 
 import pandas as pd
 import requests
@@ -27,7 +27,7 @@ ALPHA_VANTAGE_KEY_ENV = "ALPHA_VANTAGE_API_KEY"
 CACHE_ENV = "ALGO_STRATEGIES_CACHE"
 SOURCES = ("auto", "twelvedata", "alphavantage", "yfinance", "csv")
 
-DateLike = str | pd.Timestamp | None
+DateLike = Union[str, pd.Timestamp, None]  # Union, not |: the console still runs Python 3.9
 
 
 class DataError(RuntimeError):

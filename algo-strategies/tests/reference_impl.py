@@ -73,11 +73,11 @@ def rsi(c: list[float], n: int) -> list[float]:
     gain = [NAN if isnan(x) else max(x, 0.0) for x in d]
     loss = [NAN if isnan(x) else max(-x, 0.0) for x in d]
     g, lo = ewm(gain, 1 / n, min_periods=n), ewm(loss, 1 / n, min_periods=n)
-    return [NAN if isnan(a) else 100 - 100 / (1 + a / b) for a, b in zip(g, lo, strict=True)]
+    return [NAN if isnan(a) else 100 - 100 / (1 + a / b) for a, b in zip(g, lo)]
 
 
 def macd(c: list[float], fast: int = 12, slow: int = 26, signal: int = 9) -> tuple[list[float], list[float]]:
-    line = [a - b for a, b in zip(ema(c, fast), ema(c, slow), strict=True)]
+    line = [a - b for a, b in zip(ema(c, fast), ema(c, slow))]
     return line, ema(line, signal)
 
 
@@ -85,7 +85,7 @@ def tsi(c: list[float], long: int, short: int, signal: int) -> tuple[list[float]
     d = diff(c)
     num = ema(ema(d, long), short)
     den = ema(ema([NAN if isnan(x) else abs(x) for x in d], long), short)
-    t = [NAN if isnan(a) else 100 * a / b for a, b in zip(num, den, strict=True)]
+    t = [NAN if isnan(a) else 100 * a / b for a, b in zip(num, den)]
     return t, ema(t, signal)
 
 
@@ -96,7 +96,7 @@ def kst(c: list[float]) -> tuple[list[float], list[float]]:
 
 
 def cci(h: list[float], low: list[float], c: list[float], n: int) -> list[float]:
-    tp = [(a + b + x) / 3 for a, b, x in zip(h, low, c, strict=True)]
+    tp = [(a + b + x) / 3 for a, b, x in zip(h, low, c)]
     out = []
     for i in range(len(tp)):
         if i < n - 1:
@@ -111,8 +111,8 @@ def cci(h: list[float], low: list[float], c: list[float], n: int) -> list[float]
 
 def rvi(o: list[float], h: list[float], low: list[float], c: list[float], n: int,
         legacy: bool = False) -> tuple[list[float], list[float]]:
-    co = [a - b for a, b in zip(c, o, strict=True)]
-    hl = [a - b for a, b in zip(h, low, strict=True)]
+    co = [a - b for a, b in zip(c, o)]
+    hl = [a - b for a, b in zip(h, low)]
     lags = (0, 2, 3, 4) if legacy else (0, 1, 2, 3)
 
     def sw(x: list[float], i: int) -> float:
@@ -123,10 +123,10 @@ def rvi(o: list[float], h: list[float], low: list[float], c: list[float], n: int
     num = [sw(co, i) for i in range(len(c))]
     den = [sw(hl, i) for i in range(len(c))]
     if legacy:
-        ratio = [NAN if isnan(a) else a / b for a, b in zip(rolling_sum(num, 4), rolling_sum(den, 4), strict=True)]
+        ratio = [NAN if isnan(a) else a / b for a, b in zip(rolling_sum(num, 4), rolling_sum(den, 4))]
         r = sma(ratio, n)
     else:
-        r = [NAN if isnan(a) else a / b for a, b in zip(rolling_sum(num, n), rolling_sum(den, n), strict=True)]
+        r = [NAN if isnan(a) else a / b for a, b in zip(rolling_sum(num, n), rolling_sum(den, n))]
     sig = [NAN if i < 3 or any(isnan(r[j]) for j in range(i - 3, i + 1))
            else (r[i] + 2 * r[i - 1] + 2 * r[i - 2] + r[i - 3]) / 6 for i in range(len(r))]
     return r, sig
@@ -141,9 +141,9 @@ def adx_wilder(h: list[float], low: list[float], c: list[float],
         pdm.append(up if up > down and up > 0 else 0.0)
         mdm.append(down if down > up and down > 0 else 0.0)
     atr = ewm(tr, 1 / n, min_periods=n)
-    p = [NAN if isnan(a) or isnan(t) else 100 * a / t for a, t in zip(ewm(pdm, 1 / n, min_periods=n), atr, strict=True)]
-    m = [NAN if isnan(a) or isnan(t) else 100 * a / t for a, t in zip(ewm(mdm, 1 / n, min_periods=n), atr, strict=True)]
-    dx = [NAN if isnan(a) else 100 * abs(a - b) / (a + b) for a, b in zip(p, m, strict=True)]
+    p = [NAN if isnan(a) or isnan(t) else 100 * a / t for a, t in zip(ewm(pdm, 1 / n, min_periods=n), atr)]
+    m = [NAN if isnan(a) or isnan(t) else 100 * a / t for a, t in zip(ewm(mdm, 1 / n, min_periods=n), atr)]
+    dx = [NAN if isnan(a) else 100 * abs(a - b) / (a + b) for a, b in zip(p, m)]
     return p, m, ewm(dx, 1 / n, min_periods=n)
 
 
@@ -153,9 +153,9 @@ def supertrend_original(h: list[float], low: list[float], c: list[float], n: int
     SuperTrend value with the previous final bands (``==``)."""
     tr = true_range(h, low, c)
     atr = ewm(tr, 1 / (1 + n), adjust=True)  # TR.ewm(10).mean() is com=10, adjust=True
-    hl = [(a + b) / 2 for a, b in zip(h, low, strict=True)]
-    ub = [x + mult * a for x, a in zip(hl, atr, strict=True)]
-    lb = [x - mult * a for x, a in zip(hl, atr, strict=True)]
+    hl = [(a + b) / 2 for a, b in zip(h, low)]
+    ub = [x + mult * a for x, a in zip(hl, atr)]
+    lb = [x - mult * a for x, a in zip(hl, atr)]
     fu, fl, st = [0.0] * len(c), [0.0] * len(c), [0.0] * len(c)
     for i in range(1, len(c)):
         fu[i] = ub[i] if (ub[i] < fu[i - 1] or c[i - 1] > fu[i - 1]) else fu[i - 1]

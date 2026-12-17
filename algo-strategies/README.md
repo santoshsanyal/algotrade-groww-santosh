@@ -14,11 +14,12 @@ compared side by side.
 
 - [Install](#install) · [Quick start](#quick-start) · [Data](#data) · [How a backtest works](#how-a-backtest-works)
 - [The 23 strategies](#the-23-strategies) · [What was fixed](#what-was-fixed-in-the-original-code)
-- [Legacy vs corrected results](#legacy-vs-corrected-results-aapl) · [Tests](#tests) · [Credits](#credits-and-licence)
+- [Legacy vs corrected results](#legacy-vs-corrected-results-aapl) · [In the AlgoTrade console](#in-the-algotrade-console)
+  · [Tests](#tests) · [Credits](#credits-and-licence)
 
 ## Install
 
-Python 3.11 or newer. From this folder:
+Python 3.9 or newer (3.9 so the AlgoTrade console, which supports 3.9 to 3.12, can import it). From this folder:
 
 ```bash
 python3 -m venv .venv && source .venv/bin/activate
@@ -96,7 +97,10 @@ The pipeline every original script repeated, now shared:
 4. **Positions** (`backtest`): +1 after a buy; after a sell 0 (long-only, the default) or −1 with `allow_short`.
 5. **Returns**: the position decided at bar *t*'s close is held over bar *t+1*'s close-to-close return
    (`position.shift(1) * returns`). The book **starts flat**. Commission and slippage are charged in basis points of
-   the notional traded each time the position changes.
+   the notional traded each time the position changes. With `execution="next_open"` (`--execution next_open`) the
+   decision at *t*'s close is filled at *t+1*'s **open** instead: bar *t+1* earns open to close, later bars earn
+   close to close, and the exit is filled at the open after the sell. That is when someone reading signals after
+   the close could act. It needs an `open` column.
 6. **Metrics**, each next to buy-and-hold over the same bars: total return, CAGR, annualized volatility, Sharpe,
    Sortino, max drawdown, exposure %, number of trades, win rate and average trade.
 
@@ -345,6 +349,15 @@ returns, also with no costs so that the only differences are the fixes. Add `--c
 to see the corrected side after costs. The look-ahead in the legacy accounting flatters every strategy, so its
 returns should not be trusted.
 
+## In the AlgoTrade console
+
+The console in this repository runs all 23 strategies after each next-day plan build
+(`algotrade/strategy_scan.py`), on every NSE F&O stock and index, using the daily candles the plan already stored.
+It backtests each strategy on each symbol with `execution="next_open"` and Indian costs (15 bps commission plus
+5 bps slippage per side by default), and shows the results in its **📐 Strategies** tab and in each symbol's detail
+panel. The console imports this folder straight from `src/`, so it needs no separate install. Settings live under
+`strategies:` in the console's `config.yaml`. Like everything here, it only reads prices and never places orders.
+
 ## Tests
 
 `python -m pytest` runs about 270 tests in roughly 10 seconds, with no network:
@@ -356,8 +369,9 @@ returns should not be trusted.
   loop with its `signal` state variable and compared bar by bar, in corrected and legacy mode (all 23 match).
   Further checks: truncating or shocking later prices never changes an earlier signal; Keltner has no look-ahead
   while legacy does; Bollinger band ordering (lower < middle < upper); signals never repeat a direction.
-- **Backtester**: hand-computed returns, costs and metrics; flat start; next-bar trading; a sell before any buy does
-  nothing; open trades at the end; short selling; batch ranking; legacy vs corrected.
+- **Backtester**: hand-computed returns, costs and metrics; flat start; next-bar trading; next-open fills (by hand,
+  and trades that compound to the equity curve); a sell before any buy does nothing; open trades at the end; short
+  selling; batch ranking; legacy vs corrected.
 - **Data, plots and CLI**: loaders against canned API replies (keys never leak into errors), cache, CSV, chart
   titles and histogram colours, and every CLI command on a CSV file.
 

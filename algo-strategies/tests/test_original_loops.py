@@ -162,7 +162,8 @@ def test_vectorized_rules_match_the_original_loop(prices, name, legacy):
     if strategy.name == "bb_stoch" and legacy:
         expected[-1] = -1  # the original overwrote the last element with a sell
     got = out.signals.astype(int).tolist()
-    bad = [i for i, (g, e) in enumerate(zip(got, expected, strict=True)) if g != e]
+    assert len(got) == len(expected)
+    bad = [i for i, (g, e) in enumerate(zip(got, expected)) if g != e]
     assert not bad, f"{name}: {len(bad)} bars differ, first at bar {bad[0]}: got {got[bad[0]]}, loop {expected[bad[0]]}"
     assert any(expected), f"{name} never signals on the test data, so the check proves nothing"
 

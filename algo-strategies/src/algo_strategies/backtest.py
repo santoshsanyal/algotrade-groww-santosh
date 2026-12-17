@@ -43,6 +43,9 @@ class BacktestConfig:
     periods_per_year: int = 252
     risk_free_rate: float = 0.0
     legacy: bool = False
+    #: ``"close"``: fill at the signal bar's close (the originals' timing). ``"next_open"``: fill at the next bar's
+    #: open, which is when you can act on a signal seen after the close. Needs an ``open`` column.
+    execution: str = "close"
 
     @property
     def cost_rate(self) -> float:
@@ -110,6 +113,46 @@ def held_positions(signals: pd.Series, config: BacktestConfig) -> pd.Series:
     return to_positions(signals, config.allow_short).shift(1).fillna(0.0)
 
 
+def _next_open_parts(prices: pd.DataFrame, decided: pd.Series) -> tuple[pd.Series, pd.Series, pd.Series, pd.Series]:
+    """Per-bar pieces for next-open fills: (gap factor, session factor, position over the gap, position in the
+    session). A decision at bar t's close is filled at bar t+1's open, so bar t+1's overnight gap still belongs to
+    the old position and its open-to-close move to the new one."""
+    if not isinstance(prices, pd.DataFrame) or "open" not in prices:
+        raise ValueError("execution='next_open' needs an 'open' column")
+    close, open_ = prices["close"].astype(float), prices["open"].astype(float)
+    gap = (open_ / close.shift(1) - 1.0).fillna(0.0)
+    session = (close / open_ - 1.0).fillna(0.0)
+    in_session = decided.shift(1).fillna(0.0)
+    over_gap = decided.shift(2).fillna(0.0)
+    return 1.0 + over_gap * gap, 1.0 + in_session * session, over_gap, in_session
+
+
+def _trades_next_open(prices: pd.DataFrame, decided: pd.Series, cost: float) -> list[Trade]:
+    """Round trips filled at opens: bought at the open after the buy signal, sold at the open after the sell signal
+    (an open trade is marked to the last close). Each trade compounds its sessions and the gaps it held through."""
+    gap_f, ses_f, _, in_session = _next_open_parts(prices, decided)
+    pos, idx = in_session.to_numpy(), prices.index
+    opens, closes = prices["open"].to_numpy(dtype=float), prices["close"].to_numpy(dtype=float)
+    g, s_ = gap_f.to_numpy(), ses_f.to_numpy()
+    out: list[Trade] = []
+    i, n = 0, len(pos)
+    while i < n:
+        if pos[i] == 0:
+            i += 1
+            continue
+        j = i
+        while j + 1 < n and pos[j + 1] == pos[i]:
+            j += 1
+        is_open = j == n - 1
+        gross = float(np.prod(s_[i:j + 1]) * np.prod(g[i + 1:j + 2]))
+        legs = (1 - cost * abs(pos[i])) * (1.0 if is_open else (1 - cost * abs(pos[i])))
+        exit_px = float(closes[-1]) if is_open else float(opens[j + 1])
+        out.append(Trade(idx[i], idx[n - 1] if is_open else idx[j + 1], int(np.sign(pos[i])), float(opens[i]),
+                         exit_px, j - i + 1, gross * legs - 1.0, is_open))
+        i = j + 1
+    return out
+
+
 def _trades(close: pd.Series, held: pd.Series, cost: float) -> list[Trade]:
     """Round trips from runs of constant non-zero position. Entry at the close before the first held bar."""
     pos, px, idx = held.to_numpy(), close.to_numpy(), close.index
@@ -172,13 +215,22 @@ def backtest(prices: pd.DataFrame | pd.Series, signals: pd.Series, config: Backt
         raise ValueError("no prices to backtest")
     sig = signals.reindex(close.index).fillna(0).astype(int).rename("signal")
     rets = close.pct_change().fillna(0.0)
-    held = held_positions(sig, cfg)
-    turnover = held.diff().abs()
-    turnover.iloc[0] = abs(held.iloc[0])
-    strat = (held * rets - turnover * cfg.cost_rate).rename("strategy")
+    if cfg.execution not in ("close", "next_open"):
+        raise ValueError(f"execution must be 'close' or 'next_open', got {cfg.execution!r}")
+    if cfg.execution == "next_open" and not cfg.legacy:
+        decided = to_positions(sig, cfg.allow_short)
+        gap_f, ses_f, over_gap, held = _next_open_parts(prices, decided)
+        turnover = (held - over_gap).abs()          # traded at this bar's open
+        strat = (gap_f * ses_f - 1.0 - turnover * cfg.cost_rate).rename("strategy")
+        trades = _trades_next_open(prices, decided, cfg.cost_rate)
+    else:
+        held = held_positions(sig, cfg)
+        turnover = held.diff().abs()
+        turnover.iloc[0] = abs(held.iloc[0])
+        strat = (held * rets - turnover * cfg.cost_rate).rename("strategy")
+        trades = _trades(close, held, cfg.cost_rate)
     bench = rets.copy().rename("buy_and_hold")
     bench.iloc[0] -= cfg.cost_rate
-    trades = _trades(close, held, cfg.cost_rate)
     bh_trade = Trade(close.index[0], close.index[-1], 1, float(close.iloc[0]), float(close.iloc[-1]), len(close),
                      float((1 + bench).prod() - 1), True)
     ones = pd.Series(1.0, index=close.index)

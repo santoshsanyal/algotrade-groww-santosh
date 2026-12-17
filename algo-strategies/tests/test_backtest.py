@@ -39,6 +39,36 @@ def test_trades_on_the_next_bar():
     assert t.net_return == pytest.approx(0.21)
 
 
+def test_next_open_execution_by_hand():
+    # buy signal at bar 0's close, filled at bar 1's open (105); sell at bar 2's close, filled at bar 3's open (115)
+    prices = pd.DataFrame({"open": [99.0, 105.0, 118.0, 115.0, 108.0], "close": CLOSE.to_numpy()}, index=IDX)
+    res = backtest(prices, SIG, execution="next_open")
+    assert res.positions.tolist() == [0, 1, 1, 0, 0]
+    # bar 1: open->close 105->110; bar 2: gap 110->118 and 118->121; bar 3: gap 121->115, then flat
+    expected = [0, 110 / 105 - 1, 121 / 110 - 1, 115 / 121 - 1, 0]
+    np.testing.assert_allclose(res.returns, expected)
+    assert res.metrics.loc["total_return", "strategy"] == pytest.approx(115 / 105 - 1)
+    (t,) = res.trades
+    got = (t.entry_date, t.exit_date, t.entry_price, t.exit_price, t.bars, t.open)
+    assert got == (IDX[1], IDX[3], 105, 115, 2, False)
+    assert t.net_return == pytest.approx(115 / 105 - 1)
+    costly = backtest(prices, SIG, execution="next_open", commission_bps=10)
+    assert costly.trades[0].net_return == pytest.approx(115 / 105 * 0.999**2 - 1)
+    with pytest.raises(ValueError, match="open"):
+        backtest(CLOSE, SIG, execution="next_open")
+    with pytest.raises(ValueError, match="execution"):
+        backtest(prices, SIG, execution="vwap")
+
+
+def test_next_open_trades_compound_to_the_equity_curve():
+    prices = make_ohlcv(n=900, seed=5)
+    res = run_strategy(st.create("macd"), prices, config=BacktestConfig(execution="next_open"))
+    assert len(res.trades) > 10
+    from_trades = float(np.prod([1 + t.net_return for t in res.trades]))
+    assert from_trades == pytest.approx(float(res.equity.iloc[-1]), rel=1e-9)
+    assert sum(t.bars for t in res.trades) == int((res.positions != 0).sum())
+
+
 def test_legacy_accounting_reproduces_the_original_look_ahead():
     res = backtest(CLOSE, SIG, legacy=True)
     assert res.positions.tolist() == [1, 1, 0, 0, 0]  # starts invested, same-bar position

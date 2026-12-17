@@ -7,7 +7,7 @@ name = "algo_strategies"
 version = "0.1.0"
 description = "23 technical-indicator trading strategies as a vectorized, tested backtesting library. Research and teaching only: it never places orders."
 readme = "README.md"
-requires-python = ">=3.11"
+requires-python = ">=3.9"   # 3.9+ so the AlgoTrade console (Python 3.9-3.12) can use it
 license = "MIT"
 license-files = ["LICENSE"]
 dependencies = [
@@ -36,7 +36,7 @@ filterwarnings = ["ignore::DeprecationWarning:pandas_ta.*", "ignore::FutureWarni
 
 [tool.ruff]
 line-length = 120
-target-version = "py311"
+target-version = "py39"
 src = ["src", "tests"]
 
 [tool.ruff.lint]

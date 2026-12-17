@@ -92,7 +92,7 @@ def test_coppock_by_hand(tiny):
 def test_choppiness_by_hand(tiny):
     tr_sum = [NAN, 4, 5, 6, 6, 9]
     span = [NAN, 3, 3, 4, 4, 7]
-    expected = [NAN] + [100 * math.log10(a / b) / math.log10(2) for a, b in zip(tr_sum[1:], span[1:], strict=True)]
+    expected = [NAN] + [100 * math.log10(a / b) / math.log10(2) for a, b in zip(tr_sum[1:], span[1:])]
     same(ind.choppiness(tiny, 2), expected)
 
 
@@ -162,11 +162,11 @@ def test_adx_legacy_matches_original_formula(ohlcv):
     pdm = [NAN] + [max(h[i] - h[i - 1], 0.0) for i in range(1, len(c))]
     mdm = [NAN] + [min(low[i] - low[i - 1], 0.0) for i in range(1, len(c))]
     atr = ref.sma(ref.true_range(h, low, c), n)
-    p = [NAN if ref.isnan(t) else 100 * x / t for x, t in zip(ref.ewm(pdm, 1 / n, adjust=True), atr, strict=True)]
-    m = [NAN if ref.isnan(t) else abs(100 * x / t) for x, t in zip(ref.ewm(mdm, 1 / n, adjust=True), atr, strict=True)]
-    dx = [NAN if ref.isnan(a) else abs(a - b) / abs(a + b) * 100 for a, b in zip(p, m, strict=True)]
+    p = [NAN if ref.isnan(t) else 100 * x / t for x, t in zip(ref.ewm(pdm, 1 / n, adjust=True), atr)]
+    m = [NAN if ref.isnan(t) else abs(100 * x / t) for x, t in zip(ref.ewm(mdm, 1 / n, adjust=True), atr)]
+    dx = [NAN if ref.isnan(a) else abs(a - b) / abs(a + b) * 100 for a, b in zip(p, m)]
     raw = [NAN if ref.isnan(a) or ref.isnan(b) else (b * (n - 1) + a) / n
-           for a, b in zip(dx, ref.shift(dx, 1), strict=True)]
+           for a, b in zip(dx, ref.shift(dx, 1))]
     out = ind.adx(ohlcv, n, legacy=True)
     same(out["plus_di"], p)
     same(out["minus_di"], m)
@@ -180,12 +180,12 @@ def test_keltner_matches_loop_standard_and_legacy(ohlcv):
     band = ref.ewm(tr, 1 / 10, min_periods=10)
     kc = ind.keltner(ohlcv, 20, 2.0, 10)
     same(kc["middle"], mid)
-    same(kc["upper"], [a + 2 * b for a, b in zip(mid, band, strict=True)])
+    same(kc["upper"], [a + 2 * b for a, b in zip(mid, band)])
     mid_l = ref.ewm(c, 1 / 21, adjust=True)  # com = 20
     band_l = ref.ewm(tr, 1 / 10, adjust=True)
     kl = ind.keltner(ohlcv, 20, 2.0, 10, legacy=True)
     same(kl["middle"], mid_l)
-    same(kl["lower"], [a - 2 * b for a, b in zip(mid_l, band_l, strict=True)])
+    same(kl["lower"], [a - 2 * b for a, b in zip(mid_l, band_l)])
 
 
 def test_supertrend_legacy_matches_original_algorithm(ohlcv):

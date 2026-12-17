@@ -21,7 +21,7 @@ STYLE = "fivethirtyeight"
 def _hist_colors(values: pd.Series, mode: str) -> list[str]:
     if mode == "change":
         prev = values.shift(1)
-        return [UP if v > p else DOWN for v, p in zip(values, prev, strict=True)]
+        return [UP if v > p else DOWN for v, p in zip(values, prev)]
     return [UP if v >= 0 else DOWN for v in values]
 
 

@@ -49,7 +49,7 @@ def disparity(close: pd.Series, n: int = 14) -> pd.Series:
 def kst(close: pd.Series, rocs: tuple[int, int, int, int] = (10, 15, 20, 30),
         smas: tuple[int, int, int, int] = (10, 10, 10, 15), signal: int = 9) -> pd.DataFrame:
     """Know Sure Thing: ``sum(w_i * SMA_smas[i](ROC_rocs[i]))``, weights 1, 2, 3, 4; signal = ``SMA_signal(KST)``."""
-    value = sum(w * sma(roc(close, r), s) for w, r, s in zip((1, 2, 3, 4), rocs, smas, strict=True))
+    value = sum(w * sma(roc(close, r), s) for w, r, s in zip((1, 2, 3, 4), rocs, smas))
     return pd.DataFrame({"kst": value, "signal": sma(value, signal)})
 
 

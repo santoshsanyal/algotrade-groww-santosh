@@ -1,9 +1,22 @@
+# Secrets: your Groww keys and the cached login token. Never commit these.
 .env
-.token_cache.json
+.env.*
+!.env.example
+.token_cache*
+*.pem
+*.key
+
+# Local data, logs and caches (market.db, collector/prep logs, settings, downloads)
 data/
+logs/
+*.log
 *.db
+*.db-shm
+*.db-wal
 *.sqlite
 instruments.csv
+
+# Python
 __pycache__/
 .venv/
 .pytest_cache/

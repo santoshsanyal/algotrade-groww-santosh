@@ -102,6 +102,20 @@ def test_symbol_drilldown(client):
     assert b["skip"]["stage"] == "history" and "price history" in b["skip"]["reason"] and b["daily"]
 
 
+def test_strategies(client):
+    d = client.get("/api/strategies").json()
+    assert d["enabled"] and d["universe"] == "fno" and d["plan_date"]
+    assert d["meta"]["symbols"] > 5 and d["meta"]["commission_bps"] == 15
+    assert len(d["summary"]) == 23 and [r["number"] for r in d["summary"]] == list(range(1, 24))
+    assert all(r["signal"] != 0 for r in d["fresh"])
+    assert [r["signal"] for r in d["fresh"]] == sorted((r["signal"] for r in d["fresh"]), reverse=True)
+    for r in d["fresh"]:
+        assert 0 <= r["long_count"] <= r["tested"] <= 23
+    s = client.get("/api/symbol/NIFTY").json()
+    assert [r["number"] for r in s["strategies"]] == list(range(1, 24)) and s["strategies_meta"]["symbols"]
+    assert {"signal", "position", "total_return", "bh_return", "win_rate"} <= set(s["strategies"][0])
+
+
 def test_live(client):
     L = client.get("/api/live").json()
     assert L["is_today"] and len(L["signals"]) == 2 and {s["action"] for s in L["signals"]} == {"BUY CE", "BUY PE"}

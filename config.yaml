@@ -37,6 +37,14 @@ shares:                    # next-day plan for NSE shares
   backtest_symbols: 60     # most liquid symbols used for the setup track record
   backtest_days: 60
 
+strategies:                 # 📐 the 23 classic indicator strategies (algo-strategies/), run after each plan build
+  enabled: true
+  universe: fno             # fno = F&O stocks and indices (under a minute); all = every rated stock too (several minutes)
+  commission_bps: 15        # per side, in basis points (0.15%): brokerage, STT, exchange fees, stamp duty, GST
+  slippage_bps: 5           # per side: a slightly worse fill than the next day's open
+  warmup_bars: 60           # days used only to warm up the indicators before the test starts
+  min_bars: 100             # symbols with less daily history are left out
+
 momentum:                   # ⚡ fast-move alerts, fired straight from the live price (no wait for a candle to close)
   enabled: true
   stock_steps: [3, 5, 7]    # % away from yesterday's close for an F&O stock (each step alerts once a day)

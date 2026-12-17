@@ -173,6 +173,10 @@ def test_prep_run_end_to_end(monkeypatch, tmp_path):
     assert not bool(sh.loc["ABC", "penny"])
     assert "NIFTY" not in set(shares.get("symbol", []))          # indices are not shares
     assert not track.empty
+    sig = store.plan_table("plan_strategy_signals")             # the 23 classic strategies, F&O underlyings only
+    assert set(sig["symbol"]) == {"NIFTY", "ABC"} and len(sig) == 46
+    assert len(store.plan_table("plan_strategy_summary")) == 23
+    assert store.plan_table("plan_strategy_meta").iloc[0]["symbols"] == 2
     # second run uses the cache and still works
     run(FakeGroww(), store, cfg, RateLimiter(10**6, 10**7))
 

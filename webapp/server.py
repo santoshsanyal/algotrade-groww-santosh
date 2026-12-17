@@ -395,6 +395,32 @@ def early_test_run(r: Optional[EarlyTestRun] = None):
     return {"started": True, "pid": p.pid}
 
 
+# ---- the 23 classic strategies (algo-strategies/, run after each plan build) --------------------
+def _strategy_tables(s: Store) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    sig, summ, meta = (s.plan_table(n) for n in ("plan_strategy_signals", "plan_strategy_summary",
+                                                 "plan_strategy_meta"))
+    return sig, summ, (records(meta)[0] if not meta.empty else {})
+
+
+@app.get("/api/strategies")
+def strategies():
+    from algotrade.strategy_scan import settings as strat_settings
+
+    s = store()
+    pdate, built, *_ = s.latest_plan()
+    sig, summ, meta = _strategy_tables(s)
+    fresh = []
+    if not sig.empty:
+        agree = sig.groupby("symbol").agg(long_count=("position", "sum"), tested=("strategy", "size"))
+        f = sig[sig["signal"] != 0].join(agree, on="symbol")
+        f = f.sort_values(["signal", "total_return"], ascending=[False, False])
+        fresh = records(f)
+    st = strat_settings(cfg())
+    return fast_json({"plan_date": pdate, "built_at": built, "meta": meta, "fresh": fresh,
+                      "summary": records(summ.sort_values("number")) if not summ.empty else [],
+                      "enabled": bool(st["enabled"]), "universe": st["universe"]})
+
+
 # ---- one symbol (drill-down) ------------------------------------------------------------------
 @app.get("/api/symbol/{sym}")
 def symbol(sym: str):
@@ -452,6 +478,10 @@ def symbol(sym: str):
     sk = s.plan_table("plan_skips")
     if not sk.empty and "symbol" in sk and (sk["symbol"] == sym).any():
         out["skip"] = records(sk[sk["symbol"] == sym][["stage", "reason"]])[0]
+    sg, _, smeta = _strategy_tables(s)
+    if not sg.empty and (sg["symbol"] == sym).any():
+        out["strategies"] = records(sg[sg["symbol"] == sym].sort_values("number"))
+        out["strategies_meta"] = smeta
     if not (out["daily"] or out.get("fno") or out.get("share") or out.get("commodity") or out["chain"]):
         why = out.get("skip", {}).get("reason")
         raise HTTPException(404, f"{sym} is not in the plan: {why}." if why else

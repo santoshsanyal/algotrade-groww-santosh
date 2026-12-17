@@ -1,0 +1,43 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "algo_strategies"
+version = "0.1.0"
+description = "23 technical-indicator trading strategies as a vectorized, tested backtesting library. Research and teaching only: it never places orders."
+readme = "README.md"
+requires-python = ">=3.9"   # 3.9+ so the AlgoTrade console (Python 3.9-3.12) can use it
+license = "MIT"
+license-files = ["LICENSE"]
+dependencies = [
+    "numpy>=1.26",
+    "pandas>=2.1",
+    "matplotlib>=3.8",
+    "requests>=2.31",
+]
+
+[project.optional-dependencies]
+yfinance = ["yfinance>=0.2.40"]
+test = ["pytest>=8"]
+ref = ["pandas-ta>=0.4.0b0", "TA-Lib>=0.5"]
+dev = ["pytest>=8", "ruff>=0.6"]
+
+[project.scripts]
+algo-bt = "algo_strategies.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-q"
+filterwarnings = ["ignore::DeprecationWarning:pandas_ta.*", "ignore::FutureWarning:pandas_ta.*"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py39"
+src = ["src", "tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "W", "I", "UP", "B", "SIM", "NPY", "RUF"]

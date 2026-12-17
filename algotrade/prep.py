@@ -637,6 +637,23 @@ def fetch_daily(groww, store, sym: str, gsym: str, now: datetime, limiter, deep:
     return store.load_daily(sym)
 
 
+def run_strategies(daily: dict, analysed: dict, fno_syms: set, cfg: dict, total: int = 0) -> dict:
+    """The 23 classic strategies (algo-strategies/) on the plan's daily candles: tables saved with the plan.
+    Never stops the plan: on any trouble the Strategies tab just shows nothing for this build."""
+    from .strategy_scan import TABLES, pick_symbols, scan, settings
+
+    empty = {name: pd.DataFrame() for name in TABLES}
+    if not settings(cfg)["enabled"]:
+        return empty
+    syms = pick_symbols(analysed, fno_syms, cfg)
+    _status("running", f"Running the 23 classic strategies on {len(syms)} symbols ...", total, total)
+    try:
+        return scan({s: daily[s] for s in syms if s in daily}, cfg)
+    except Exception as e:
+        log.warning("Classic strategies skipped for this plan (%s: %s).", type(e).__name__, e)
+        return empty
+
+
 def run(groww=None, store=None, cfg=None, limiter=None) -> date:
     from .access import PLAN_HELP, is_forbidden
     from .backtest_daily import backtest_symbol, summarise
@@ -909,6 +926,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         trades_df = pd.DataFrame(trades)
         extra = {"plan_commodities": commodities, "plan_skips": pd.DataFrame(skips),
                  "plan_trades": trades_df.dropna(subset=["r"]) if not trades_df.empty else trades_df}
+        extra.update(run_strategies(daily, analysed, fno_syms, cfg, total))
         store.save_plan(pdate.isoformat(), now.isoformat(), fno_df, sh_df, track, extra=extra,
                         mood={"value": mood["value"], "zone": mood["zone"], "advice": advice(mood["value"]),
                               "components": mood["components"],

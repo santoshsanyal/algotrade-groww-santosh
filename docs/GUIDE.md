@@ -11,12 +11,13 @@ How to set up AlgoTrade and use it every trading day, in plain words. The screen
 5. [Live market tab: acting on an alert](#live-market-tab-acting-on-an-alert)
 6. [Paper trades tab: practice with strict loss limits](#paper-trades-tab-practice-with-strict-loss-limits)
 7. [Tomorrow's plan tab](#tomorrows-plan-tab)
-8. [The detail panel (click any card)](#the-detail-panel-click-any-card)
-9. [Track record: testing the rules on past data](#track-record-testing-the-rules-on-past-data)
-10. [Settings](#settings)
-11. [Logs and troubleshooting](#logs-and-troubleshooting)
-12. [Safety and risk rules](#safety-and-risk-rules)
-13. [Quick reference: words and symbols](#quick-reference-words-and-symbols)
+8. [Strategies tab: the 23 classic indicator strategies](#strategies-tab-the-23-classic-indicator-strategies)
+9. [The detail panel (click any card)](#the-detail-panel-click-any-card)
+10. [Track record: testing the rules on past data](#track-record-testing-the-rules-on-past-data)
+11. [Settings](#settings)
+12. [Logs and troubleshooting](#logs-and-troubleshooting)
+13. [Safety and risk rules](#safety-and-risk-rules)
+14. [Quick reference: words and symbols](#quick-reference-words-and-symbols)
 
 ## What the app does
 
@@ -213,6 +214,43 @@ The plan is a list of conditional ideas for the next trading day: **act only if 
 
 Click any card for the full breakdown.
 
+## Strategies tab: the 23 classic indicator strategies
+
+Each time the plan is built (after 3:35 PM, or with **Build / refresh now**), the app also runs 23 well-known indicator strategies (SMA and EMA crossovers, MACD, RSI, Bollinger Bands, Supertrend, Stochastic, Williams %R, Keltner Channels and more) on every F&O stock and index. It uses the daily candles the plan already downloaded, so it makes no extra Groww calls and adds under a minute to the build. The strategies come from the `algo-strategies/` package in this repository.
+
+![The Strategies tab with new signals at the last close](img/strategies.png)
+
+*The Strategies tab: new signals at the last close, with each strategy's record on that symbol.*
+
+**New signals at the last close**
+
+- **▲ Buy** means the strategy's rule turned bullish at today's close. **▼ Sell / exit** means it turned bearish: if you hold the stock, that strategy would get out. The strategies only buy and exit; a sell is never a short.
+- For each signal you see how that strategy did **on that symbol** over the test period: trades, win rate, and its return **after costs** next to the return from simply holding the stock.
+- **Long now** counts how many of the 23 strategies are holding the symbol today, for example 15/23. Many strategies agreeing is a stronger sign than one alone.
+- Filter by **Buys** or **Sells / exits**, by strategy, or by symbol. Click a row for the symbol's detail panel.
+
+**Which strategies have worked on these symbols**
+
+![The summary of each strategy across the symbols](img/strategies-summary.png)
+
+*How each strategy did across all the symbols tested.*
+
+- **Beat holding**: on what share of the symbols the strategy did better than holding the stock.
+- **Typical return**: the middle result across the symbols, next to the typical return from holding them.
+- **Win rate** across all its trades, **Time in market** (share of days in a position), and how many symbols it is long on now.
+- Sort by **Beat holding most often**, **Best typical return**, **Highest win rate** or the catalogue order. Click a row to see only that strategy's new signals.
+
+**How the test works**
+
+- The first 60 days only warm up the indicators; the test runs from then to the last close (about 4 to 10 months, depending on how much history is stored).
+- A signal at a day's close is filled at the **next day's open**, which is when you could act on a signal seen in the evening.
+- Costs of 15 basis points (0.15%) for brokerage, STT, exchange fees, stamp duty and GST, plus 5 basis points of slippage, are charged on every buy and every sell.
+- RVI needs real opening prices, so it is left out for any symbol where Groww sent too few of them.
+
+**Use it as a second opinion, not a signal to trade.** The history is short, past results don't promise future ones, and the app never places orders from these strategies. A strategy that rarely beat holding a stock is a reason to doubt its signal on that stock.
+
+**Settings** (`config.yaml`, section `strategies:`): `enabled` turns it off; `universe: all` tests every rated stock too (several minutes per build); `commission_bps`, `slippage_bps`, `warmup_bars` and `min_bars` change the costs and the history used.
+
 ## The detail panel (click any card)
 
 Clicking a card, a table row or an alert opens a panel with everything about that symbol. Close it with the × button or the Esc key.
@@ -227,6 +265,7 @@ Clicking a card, a table row or an alert opens a panel with everything about tha
 - **Chart**: daily candles with the 20- and 50-day averages, volume, and lines for entry, stop-loss, target, support and resistance. **Today (1 min)** switches to today's minute chart (outside market hours, the last session's).
 - **Why it's recommended** and **What could go wrong**: the reasons behind the score, in plain words. Read both before trading.
 - **Open interest by strike** and **futures buildup**: where option sellers are positioned (the OI walls often act as support and resistance) and whether futures show long or short buildup.
+- **📐 Classic strategies**: all 23 strategies on this symbol: today's signal, whether each is long now and since when, and its trades, win rate and return after costs next to holding the stock (see [Strategies tab](#strategies-tab-the-23-classic-indicator-strategies)).
 - **Every indicator** used, for reference.
 
 For stocks, the panel shows the quantity, the money needed, the risk per share and warnings for thin, penny, T2T or SME stocks.

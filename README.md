@@ -99,9 +99,15 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
 - **🗓 Tomorrow's plan**: market mood gauge, plan summary with past win rate, ⭐ Top picks (liquid stocks only), and
   every F&O / stock idea as cards or a sortable, paged table, with filters for direction, grade, liquidity and
   symbol. Search finds any symbol, including ones the plan could not rate (with the reason).
+- **📐 Strategies**: 23 classic indicator strategies (SMA/EMA crossovers, MACD, RSI, Bollinger, Supertrend,
+  Keltner and more, from `algo-strategies/`) run on every F&O stock and index after each plan build, on the stored
+  daily candles. New buy and sell / exit signals at the last close, each with that strategy's record on the symbol
+  (filled at the next open, after costs) next to holding it, how many of the 23 are long now, and which strategies
+  have beaten holding most often. Guidance only; configured under `strategies:` in `config.yaml`.
 - **Click any card** for the full breakdown: step-by-step plan, interactive candlestick chart (EMA 20/50, volume,
   entry / stop / target / support / resistance lines, today's 1-minute chart), why it's recommended and what could
-  go wrong, open interest by strike, futures buildup, the lower-cost spread alternative, and every indicator.
+  go wrong, open interest by strike, futures buildup, the lower-cost spread alternative, the 23 classic strategies
+  on that symbol, and every indicator.
 - **🧪 Track record**: **🚀 early mover score tested on past days**: for every past day and F&O stock, the score at
   9:20-11:00 from only what was known then, and what happened next: how often flagged stocks ended the day 5%+ and
   how often they kept going to 3:10 PM, compared with any stock already moving 1-6%, results by score band, how many
@@ -149,7 +155,8 @@ API doesn't support MCX trading).
 | `algotrade/health.py` | Health check of every Groww feature the tool uses |
 | `algotrade/auth.py`, `instruments.py`, `optionchain.py`, `candles.py`, `indicators.py` | Groww login, universe, data helpers |
 | `tests/mockgroww.py` | A realistic fake Groww used by the tests and the demo |
-| `algo-strategies/` | Separate research package: 23 classic indicator strategies with a backtester and `algo-bt` CLI (US stocks via Twelve Data / Yahoo; no orders). See its [README](algo-strategies/README.md) |
+| `algotrade/strategy_scan.py` | 📐 Runs the 23 classic strategies on the plan's daily candles for the Strategies tab |
+| `algo-strategies/` | The 23 classic indicator strategies as a package, with a backtester and the `algo-bt` CLI (also usable on its own, e.g. US stocks via Twelve Data / Yahoo; no orders). See its [README](algo-strategies/README.md) |
 
 ## Safety
 - Secrets live only in `.env` (gitignored). The token cache `.token_cache.json` is gitignored too.

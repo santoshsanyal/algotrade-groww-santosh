@@ -56,7 +56,7 @@ function switchTab(name) {
   if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
   ({ live: () => { loadLive(); if (!S.earlyTest) loadEarlyTest(); }, plan: loadPlan, commodities: loadPlan,
      paper: () => { S.paperKey = null; loadPaper(); loadPaperTest(); if (!S.alertTest) api("/api/alert-test").then((a) => { S.alertTest = a; }).catch(() => {}); },
-     track: () => { loadPlan(); loadAlertTest(); loadEarlyTest(); }, logs: loadLogs, health: renderHealth })[name]?.();
+     track: () => { loadPlan(); loadAlertTest(); loadEarlyTest(); }, strategies: loadStrategies, logs: loadLogs, health: renderHealth })[name]?.();
 }
 
 // ---------- top bar ----------
@@ -101,6 +101,7 @@ async function pollStatus() {
     // a new plan (from the Build button, the collector after the close, or a rebuild after Settings): load it
     if (S.plan && p.built_at && p.built_at !== S.plan.built_at) loadPlan(true);
     else if (pp.running && !p.running && S.tab === "plan") renderPlanHero();
+    if (pp.running && !p.running && S.tab === "strategies") loadStrategies();
     if (S.tab === "plan" && p.running) renderPlanHero();
     checkAlerts(S.status.alerts);
     checkEarly(S.status.early);
@@ -943,6 +944,7 @@ async function openSymbol(sym) {
     <div class="chart" id="chart-main"></div></section>`);
   html.push(`<section class="two"><div class="panel"><h4>✅ Why it's recommended</h4><ul class="why">${(R.why.length ? R.why : ["Few supporting signals"]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
     <div class="panel"><h4>⚠️ What could go wrong</h4><ul class="why">${(R.risk.length || R.notes.length ? [...R.risk, ...R.notes] : ["No major warning signs"]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div></section>`);
+  if (d.strategies && d.strategies.length) html.push(strategySection(sym, d.strategies, d.strategies_meta || {}));
   if (f || d.chain.length || d.chain_summary) html.push(oiSection(f, d));
   if (d.daily.length) html.push(indicatorSection(a));
   $("#drawer-body").innerHTML = html.join("");
@@ -951,6 +953,117 @@ async function openSymbol(sym) {
   const tf = $("#tf");
   if (tf) tf.onclick = (e) => { const b = e.target.closest("button"); if (!b) return; $$("button", tf).forEach((x) => x.classList.toggle("on", x === b)); charts.forEach((c) => c.remove()); charts = [];
     b.dataset.tf === "d" ? drawDaily($("#chart-main"), d.daily, lv) : drawIntraday($("#chart-main"), d.intraday, lv); };
+}
+
+// ---------- 📐 the 23 classic strategies (algo-strategies/, run after each plan build) ----------
+S.sf = { side: "all", strat: "", q: "", sumSort: "beat_bh" };
+async function loadStrategies() {
+  try { S.strat = await api("/api/strategies"); } catch (e) { S.strat = { error: e.message }; }
+  if (S.tab === "strategies") renderStrategies();
+}
+const fr = (v, d = 1) => (isNum(v) ? pct(Number(v) * 100, d) : "–");          // fraction -> "+12.3%"
+const frCell = (v, d = 1) => `<td class="n ${isNum(v) ? (v >= 0 ? "up" : "down") : ""}">${fr(v, d)}</td>`;
+const sigChip = (v) => (v === 1 ? `<span class="chip g">▲ Buy</span>` : v === -1 ? `<span class="chip r">▼ Sell / exit</span>` : "");
+const shortDate = (iso) => (iso ? new Date(iso + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "");
+function costText(m) { const c = (Number(m.commission_bps) || 0) + (Number(m.slippage_bps) || 0); return `${fmt(c / 100, 2)}% a side`; }
+
+function renderStrategies() {
+  const el = $("#view-strategies"), D = S.strat;
+  if (!el || !D) return;
+  if (D.error) { el.innerHTML = `<div class="panel empty"><div class="big">📐</div>${esc(D.error)}</div>`; return; }
+  const m = D.meta || {}, f = S.sf;
+  if (!D.enabled) { el.innerHTML = `<div class="panel empty"><div class="big">📐</div>The classic strategies are switched off (<code>strategies: enabled: false</code> in config.yaml).</div>`; return; }
+  if (!m.symbols) {
+    el.innerHTML = `<div class="panel empty"><div class="big">📐</div><p>No strategy results yet. They are worked out at the end of each plan build
+      (by itself after 3:35 PM, or <a href="#" data-goto="plan">🗓 Tomorrow's plan</a> → <b>Build / refresh now</b>).</p></div>`;
+    return;
+  }
+  const fresh = D.fresh || [], summ = D.summary || [];
+  const buys = fresh.filter((r) => r.signal === 1).length, sells = fresh.length - buys;
+  const head = `<div class="panel" style="margin-bottom:14px">
+      <div class="panel-title"><h3>📐 The 23 classic strategies on your ${m.universe === "all" ? "stocks and indices" : "F&O stocks and indices"}</h3>
+        <span class="muted small">${D.built_at ? "Worked out " + esc(String(D.built_at).slice(0, 16).replace("T", " ")) + " IST with the plan for " + esc(D.plan_date) : ""}</span></div>
+      <div class="stats">
+        <div class="stat"><div class="k">Symbols tested</div><div class="v">${fmt0(m.symbols)}</div></div>
+        <div class="stat" title="Signals at the last daily close"><div class="k">New buy signals</div><div class="v up">${fmt0(buys)}</div></div>
+        <div class="stat"><div class="k">New sell / exit signals</div><div class="v down">${fmt0(sells)}</div></div>
+        <div class="stat" title="The test starts after ${fmt0(m.warmup_bars)} days of indicator warm-up"><div class="k">Tested on</div><div class="v" style="font-size:15px">${esc(shortDate(m.from_date))} → ${esc(shortDate(m.to_date))}</div></div>
+        <div class="stat" title="Brokerage, STT, fees and slippage, charged when buying and again when selling"><div class="k">Costs</div><div class="v" style="font-size:15px">${costText(m)}</div></div>
+      </div>
+      <div class="small" style="margin-top:10px">Classic indicator rules (RSI, MACD, Bollinger Bands, SuperTrend …) run on each symbol's daily candles at the last close.
+        A <b>buy</b> means the rule turned bullish today; <b>sell / exit</b> means it turned bearish, so get out or stay out: these rules only ever hold the stock or stay in cash, they never go short.
+        Each signal shows how that same rule did on that same symbol since ${esc(shortDate(m.from_date))}, buying at the <b>next day's open</b>, after costs, next to simply holding it.</div>
+      <div class="muted small" style="margin-top:6px">About ${fmt0(m.median_bars)} trading days per symbol is a short test, so treat these as a second opinion next to the plan, not proof. Guidance only: you place every trade yourself.</div>
+    </div>`;
+  const strats = summ.map((r) => `<option value="${esc(r.strategy)}" ${f.strat === r.strategy ? "selected" : ""}>${esc(r.number + ". " + r.title)}</option>`).join("");
+  const filters = `<div class="filters" style="position:static">
+      <div class="seg" id="sf-side">${[["all", "All", fresh.length], ["buy", "▲ Buys", buys], ["sell", "▼ Sells / exits", sells]].map(([k, l, n]) => `<button data-s="${k}" class="${f.side === k ? "on" : ""}">${l}<span class="count">${fmt0(n)}</span></button>`).join("")}</div>
+      <select id="sf-strat"><option value="">Every strategy</option>${strats}</select>
+      <input type="search" id="sf-q" placeholder="Symbol…" value="${esc(f.q)}" autocomplete="off">
+    </div>`;
+  el.innerHTML = head + `<h3 style="margin:4px 0 8px">New signals at the last close</h3>` + filters + `<div id="sf-list"></div>` +
+    `<h3 style="margin:22px 0 8px">Which strategies have worked on these symbols</h3><div id="sf-summary"></div>`;
+  $("#sf-side").onclick = (e) => { const b = e.target.closest("button"); if (b) { f.side = b.dataset.s; renderStrategies(); } };
+  $("#sf-strat").onchange = (e) => { f.strat = e.target.value; renderStrategyList(); };
+  $("#sf-q").oninput = (e) => { f.q = e.target.value; renderStrategyList(); };
+  renderStrategyList();
+  renderStrategySummary();
+}
+
+function renderStrategyList() {
+  const D = S.strat, f = S.sf, q = f.q.trim().toUpperCase();
+  const v = (D.fresh || []).filter((r) => (f.side === "all" || (f.side === "buy" ? r.signal === 1 : r.signal === -1)) &&
+    (!f.strat || r.strategy === f.strat) && (!q || String(r.symbol).includes(q)));
+  const el = $("#sf-list");
+  if (!v.length) { el.innerHTML = `<div class="panel empty small">${(D.fresh || []).length ? "No signals match these filters." : "None of the strategies changed its mind at the last close."}</div>`; return; }
+  el.innerHTML = `<div class="table-wrap" style="max-height:560px"><table><thead><tr><th>Symbol</th><th>Signal</th><th>Strategy</th><th>Close</th>
+      <th title="Trades this strategy made on this symbol in the test">Trades</th><th>Win rate</th><th title="This strategy on this symbol, after costs">Strategy return</th><th title="Buying on the first test day and holding">Holding it</th>
+      <th title="How many of the 23 strategies are in a long position on this symbol now">Long now</th></tr></thead><tbody>
+    ${v.map((r) => `<tr data-sym="${esc(r.symbol)}"><td><b>${esc(r.symbol)}</b></td><td>${sigChip(r.signal)}</td><td>${esc(r.title)}</td><td class="n">${fmt(r.close)}</td>
+      <td class="n">${fmt0(r.trades)}</td><td class="n">${isNum(r.win_rate) ? fmt0(r.win_rate * 100) + "%" : "–"}</td>${frCell(r.total_return)}${frCell(r.bh_return)}
+      <td class="n">${fmt0(r.long_count)}<span class="muted">/${fmt0(r.tested)}</span></td></tr>`).join("")}</tbody></table></div>
+    <div class="muted small" style="margin-top:6px">Click a row for the symbol's full breakdown, with all 23 strategies.</div>`;
+}
+
+const SUM_SORTS = { beat_bh: "Beat holding most often", median_return: "Best typical return", win_rate: "Highest win rate", number: "Catalogue order" };
+function renderStrategySummary() {
+  const D = S.strat, f = S.sf, key = f.sumSort;
+  const rows = (D.summary || []).slice().sort((a, b) => (key === "number" ? a.number - b.number : (Number(b[key]) || -1e9) - (Number(a[key]) || -1e9)));
+  const m = D.meta || {};
+  $("#sf-summary").innerHTML = `<div class="filters" style="position:static;margin-top:0"><select id="sf-sumsort">${Object.entries(SUM_SORTS).map(([k, l]) => `<option value="${k}" ${k === key ? "selected" : ""}>${l}</option>`).join("")}</select>
+      <span class="muted small">Each strategy on each of the ${fmt0(m.symbols)} symbols, ${esc(shortDate(m.from_date))} → ${esc(shortDate(m.to_date))}, bought at the next open, after costs. Click a row to see its signals above.</span></div>
+    <div class="table-wrap"><table><thead><tr><th>Strategy</th><th>Type</th><th title="Share of symbols where the strategy made more than holding the stock">Beat holding</th>
+      <th title="Middle result across the symbols">Typical return</th><th title="Typical return from holding the same symbols">Holding</th><th>Win rate</th><th>Trades</th>
+      <th title="Share of days in a position">Time in market</th><th>Long now</th><th>Today</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr data-strat="${esc(r.strategy)}"><td><b>${esc(r.title)}</b> <span class="muted small">#${r.number}</span></td><td class="small muted">${esc(r.category)}</td>
+      <td><div class="row"><div class="bar" style="width:90px"><i style="width:${(r.beat_bh || 0) * 100}%;background:${r.beat_bh >= 0.5 ? "var(--green)" : "var(--amber)"}"></i></div>${fmt0((r.beat_bh || 0) * 100)}%</div></td>
+      ${frCell(r.median_return)}${frCell(r.median_bh_return)}<td class="n">${isNum(r.win_rate) ? fmt0(r.win_rate * 100) + "%" : "–"}</td><td class="n">${fmt0(r.trades)}</td>
+      <td class="n">${fmt0((r.exposure || 0) * 100)}%</td><td class="n">${fmt0(r.long_now)}</td>
+      <td>${r.buys_today ? `<span class="chip g">▲ ${r.buys_today}</span>` : ""} ${r.sells_today ? `<span class="chip r">▼ ${r.sells_today}</span>` : ""}</td></tr>`).join("")}</tbody></table></div>`;
+  $("#sf-sumsort").onchange = (e) => { f.sumSort = e.target.value; renderStrategySummary(); };
+  $("#sf-summary tbody").onclick = (e) => {
+    const tr = e.target.closest("tr[data-strat]"); if (!tr) return;
+    f.strat = tr.dataset.strat; f.side = "all"; renderStrategies();
+    $("#sf-list").scrollIntoView({ behavior: "smooth", block: "start" });
+  };
+}
+
+function strategySection(sym, rows, m) {
+  const long = rows.filter((r) => r.position === 1).length;
+  const today = rows.filter((r) => r.signal !== 0);
+  const now = (r) => {
+    if (!r.last_signal) return `<span class="muted">No signal yet</span>`;
+    const when = `since ${esc(shortDate(r.last_signal_date))}`;
+    return r.position === 1 ? `<span class="up">Long</span> ${when}${isNum(r.open_trade_return) ? ` <span class="${r.open_trade_return >= 0 ? "up" : "down"}">(${fr(r.open_trade_return)})</span>` : ""}`
+      : `<span class="muted">Out</span> ${when}`;
+  };
+  return `<section><h4>📐 Classic strategies: <b>${long} of ${rows.length}</b> long now${today.length ? ` · ${today.filter((r) => r.signal === 1).length} buy, ${today.filter((r) => r.signal === -1).length} sell today` : ""}</h4>
+    <div class="small muted" style="margin-bottom:6px">Where each classic indicator rule stands on ${esc(sym)} at the last close, and how it did on ${esc(sym)} since ${esc(shortDate(m.from_date || (rows[0] && rows[0].from_date)))}:
+      bought at the next day's open, ${costText(m)} costs, next to holding ${esc(sym)} (${fr(rows[0] && rows[0].bh_return)}). These rules hold the stock or cash, never short. A short test: a second opinion, not proof.</div>
+    <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>Strategy</th><th>Now</th><th>Today</th><th>Trades</th><th>Win rate</th><th>Return</th></tr></thead><tbody>
+    ${rows.map((r) => `<tr style="cursor:default"><td>${esc(r.title)}</td><td class="small">${now(r)}</td><td>${sigChip(r.signal)}</td><td class="n">${fmt0(r.trades)}</td>
+      <td class="n">${isNum(r.win_rate) ? fmt0(r.win_rate * 100) + "%" : "–"}</td>${frCell(r.total_return)}</tr>`).join("")}</tbody></table></div>
+    <div class="muted small" style="margin-top:6px">All signals on every stock: the <a href="#" data-goto="strategies">📐 Strategies</a> tab.</div></section>`;
 }
 
 function levelsFor(f, s, cm, a, bull) {
@@ -1521,7 +1634,7 @@ $("#intro-close").onclick = () => { localStorage.setItem("introSeen", "1"); $("#
 (async function init() {
   await pollStatus();
   const want = location.hash.slice(1);
-  switchTab(["live", "paper", "plan", "commodities", "track", "logs", "health"].includes(want) ? want : S.status && S.status.market_open ? "live" : "plan");
+  switchTab(["live", "paper", "plan", "strategies", "commodities", "track", "logs", "health"].includes(want) ? want : S.status && S.status.market_open ? "live" : "plan");
   setInterval(pollStatus, 3000);
   setInterval(() => { if (!document.hidden && S.tab === "live") loadLive(); }, 2000);
   setInterval(() => { if (!document.hidden && S.tab === "logs") loadLogs(); }, 5000);

@@ -241,6 +241,18 @@ def test_a_stock_trades_again_only_after_its_trade_closes_in_profit():
     assert "again" in [c for c, _, _ in paper.what_ifs(replace(r, again_after_win=False))]
 
 
+def test_a_level_is_judged_only_on_alerts_cheap_enough_to_take():
+    a = pd.DataFrame([{"level": "ORB", "entry": 100.0, "stop_loss": 80.0, "lot_size": 50, "r_net": 0.5},   # ~10% of 1R
+                      {"level": "ORB", "entry": 100.0, "stop_loss": 99.5, "lot_size": 50, "r_net": -1.5},  # costs > 1R
+                      {"level": "PDH", "entry": 100.0, "stop_loss": 80.0, "lot_size": 50, "r_net": -0.2}])
+    r = replace(RULES, max_cost_r=0.2)
+    assert list(paper.takeable(a, r)) == [True, False, True]
+    assert paper.level_edge(a)["ORB"] == {"n": 2, "avg_r": -0.5}                     # every alert
+    assert paper.level_edge(a, r)["ORB"] == {"n": 1, "avg_r": 0.5}                   # only the ones it can take
+    assert paper.level_edge(a, r)["PDH"]["avg_r"] == -0.2
+    assert "cheap enough to take" in " ".join(paper.describe(r))
+
+
 def test_track_record_needs_enough_alerts_and_takes_winning_levels():
     d = Day(RULES, "2026-12-10")
     assert d.decide(SIG, TEN, {"ORB": {"n": 5, "avg_r": -0.5}})[0] > 0          # too few to judge
@@ -346,9 +358,9 @@ def test_paper_test_is_walk_forward(alert_test_home, monkeypatch):
     seen = []
     real = paper.level_edge
 
-    def spy(df):
+    def spy(df, rules=None):
         seen.append(df["date"].max() if len(df) else None)
-        return real(df)
+        return real(df, rules)
 
     monkeypatch.setattr(paper, "level_edge", spy)
     alerts = paper.priced_alerts(store, cfg)

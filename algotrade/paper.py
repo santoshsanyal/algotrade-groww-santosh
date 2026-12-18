@@ -174,8 +174,9 @@ def describe(r: Rules) -> list[str]:
     """The rules in plain words (dashboard and CLI)."""
     lv = ", ".join(LEVEL_NAMES[k] for k in r.levels) or "none"
     out = [f"Takes only these alerts: {lv}." + ("" if "MOVE" in r.levels else " Fast moves are left out: buying after a big move is riskier."),
-           (f"Skips a level whose past alerts lost money after costs in the alert test (judged once it has "
-            f"{r.min_track_alerts}+ past alerts)." if r.use_track_record else "Doesn't look at the alert test's track record."),
+           (f"Skips a level whose past alerts lost money after costs in the alert test, counting only the alerts cheap "
+            f"enough to take (judged once it has {r.min_track_alerts}+ of them)." if r.use_track_record
+            else "Doesn't look at the alert test's track record."),
            f"Every trade has a stop-loss. It is sized so the stop-loss costs at most {rupee(r.risk_per_trade)} with "
            f"slippage and charges" + (f", even if the price jumps {r.gap_allowance_r:g}R past the stop before it sells"
                                       if r.gap_allowance_r > 0 else "")
@@ -484,7 +485,7 @@ class Day:
                 return 0, f"A {u} paper trade is still open.", "symbol"
             if any(p.net() <= 0 for p in mine):
                 return 0, f"Already traded {u} today and it didn't close in profit.", "symbol"
-        cost_1r = charges(entry * lot, entry * lot, 2, r.brokerage) + 2 * r.slippage * entry * lot
+        cost_1r = round_trip_cost(entry, lot, r)
         if cost_1r > r.max_cost_r * (entry - stop) * lot:
             return 0, (f"Charges and slippage (about {rupee(cost_1r)} a lot) would eat more than {r.max_cost_r:.0%} of the "
                        f"planned {rupee((entry - stop) * lot)} risk."), "costs"
@@ -524,11 +525,28 @@ class Day:
         return p
 
 
-def level_edge(alerts: pd.DataFrame) -> dict:
-    """{level: {"n", "avg_r"}} from priced alert-test rows (r_net = R after slippage and charges)."""
+def round_trip_cost(entry: float, lot: int, r: Rules) -> float:
+    """Charges and slippage of buying and selling 1 lot at `entry` (the cost check compares it with 1R)."""
+    return charges(entry * lot, entry * lot, 2, r.brokerage) + 2 * r.slippage * entry * lot
+
+
+def takeable(alerts: pd.DataFrame, r: Rules) -> pd.Series:
+    """True for the alerts cheap enough for these rules to take (charges and slippage within max_cost_r of 1R)."""
+    e, st, lot = (pd.to_numeric(alerts[c], errors="coerce") for c in ("entry", "stop_loss", "lot_size"))
+    cost = pd.Series([round_trip_cost(x, n, r) if pd.notna(x) and pd.notna(n) else float("nan") for x, n in zip(e, lot)],
+                     index=alerts.index, dtype=float)
+    return cost <= r.max_cost_r * (e - st) * lot
+
+
+def level_edge(alerts: pd.DataFrame, rules: Rules | None = None) -> dict:
+    """{level: {"n", "avg_r"}} from priced alert-test rows (r_net = R after slippage and charges). With `rules`, a
+    level is judged only on the alerts those rules could take: alerts the cost check skips anyway (stops so close
+    that charges eat the trade) don't sink a level whose other alerts made money."""
     if alerts is None or alerts.empty or "r_net" not in alerts:
         return {}
     a = alerts[pd.to_numeric(alerts["r_net"], errors="coerce").notna()]
+    if rules is not None and {"entry", "stop_loss", "lot_size"} <= set(a.columns):
+        a = a[takeable(a, rules)]
     return {str(k): {"n": int(len(g)), "avg_r": round(float(g["r_net"].astype(float).mean()), 3)}
             for k, g in a.groupby("level")}
 
@@ -607,7 +625,7 @@ class PaperTrader:
         self._chain_at: dict[int, float] = {}
         self._price_misses: dict[int, int] = {}
         try:
-            self.edge = level_edge(priced_alerts(store, cfg))
+            self.edge = level_edge(priced_alerts(store, cfg), self.rules)
         except Exception as e:
             log.warning("Paper trading: the alert test's track record could not be read (%s).", e)
         self.restore(now or now_ist())
@@ -876,7 +894,7 @@ def _replay(alerts: pd.DataFrame, paths: dict, rules: Rules, walk_forward: bool 
     a = alerts.assign(t_epoch=pd.to_datetime(alerts["time"], utc=True).astype("int64") // 10**9).sort_values("t_epoch")
     days = sorted(a["date"].unique())
     for d in days:
-        edge = level_edge(a[a["date"] < d]) if (walk_forward and rules.use_track_record) else None
+        edge = level_edge(a[a["date"] < d], rules) if (walk_forward and rules.use_track_record) else None
         day = Day(rules, d)
         bars: dict[int, list] = {}
         pos: dict[int, int] = {}
@@ -988,13 +1006,14 @@ def track_record(store, cfg: dict) -> dict:
         ran = json.loads(meta_t["json"].iloc[0]).get("ran_at") if not meta_t.empty else None
     except Exception:
         ran = None
-    key = (ran, rules.capital, rules.risk_per_trade, rules.gap_allowance_r, id(store))
+    key = (ran, rules.capital, rules.risk_per_trade, rules.gap_allowance_r, rules.max_cost_r, rules.slippage,
+           rules.brokerage, id(store))
     if key not in _track_cache:
         out = {"edge": {}, "lot_fit": {"alerts": 0}}
         if ran:
             a = priced_alerts(store, cfg)
             if not a.empty:
-                out = {"edge": level_edge(a), "lot_fit": lot_fit(a, rules)}
+                out = {"edge": level_edge(a, rules), "lot_fit": lot_fit(a, rules)}
         _track_cache.clear()
         _track_cache[key] = out
     return _track_cache[key]
@@ -1046,7 +1065,7 @@ def paper_test(store, cfg: dict) -> dict:
             "trades", "wins", "losses", "net", "avg_r", "worst_day", "largest_loss", "max_drawdown")},
             **_r_summary(taken, split)})
     out = {"state": "done", "meta": meta, "rules": describe(rules),
-           "warnings": warnings(rules) + level_warnings(rules, level_edge(alerts)),
+           "warnings": warnings(rules) + level_warnings(rules, level_edge(alerts, rules)),
            "alerts": int(len(alerts)), "days": int(alerts["date"].nunique()), "main": main, "variants": res,
            "what_ifs": tried, "split_day": split, "lot_fit": lot_fit(alerts, rules),
            "risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss),

@@ -136,6 +136,37 @@ def warnings(r: Rules) -> list[str]:
     return out
 
 
+def level_warnings(r: Rules, edge: dict, fit: dict | None = None) -> list[str]:
+    """When the alert test's record or the lot sizes leave nothing (or almost nothing) to paper trade."""
+    out = []
+    if not r.levels:
+        out.append("No alert types are ticked in the paper rules, so no alert is taken. Tick at least one.")
+    elif r.use_track_record:
+        def judged(k):
+            e = edge.get(k)
+            return e if e and e["n"] >= r.min_track_alerts else None
+        blocked = [k for k in r.levels if judged(k) and judged(k)["avg_r"] <= 0]
+        if len(blocked) == len(r.levels):
+            lost = ", ".join(f"{LEVEL_NAMES.get(k, k)} {edge[k]['avg_r']:+.2f}R" for k in blocked)
+            msg = (f"No alert can be paper traded with these rules. Every alert type you ticked lost money after costs in "
+                   f"the alert test ({lost} per alert), and \"Skip levels that lost money\" is on.")
+            good = [k for k in ALL_LEVELS if k not in r.levels and judged(k) and judged(k)["avg_r"] > 0]
+            if good:
+                made = ", ".join(f"{LEVEL_NAMES.get(k, k)} ({edge[k]['avg_r']:+.2f}R)" for k in good)
+                msg += (f" {made} made money and isn't ticked: tick it in the paper rules, or untick that box to watch "
+                        "trades on the others (expect them to lose).")
+            else:
+                msg += " Untick that box to watch trades anyway, but expect them to lose."
+            out.append(msg)
+    f = fit or {}
+    if f.get("alerts") and f["fit_both"] < 0.25 * f["alerts"]:
+        out.append(f"Only {f['fit_both']:,} of {f['alerts']:,} past alerts ({100 * f['fit_both'] / f['alerts']:.0f}%) fit 1 lot "
+                   f"at your limits. A typical lot cost {rupee(f['median_lot_cost'])} (your capital: {rupee(r.capital)}) "
+                   f"and lost {rupee(f['median_lot_loss'])} at its stop-loss (your risk per trade: {rupee(r.risk_per_trade)}), "
+                   "so most alerts are skipped for size.")
+    return out
+
+
 def describe(r: Rules) -> list[str]:
     """The rules in plain words (dashboard and CLI)."""
     lv = ", ".join(LEVEL_NAMES[k] for k in r.levels) or "none"
@@ -754,6 +785,7 @@ class PaperTrader:
 def account_view(store, cfg: dict, now: datetime | None = None, limit: int = 500) -> dict:
     rules = rules_from(cfg)
     now = now or now_ist()
+    tr = track_record(store, cfg)
     rows = store.paper_rows()
     taken, skipped = [], []
     for r in rows.itertuples(index=False):
@@ -786,7 +818,10 @@ def account_view(store, cfg: dict, now: datetime | None = None, limit: int = 500
     s = stats(taken)
     closed_today = [p for p in book.taken if p.status == "closed"]
     return {
-        "enabled": rules.enabled, "rules": describe(rules), "warnings": warnings(rules), "settings": paper_settings(cfg),
+        "enabled": rules.enabled, "rules": describe(rules), "settings": paper_settings(cfg),
+        "warnings": warnings(rules) + (level_warnings(rules, tr["edge"], tr["lot_fit"]) if rules.enabled else []),
+        "track": {k: {**v, "skipped": bool(rules.use_track_record and v["n"] >= rules.min_track_alerts and v["avg_r"] <= 0)}
+                  for k, v in tr["edge"].items()},
         "limits": {"risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss),
                    "max_trades": rules.max_trades, "max_open": rules.max_open, "capital": rules.capital},
         "day": {"day": shown, "is_today": shown == today, "realised": round(book.realised(), 2),
@@ -928,6 +963,28 @@ def lot_fit(alerts: pd.DataFrame, rules: Rules) -> dict:
 
 
 _test_cache: dict = {}
+_track_cache: dict = {}
+
+
+def track_record(store, cfg: dict) -> dict:
+    """The alert test's record per level and how many alerts 1 lot fits, at the current settings (cached per alert
+    test run and limits: the dashboard asks every few seconds)."""
+    rules = rules_from(cfg)
+    try:
+        meta_t = store.plan_table("alert_test_meta")
+        ran = json.loads(meta_t["json"].iloc[0]).get("ran_at") if not meta_t.empty else None
+    except Exception:
+        ran = None
+    key = (ran, rules.capital, rules.risk_per_trade, rules.gap_allowance_r, id(store))
+    if key not in _track_cache:
+        out = {"edge": {}, "lot_fit": {"alerts": 0}}
+        if ran:
+            a = priced_alerts(store, cfg)
+            if not a.empty:
+                out = {"edge": level_edge(a), "lot_fit": lot_fit(a, rules)}
+        _track_cache.clear()
+        _track_cache[key] = out
+    return _track_cache[key]
 
 
 def paper_test(store, cfg: dict) -> dict:
@@ -975,7 +1032,8 @@ def paper_test(store, cfg: dict) -> dict:
         tried.append({"code": code, "name": name, **{k: s[k] for k in (
             "trades", "wins", "losses", "net", "avg_r", "worst_day", "largest_loss", "max_drawdown")},
             **_r_summary(taken, split)})
-    out = {"state": "done", "meta": meta, "rules": describe(rules), "warnings": warnings(rules),
+    out = {"state": "done", "meta": meta, "rules": describe(rules),
+           "warnings": warnings(rules) + level_warnings(rules, level_edge(alerts)),
            "alerts": int(len(alerts)), "days": int(alerts["date"].nunique()), "main": main, "variants": res,
            "what_ifs": tried, "split_day": split, "lot_fit": lot_fit(alerts, rules),
            "risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss),

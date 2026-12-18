@@ -74,6 +74,7 @@ SETTING_KEYS = {
     "paper_use_track_record": ("paper", "use_track_record", _bool),
     "paper_last_entry": ("paper", "last_entry", _hhmm),
     "paper_stop_after_losses": ("paper", "stop_after_losses", _int0),
+    "paper_again_after_win": ("paper", "again_after_win", _bool),
     "paper_breakeven_at_r": ("paper", "breakeven_at_r", _float0),
     "paper_book_half": ("paper", "book_half", _bool),
     "paper_trail_r": ("paper", "trail_r", _float0),

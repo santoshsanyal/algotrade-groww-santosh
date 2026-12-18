@@ -150,7 +150,7 @@ def test_every_skip_reason(case, code):
     elif case == "open":
         take(sig={"underlying": "BANKNIFTY"}, lots=1, day=d)
     elif case == "symbol":
-        _closed(d, "NIFTY", +1)
+        _closed(d, "NIFTY", -1)
     elif case == "max_trades":
         d = Day(replace(r, stop_after_losses=0), "2026-12-10")
         _closed(d, "A", +1), _closed(d, "B", -1)
@@ -220,6 +220,25 @@ def test_trade_money_adds_up():
     v = p.view()
     assert v["exit_avg"] is not None and v["orders"] == 3
     assert v["gross"] - v["slippage"] - v["charges"] == pytest.approx(v["net"], abs=0.05)
+
+
+def test_a_stock_trades_again_only_after_its_trade_closes_in_profit():
+    r = replace(RULES, max_trades=5, max_open=2)
+    d, p = take(r, lots=1, day=Day(r, "2026-12-10"))
+    lots, why, code = d.decide(SIG, TEN)
+    assert lots == 0 and code == "symbol" and "still open" in why                  # not while it is open
+    bar(p, 100, 113, 100, 112)                                                     # target: closed in profit
+    assert p.status == "closed" and p.net() > 0
+    assert d.decide(SIG, TEN)[0] > 0                                               # a win: NIFTY again
+    lost = Day(r, "2026-12-10")
+    _closed(lost, "NIFTY", -1)
+    lots, why, code = lost.decide(SIG, TEN)
+    assert lots == 0 and code == "symbol" and "didn't close in profit" in why
+    off = Day(replace(r, again_after_win=False), "2026-12-10")
+    _closed(off, "NIFTY", +1)
+    assert off.decide(SIG, TEN)[:3:2] == (0, "symbol")                             # rule off: one per symbol
+    assert "again once its trade closes in profit" in " ".join(paper.describe(r))
+    assert "again" in [c for c, _, _ in paper.what_ifs(replace(r, again_after_win=False))]
 
 
 def test_track_record_needs_enough_alerts_and_takes_winning_levels():
@@ -394,6 +413,37 @@ def test_paper_report_runs_read_only(home, capsys):  # noqa: F811
     assert rep["gaps"]["trades"] == 4 and rep["rupees_10k_rules"]["capital"] == 10000
     assert "What if" in capsys.readouterr().out
     assert (home / cfg["storage"]["sqlite_path"]).stat().st_mtime == before
+
+
+def test_warns_when_no_ticked_alert_type_can_pass():
+    bad = {k: {"n": 400, "avg_r": -0.1} for k in ("ORB", "PDH", "PDL", "RANGE")}
+    w = paper.level_warnings(RULES, {**bad, "MOVE": {"n": 389, "avg_r": 0.108}})
+    assert len(w) == 1 and w[0].startswith("No alert can be paper traded") and "Fast move (+0.11R)" in w[0]
+    assert "isn't ticked" in w[0]
+    assert paper.level_warnings(RULES, {**bad, "PDL": {"n": 400, "avg_r": 0.02}}) == []          # one can pass
+    assert paper.level_warnings(RULES, {**bad, "PDL": {"n": 5, "avg_r": -0.5}}) == []            # too few to judge
+    assert paper.level_warnings(replace(RULES, use_track_record=False), bad) == []
+    assert "expect them to lose" in paper.level_warnings(RULES, bad)[0]                         # nothing better to tick
+    assert paper.level_warnings(replace(RULES, levels=()), {})[0].startswith("No alert types are ticked")
+    fit = {"alerts": 4552, "fit_both": 20, "fit_cash": 963, "fit_risk": 23, "median_lot_cost": 16415, "median_lot_loss": 1964}
+    small = paper.level_warnings(replace(RULES, capital=10000, risk_per_trade=1000), {}, fit)
+    assert len(small) == 1 and "Only 20 of 4,552 past alerts" in small[0] and "₹16,415" in small[0]
+
+
+def test_paper_tab_says_why_nothing_is_taken(home):  # noqa: F811
+    """The person's case: every ticked level lost money in the alert test and fast moves made money."""
+    alerts, paths = [], {}
+    for i in range(125):
+        kind = ("ORB", "PDH", "PDL", "RANGE", "MOVE")[i % 5]
+        win = kind == "MOVE"
+        alerts.append(_alert(i, 3 + i % 20, 10, 0, 100.0, 90.0, 115.0 if win else 92.0, kind=kind))
+        paths[i] = [[int(datetime(2026, 11, 3 + i % 20, 10, 5, tzinfo=IST).timestamp()), 100, 101, 95, 96]]
+    cfg, store = _store_with_alerts(home, alerts, paths)
+    v = paper.account_view(store, cfg, now=datetime(2026, 12, 18, 9, 40, tzinfo=IST))
+    assert any(w.startswith("No alert can be paper traded") and "Fast move" in w for w in v["warnings"])
+    assert v["track"]["ORB"]["skipped"] and not v["track"]["MOVE"]["skipped"] and v["track"]["MOVE"]["avg_r"] > 0
+    cfg2 = config.apply_settings(config.load_config(), {"paper_levels": ["ORB", "MOVE"]})
+    assert not any(w.startswith("No alert can") for w in paper.account_view(store, cfg2, now=datetime(2026, 12, 18, 9, 40, tzinfo=IST))["warnings"])
 
 
 def test_paper_test_without_paths_or_alert_test(home):  # noqa: F811

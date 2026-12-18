@@ -58,7 +58,8 @@ paper:                      # 🧾 Paper trading: simulated trades on the live a
   use_track_record: true    # skip a level whose past alerts lost money after costs in the alert test...
   min_track_alerts: 20      # ...once it has at least this many past alerts
   last_entry: "14:30"       # no new paper trades after this; open ones are sold at session.square_off_by
-  one_per_symbol: true      # at most one paper trade per symbol a day
+  one_per_symbol: true      # at most one paper trade per symbol a day...
+  again_after_win: true     # ...except that a symbol may trade again once its trades that day closed in profit
   stop_after_losses: 2      # losing trades in a row that end the day (0 = off)
   max_cost_r: 0.5           # skip when charges + slippage would eat more than this share of 1R (0.2 = 20%)
   max_lots: 10              # lots a trade at most (0 = no cap): big orders don't fill at the alert's price

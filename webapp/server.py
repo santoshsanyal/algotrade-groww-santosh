@@ -314,6 +314,7 @@ class PaperSettings(BaseModel):
     paper_use_track_record: Optional[bool] = None
     paper_last_entry: Optional[str] = None
     paper_stop_after_losses: Optional[int] = Field(None, ge=0, le=20)
+    paper_again_after_win: Optional[bool] = None
     paper_breakeven_at_r: Optional[float] = Field(None, ge=0, le=10)
     paper_book_half: Optional[bool] = None
     paper_trail_r: Optional[float] = Field(None, ge=0, le=10)
@@ -327,7 +328,8 @@ class PaperSettings(BaseModel):
 
 PAPER_KEYS = ("paper_enabled", "paper_levels", "paper_use_track_record", "paper_last_entry", "paper_stop_after_losses",
               "paper_breakeven_at_r", "paper_book_half", "paper_trail_r", "paper_target_r", "max_trades_per_day",
-              "max_open_positions", "paper_max_cost_r", "paper_max_lots", "paper_gap_allowance_r")
+              "max_open_positions", "paper_max_cost_r", "paper_max_lots", "paper_gap_allowance_r",
+              "paper_again_after_win")
 
 
 @app.post("/api/paper/settings")

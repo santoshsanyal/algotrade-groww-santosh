@@ -1481,6 +1481,7 @@ function paperRulesForm(P) {
         <div class="small"><label class="row" style="justify-content:space-between">Trades a day <input type="number" name="max_trades_per_day" min="1" max="50" value="${esc(L.max_trades)}" style="width:70px"></label>
           <label class="row" style="justify-content:space-between">Open at a time <input type="number" name="max_open_positions" min="1" max="20" value="${esc(L.max_open)}" style="width:70px"></label>
           <label class="row" style="justify-content:space-between">Stop after losses in a row <input type="number" name="paper_stop_after_losses" min="0" max="20" value="${esc(s.stop_after_losses)}" style="width:70px"></label>
+          <label class="row" style="gap:6px" title="One trade per stock a day, but a stock can be traded again once its trade that day has closed in profit"><input type="checkbox" name="paper_again_after_win" ${s.again_after_win ? "checked" : ""}> Trade a stock again after a win</label>
           <label class="row" style="justify-content:space-between">No new trades after <input type="text" name="paper_last_entry" value="${esc(s.last_entry)}" style="width:70px" pattern="\\d{1,2}:\\d{2}"></label></div>
         <div class="small"><label class="row" style="justify-content:space-between">Break-even at +R (0 = off) <input type="number" name="paper_breakeven_at_r" min="0" max="10" step="0.25" value="${esc(s.breakeven_at_r)}" style="width:70px"></label>
           <label class="row" style="gap:6px"><input type="checkbox" name="paper_book_half" ${s.book_half ? "checked" : ""}> Book half there (2+ lots)</label>
@@ -1550,6 +1551,7 @@ async function savePaperRules(e) {
     paper_use_track_record: F.paper_use_track_record.checked, max_trades_per_day: num("max_trades_per_day"), max_open_positions: num("max_open_positions"),
     paper_stop_after_losses: num("paper_stop_after_losses"), paper_last_entry: F.paper_last_entry.value, paper_breakeven_at_r: num("paper_breakeven_at_r"),
     paper_book_half: F.paper_book_half.checked, paper_trail_r: num("paper_trail_r"), paper_target_r: num("paper_target_r"),
+    paper_again_after_win: F.paper_again_after_win.checked,
     paper_max_cost_r: num("paper_max_cost_pct") / 100, paper_max_lots: num("paper_max_lots"), paper_gap_allowance_r: num("paper_gap_allowance_r") };
   try {
     const r = await api("/api/paper/settings", { method: "POST", body: JSON.stringify(body) });

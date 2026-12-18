@@ -291,10 +291,12 @@ def test_paper_trades_page(client, monkeypatch):
     assert o["premium"] > 0 and o["qty"] == o["lots"] * o["lot_size"] and o["expiry"]           # every detail of a trade
     r = client.post("/api/paper/settings", json={"paper_levels": ["ORB", "MOVE"], "paper_trail_r": 0,
                                                  "max_trades_per_day": 3, "paper_last_entry": "13:5",
-                                                 "paper_max_cost_r": 0.2, "paper_max_lots": 4}).json()
+                                                 "paper_max_cost_r": 0.2, "paper_max_lots": 4,
+                                                 "paper_again_after_win": False}).json()
     assert r["saved"] and r["restarted"] and calls == ["stop", "start"]
     assert r["settings"]["levels"] == ["ORB", "MOVE"] and r["settings"]["trail_r"] == 0 and r["settings"]["last_entry"] == "13:05"
     assert client.get("/api/paper").json()["limits"]["max_trades"] == 3
     assert r["settings"]["max_cost_r"] == 0.2 and r["settings"]["max_lots"] == 4
+    assert r["settings"]["again_after_win"] is False and not any("again once" in x for x in r["rules"])
     assert client.post("/api/paper/settings", json={"paper_last_entry": "lunch"}).status_code == 400
     assert client.post("/api/paper/settings", json={"max_trades_per_day": 0}).status_code == 422

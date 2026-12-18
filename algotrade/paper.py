@@ -45,7 +45,8 @@ LEVEL_NAMES = {"ORB": "Opening range", "PDH": "Yesterday's high", "PDL": "Yester
                "RANGE": "Tight 1-hour range", "MOVE": "Fast move"}
 ALL_LEVELS = tuple(LEVEL_NAMES)
 DEFAULTS = {"enabled": True, "levels": ["ORB", "PDH", "PDL", "RANGE"], "use_track_record": True,
-            "min_track_alerts": 20, "last_entry": "14:30", "one_per_symbol": True, "stop_after_losses": 2,
+            "min_track_alerts": 20, "last_entry": "14:30", "one_per_symbol": True, "again_after_win": True,
+            "stop_after_losses": 2,
             "max_cost_r": 0.5, "breakeven_at_r": 1.0, "book_half": True, "trail_r": 1.0, "target_r": 2.0,
             "max_lots": 10, "gap_allowance_r": 0.25, "poll_seconds": 3}
 TICK = 0.05                     # option price step on NSE
@@ -75,6 +76,7 @@ class Rules:
     last_entry: time = time(14, 30)
     exit_by: time = time(15, 10)
     one_per_symbol: bool = True
+    again_after_win: bool = True           # with one_per_symbol: a symbol may trade again once its trades today closed in profit
     max_cost_r: float = 0.5                # skip when charges + slippage eat more than this share of 1R
     max_lots: int = 10                     # lots a trade at most (0 = no cap): big sizes don't fill at the alert price
     gap_allowance_r: float = 0.25          # size for a stop that fills this many R lower (the price jumps past it)
@@ -107,7 +109,8 @@ def rules_from(cfg: dict) -> Rules:
         use_track_record=bool(p["use_track_record"]), min_track_alerts=max(1, int(p["min_track_alerts"])),
         last_entry=parse_hhmm(str(p["last_entry"])),
         exit_by=parse_hhmm((cfg.get("session") or {}).get("square_off_by", "15:10")),
-        one_per_symbol=bool(p["one_per_symbol"]), max_cost_r=float(p["max_cost_r"]),
+        one_per_symbol=bool(p["one_per_symbol"]), again_after_win=bool(p["again_after_win"]),
+        max_cost_r=float(p["max_cost_r"]),
         max_lots=max(0, int(p["max_lots"])), gap_allowance_r=max(0.0, float(p["gap_allowance_r"])),
         breakeven_at_r=max(0.0, float(p["breakeven_at_r"])), book_half=bool(p["book_half"]),
         trail_r=max(0.0, float(p["trail_r"])), target_r=max(0.5, float(p["target_r"])),
@@ -181,7 +184,8 @@ def describe(r: Rules) -> list[str]:
            f"Daily loss limit {rupee(r.daily_max_loss)}: a new trade must fit in what is left, counting open trades at "
            f"their stop-loss. Once it is used up, no more trades that day.",
            f"At most {r.max_trades} trade{'s' if r.max_trades != 1 else ''} a day and {r.max_open} open at a time"
-           + (", one per symbol" if r.one_per_symbol else "") + "."
+           + ((", one per symbol" + (" (again once its trade closes in profit)" if r.again_after_win else ""))
+              if r.one_per_symbol else "") + "."
            + (f" Stops for the day after {r.stop_after_losses} losing trade{'s' if r.stop_after_losses != 1 else ''} in a row." if r.stop_after_losses else ""),
            f"Skips a trade when charges and slippage would eat more than {r.max_cost_r:.0%} of 1R.",
            f"Never spends more than your {rupee(r.capital)} capital on option premiums."]
@@ -472,8 +476,14 @@ class Day:
         if len(self.open()) >= r.max_open:
             return 0, f"{len(self.open())} paper trade{'s are' if len(self.open()) > 1 else ' is'} already open (your limit is {r.max_open} at a time).", "max_open"
         u = sig.get("underlying")
-        if r.one_per_symbol and any(p.underlying == u for p in self.taken):
-            return 0, f"Already traded {u} today.", "symbol"
+        mine = [p for p in self.taken if p.underlying == u]
+        if r.one_per_symbol and mine:
+            if not r.again_after_win:
+                return 0, f"Already traded {u} today.", "symbol"
+            if any(p.status == "open" for p in mine):
+                return 0, f"A {u} paper trade is still open.", "symbol"
+            if any(p.net() <= 0 for p in mine):
+                return 0, f"Already traded {u} today and it didn't close in profit.", "symbol"
         cost_1r = charges(entry * lot, entry * lot, 2, r.brokerage) + 2 * r.slippage * entry * lot
         if cost_1r > r.max_cost_r * (entry - stop) * lot:
             return 0, (f"Charges and slippage (about {rupee(cost_1r)} a lot) would eat more than {r.max_cost_r:.0%} of the "
@@ -926,6 +936,9 @@ def what_ifs(rules: Rules) -> list[tuple[str, str, Rules]]:
         changes.append(("cost10", "Skip when costs are over 10% of the planned loss", lambda r: replace(r, max_cost_r=0.1)))
     if rules.last_entry > time(13, 0):
         changes.append(("before1", "No new trades after 1:00 PM", lambda r: replace(r, last_entry=time(13, 0))))
+    if rules.one_per_symbol and not rules.again_after_win:
+        changes.append(("again", "Trade a stock again once its trade closes in profit",
+                        lambda r: replace(r, again_after_win=True)))
     out = [("now", "Your rules as they are", rules)] + [(c, n, f(rules)) for c, n, f in changes]
     together = [(c, f) for c, _, f in changes if not (c == "cost20" and any(x[0] == "cost10" for x in changes))]
     if len(together) >= 2:

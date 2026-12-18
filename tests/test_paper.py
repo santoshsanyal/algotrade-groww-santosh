@@ -150,7 +150,7 @@ def test_every_skip_reason(case, code):
     elif case == "open":
         take(sig={"underlying": "BANKNIFTY"}, lots=1, day=d)
     elif case == "symbol":
-        _closed(d, "NIFTY", +1)
+        _closed(d, "NIFTY", -1)
     elif case == "max_trades":
         d = Day(replace(r, stop_after_losses=0), "2026-12-10")
         _closed(d, "A", +1), _closed(d, "B", -1)
@@ -220,6 +220,25 @@ def test_trade_money_adds_up():
     v = p.view()
     assert v["exit_avg"] is not None and v["orders"] == 3
     assert v["gross"] - v["slippage"] - v["charges"] == pytest.approx(v["net"], abs=0.05)
+
+
+def test_a_stock_trades_again_only_after_its_trade_closes_in_profit():
+    r = replace(RULES, max_trades=5, max_open=2)
+    d, p = take(r, lots=1, day=Day(r, "2026-12-10"))
+    lots, why, code = d.decide(SIG, TEN)
+    assert lots == 0 and code == "symbol" and "still open" in why                  # not while it is open
+    bar(p, 100, 113, 100, 112)                                                     # target: closed in profit
+    assert p.status == "closed" and p.net() > 0
+    assert d.decide(SIG, TEN)[0] > 0                                               # a win: NIFTY again
+    lost = Day(r, "2026-12-10")
+    _closed(lost, "NIFTY", -1)
+    lots, why, code = lost.decide(SIG, TEN)
+    assert lots == 0 and code == "symbol" and "didn't close in profit" in why
+    off = Day(replace(r, again_after_win=False), "2026-12-10")
+    _closed(off, "NIFTY", +1)
+    assert off.decide(SIG, TEN)[:3:2] == (0, "symbol")                             # rule off: one per symbol
+    assert "again once its trade closes in profit" in " ".join(paper.describe(r))
+    assert "again" in [c for c, _, _ in paper.what_ifs(replace(r, again_after_win=False))]
 
 
 def test_track_record_needs_enough_alerts_and_takes_winning_levels():

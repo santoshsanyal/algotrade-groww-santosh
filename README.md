@@ -37,7 +37,8 @@ safety rules, step by step with screenshots.
    same rules are replayed on the alert test's past alerts (walk-forward) with every losing trade listed
    (`python -m algotrade.paper`), with a what-if table that changes one rule at a time and checks both halves of the
    period, and `python -m algotrade.paper_report` explains where the money was made or lost. No rules can promise
-   zero losses; these cap them.
+   zero losses; these cap them. While the market is open, a rule or risk change that adds risk or trades waits until
+   the close (lowering risk applies at once), so a session keeps the rules it started with.
 2. **After 3:35 PM: the next-day plan.** It scores every F&O underlying and **every NSE stock** (series EQ, BE and
    BZ, about 2,000+) on trend, momentum, volatility, volume and OI, and gives entry, stop-loss and target levels, a
    quantity sized to your risk per trade, and a plain-English "why" and "what could go wrong". Nothing is dropped

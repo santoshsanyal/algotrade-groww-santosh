@@ -26,12 +26,12 @@ async function api(path, opts = {}) {
   return body;
 }
 
-function toast(msg, kind = "") {
+function toast(msg, kind = "", ms = 4500) {
   const t = document.createElement("div");
   t.className = "toast " + kind;
   t.innerHTML = msg;
   $("#toasts").appendChild(t);
-  setTimeout(() => t.remove(), 4500);
+  setTimeout(() => t.remove(), ms);
 }
 
 const GRADE = { A: "Strong", B: "Good", C: "Moderate", "-": "Weak" };
@@ -1413,6 +1413,27 @@ function lotFitHTML(T) {
   return `<div class="small ${few ? "" : "muted"}" style="margin:-4px 0 12px">${few ? "⚠️ " : ""}1 lot fits your limits on <b>${fmt0(f.fit_both)}</b> of ${fmt0(f.alerts)} past alerts
     (stop-loss within ${rupee(T.risk_per_trade)}: ${fmt0(f.fit_risk)} · price within your ${rupee(T.capital)} capital: ${fmt0(f.fit_cash)}). A typical lot cost ${rupee(f.median_lot_cost)} and would lose ${rupee(f.median_lot_loss)} at its stop-loss.</div>`;
 }
+function changesText(list) {
+  return (list || []).map((c) => `<b>${esc(c.label)}</b> ${esc(c.old)} → ${esc(c.new)}`).join(" · ");
+}
+function heldText(r) {
+  return `⏳ The market is open, so these changes wait until it closes and start with the next session: ${changesText(r.held)}.`
+    + ((r.applied || []).length ? ` Applied now, because they lower risk: ${changesText(r.applied)}.` : "");
+}
+function pendingHTML(p) {
+  if (!p || !(p.changes || []).length) return "";
+  return `<div class="panel" style="margin-bottom:12px;border-color:var(--amber)"><div class="small"><b>⏳ Rule changes waiting for the market to close</b>${p.saved_at ? ` (saved at ${esc(String(p.saved_at).slice(11, 16))})` : ""}: ${changesText(p.changes)}.</div>
+    <div class="small muted" style="margin-top:4px">While the market is open, changes that add risk or trades wait, so the day keeps the rules it started with. They apply after 3:30 PM and start with the next session. Changes that lower risk apply at once.</div>
+    <button class="btn tiny" style="margin-top:6px" data-pending-cancel>Cancel these changes</button></div>`;
+}
+async function cancelPending() {
+  try {
+    await api("/api/settings/pending/cancel", { method: "POST" });
+    toast("Waiting rule changes cancelled. The current rules stay.", "ok");
+    const lock = $("#settings-lock"); if (lock) lock.innerHTML = "";
+    await pollStatus(); await loadPaper();
+  } catch (err) { toast("Could not cancel: " + esc(err.message), "err"); }
+}
 function paperWarnings(list) {
   return (list || []).length ? `<div class="panel" style="margin-bottom:12px;border-color:var(--red)">${list.map((w) => `<div class="small" style="margin:3px 0">⚠️ ${esc(w)}</div>`).join("")}
     <button class="btn tiny" style="margin-top:6px" data-open="settings">⚙ Change capital and limits</button></div>` : "";
@@ -1493,7 +1514,7 @@ function paperRulesForm(P) {
       </div>
       <div class="row" style="margin-top:12px"><label class="row small" style="gap:6px"><input type="checkbox" name="paper_enabled" ${P.enabled ? "checked" : ""}> Paper trading on</label><span class="grow"></span>
         <button class="btn" type="button" data-open="settings">⚙ Risk per trade and daily limit</button><button class="btn primary" type="submit">Save rules</button></div>
-      <div class="small muted" style="margin-top:6px">Saving restarts the collector (a few seconds). Open paper trades are kept.</div>
+      <div class="small muted" style="margin-top:6px">Saving restarts the collector (a few seconds). Open paper trades are kept. While the market is open, changes that add risk or trades wait until it closes; changes that lower risk apply at once.</div>
     </form></details>`;
 }
 
@@ -1527,7 +1548,7 @@ function renderPaper() {
       ${paperTradesTable(H.trades_list)}</div>`;
   const rules = `<div class="panel"><div class="panel-title"><h3>The rules</h3><span class="muted small">same rules live and in the test below</span></div><ul class="why" style="font-size:13px">${(P.rules || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>`;
   const keep = $$(".table-wrap", el).map((w) => w.scrollTop);
-  el.innerHTML = banner + paperWarnings(P.warnings) + today + hist + rules + paperRulesForm(P) + paperTestHTML();
+  el.innerHTML = banner + pendingHTML(P.pending) + paperWarnings(P.warnings) + today + hist + rules + paperRulesForm(P) + paperTestHTML();
   $$(".table-wrap", el).forEach((w, i) => { if (keep[i]) w.scrollTop = keep[i]; });
   drawPaperEquity("pa-chart", H.equity);
   drawPaperEquity("pt-chart", S.paperTest && S.paperTest.main && S.paperTest.main.equity);
@@ -1555,7 +1576,8 @@ async function savePaperRules(e) {
     paper_max_cost_r: num("paper_max_cost_pct") / 100, paper_max_lots: num("paper_max_lots"), paper_gap_allowance_r: num("paper_gap_allowance_r") };
   try {
     const r = await api("/api/paper/settings", { method: "POST", body: JSON.stringify(body) });
-    toast(`✅ Paper rules saved${r.restarted ? "; collector restarted" : ""}.`, "ok");
+    if ((r.held || []).length) toast(heldText(r), "ok", 10000);
+    else toast(`✅ Paper rules saved${r.restarted ? "; collector restarted" : ""}.`, "ok");
     S.paperEdit = false; S.paperKey = null;
     await loadPaper(); loadPaperTest();
   } catch (err) { toast("Could not save: " + esc(err.message), "err"); }
@@ -1566,6 +1588,8 @@ const SWITCHES = ["include_etfs", "include_sme", "include_bse_indices", "commodi
 function openSettings() {
   const s = (S.status && S.status.settings) || {}, F = $("#settings-form");
   F.capital.value = s.capital; F.risk_per_trade_pct.value = s.risk_per_trade_pct; F.daily_max_loss_pct.value = s.daily_max_loss_pct;
+  const pend = S.status && S.status.pending, lock = $("#settings-lock");
+  if (lock) lock.innerHTML = pend && (pend.changes || []).length ? `⏳ Waiting for the market to close: ${changesText(pend.changes)}. <a href="#" data-pending-cancel>Cancel these changes</a>` : "";
   SWITCHES.forEach((k) => (F[k].checked = !!s[k]));
   const calc = () => {
     const rt = +F.risk_per_trade_pct.value, dl = +F.daily_max_loss_pct.value;
@@ -1585,7 +1609,8 @@ async function saveSettings(e) {
     SWITCHES.forEach((k) => (body[k] = F[k].checked));
     const r = await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
     $("#dlg-settings").close();
-    toast(`✅ Saved: ${rupee(r.settings.capital)} capital, ${rupee(r.settings.risk_per_trade)} risk per trade. Quantities updated${r.restarted ? "; collector restarted" : ""}.`, "ok");
+    if ((r.held || []).length) toast(heldText(r), "ok", 10000);
+    else toast(`✅ Saved: ${rupee(r.settings.capital)} capital, ${rupee(r.settings.risk_per_trade)} risk per trade. Quantities updated${r.restarted ? "; collector restarted" : ""}.`, "ok");
     await pollStatus();
     if (r.needs_rebuild) {
       const st = (S.status && S.status.plan) || {};
@@ -1613,6 +1638,7 @@ document.addEventListener("click", (e) => {
   const go = e.target.closest("[data-goto]"); if (go) { e.preventDefault(); switchTab(go.dataset.goto); return; }
   const t = e.target.closest("#tabs button"); if (t) { switchTab(t.dataset.tab); return; }
   const op = e.target.closest("[data-open]"); if (op) { e.preventDefault(); op.dataset.open === "settings" ? openSettings() : openGlossary(); return; }
+  const pc = e.target.closest("[data-pending-cancel]"); if (pc) { e.preventDefault(); cancelPending(); return; }
   const tg = e.target.closest("[data-ptoggle]");
   if (tg && !e.target.closest("[data-sym-link]")) { e.preventDefault(); togglePaperTrade(tg.dataset.ptoggle); return; }
   const card = e.target.closest("[data-sym]");

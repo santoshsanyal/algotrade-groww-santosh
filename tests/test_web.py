@@ -2,6 +2,7 @@
 import json
 import os
 import sys
+from datetime import time as dtime
 from pathlib import Path
 
 import pytest
@@ -151,6 +152,7 @@ def test_live_shows_the_last_session_when_the_market_is_closed(client, monkeypat
 
 def test_settings_resize_plan_and_restart(client, monkeypatch):
     from algotrade import backend
+    _clock(monkeypatch, client.demo_at.replace(hour=16, minute=0))      # after the close: changes apply at once
     calls = []
     monkeypatch.setattr(backend, "running_pid", lambda: 4242)
     monkeypatch.setattr(backend, "stop", lambda: calls.append("stop"))
@@ -164,6 +166,37 @@ def test_settings_resize_plan_and_restart(client, monkeypatch):
             if not (x["risk_rupees"] <= 5000 + x["risk_per_share"] * x.get("lot", 1) or x["qty"] == x.get("lot", 1))]
     assert not over, over       # only a single share (or one SME lot) may risk more than the budget
     assert client.post("/api/settings", json={"capital": -1, "risk_per_trade_pct": 1, "daily_max_loss_pct": 3}).status_code == 422
+
+
+def test_mid_day_rule_changes_wait_for_the_close(client, monkeypatch):
+    """While the market is open, changes that add risk or trades wait for the close (the day keeps the rules it
+    started with); lowering risk applies at once; the waiting changes show on the Paper tab and can be cancelled."""
+    from algotrade import backend
+    calls = []
+    monkeypatch.setattr(backend, "running_pid", lambda: 4242)
+    monkeypatch.setattr(backend, "stop", lambda: calls.append("stop"))
+    monkeypatch.setattr(backend, "start", lambda: calls.append("start"))
+    noon = client.demo_at.replace(hour=12, minute=32)
+    _clock(monkeypatch, noon)
+    r = client.post("/api/settings", json={"capital": 100000, "risk_per_trade_pct": 50, "daily_max_loss_pct": 99}).json()
+    assert r["settings"]["risk_per_trade_pct"] == 1 and not r["restarted"] and calls == []       # today keeps its risk
+    assert {c["key"] for c in r["held"]} == {"risk_per_trade_pct", "daily_max_loss_pct"}
+    r = client.post("/api/paper/settings", json={"paper_use_track_record": False, "paper_max_lots": 5}).json()
+    assert r["settings"]["use_track_record"] is True and r["settings"]["max_lots"] == 5 and r["restarted"]
+    assert [c["key"] for c in r["held"]] == ["paper_use_track_record"] and [c["key"] for c in r["applied"]] == ["paper_max_lots"]
+    p = client.get("/api/paper").json()
+    assert {c["key"] for c in p["pending"]["changes"]} == {"risk_per_trade_pct", "daily_max_loss_pct", "paper_use_track_record"}
+    assert client.get("/api/status").json()["pending"]                    # still waiting while the market is open
+    calls.clear()
+    _clock(monkeypatch, noon.replace(hour=15, minute=31))                 # after the close: applied, collector restarted
+    s = client.get("/api/status").json()
+    assert s["pending"] is None and s["settings"]["risk_per_trade_pct"] == 50 and calls == ["stop", "start"]
+    assert client.get("/api/paper").json()["settings"]["use_track_record"] is False
+    _clock(monkeypatch, noon)
+    client.post("/api/settings", json={"capital": 100000, "risk_per_trade_pct": 60, "daily_max_loss_pct": 99})
+    assert client.get("/api/paper").json()["pending"]
+    assert client.post("/api/settings/pending/cancel").json()["cancelled"] is True
+    assert client.get("/api/paper").json()["pending"] is None
 
 
 def test_build_button(client, monkeypatch):
@@ -275,7 +308,9 @@ def test_paper_trades_page(client, monkeypatch):
     assert d["is_today"] and d["day"] == client.demo_at.date().isoformat() and d["trades"] == 2
     assert len(d["open"]) == 1 and d["open"][0]["stop_kind"] in ("break-even stop", "trailing stop")
     assert d["closed"][0]["reason"] == "stop-loss" and d["closed"][0]["net"] < 0         # the loss is shown
-    assert d["stopped"] and "2 of 2" in d["stopped"] and {s["code"] for s in d["skipped"]} >= {"max_trades", "late"}
+    codes = {s["code"] for s in d["skipped"]}
+    assert d["stopped"] and "2 of 2" in d["stopped"] and "max_trades" in codes
+    assert "late" in codes or client.demo_at.time() < dtime(15, 0)      # a demo before 3 PM may have no alert after 2:30
     h = p["history"]
     assert h["trades"] >= 5 and h["losses"] >= 2 and h["wins"] >= 2 and len(h["equity"]) == h["trades"]
     assert {x["code"] for x in h["skip_reasons"]} >= {"level", "lot_risk"}
@@ -289,6 +324,7 @@ def test_paper_trades_page(client, monkeypatch):
     monkeypatch.setattr(backend, "start", lambda: calls.append("start"))
     o = d["open"][0]
     assert o["premium"] > 0 and o["qty"] == o["lots"] * o["lot_size"] and o["expiry"]           # every detail of a trade
+    _clock(monkeypatch, client.demo_at.replace(hour=16, minute=0))      # after the close: new rules apply at once
     r = client.post("/api/paper/settings", json={"paper_levels": ["ORB", "MOVE"], "paper_trail_r": 0,
                                                  "max_trades_per_day": 3, "paper_last_entry": "13:5",
                                                  "paper_max_cost_r": 0.2, "paper_max_lots": 4,

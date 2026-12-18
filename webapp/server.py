@@ -24,7 +24,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
-from algotrade import backend, config, logview
+from algotrade import backend, config, logview, rule_lock
 from algotrade.instruments import INDEX_NAMES
 from algotrade.storage import Store
 from algotrade.timeutil import is_market_open, now_ist
@@ -32,10 +32,33 @@ from algotrade.timeutil import is_market_open, now_ist
 STATIC = Path(__file__).parent / "static"
 
 
+def _apply_pending_if_due() -> dict | None:
+    """Apply rule changes that waited for the market to close (see algotrade/rule_lock.py), and restart the
+    collector so the paper trader and the alert cards use them."""
+    try:
+        applied = rule_lock.apply_if_due(config.load_config(), now_ist())
+    except (OSError, ValueError, TypeError, KeyError):
+        return None
+    if applied and backend.running_pid():
+        backend.stop()
+        backend.start()
+    return applied
+
+
+def _pending_loop() -> None:
+    import time as _t
+
+    while True:
+        _t.sleep(60)
+        _apply_pending_if_due()
+
+
 @asynccontextmanager
 async def lifespan(_app):
     if not os.environ.get("ALGOTRADE_NO_AUTOSTART"):
+        _apply_pending_if_due()    # changes that waited for yesterday's close, if the app wasn't running then
         backend.start()   # opening the dashboard starts the collector (live prices, alerts, next-day plan)
+        threading.Thread(target=_pending_loop, daemon=True, name="rule-lock").start()
     yield
 
 
@@ -142,6 +165,7 @@ def index():
 # ---- status ----------------------------------------------------------------------------
 @app.get("/api/status")
 def status():
+    _apply_pending_if_due()
     c = cfg()
     s = store()
     meta = s.query("SELECT * FROM plan_meta ORDER BY plan_date DESC LIMIT 1")
@@ -168,6 +192,7 @@ def status():
         "paper": {"today": int(pp["n"].iloc[0] or 0), "open": int(pp["open"].iloc[0] or 0),
                   "last": records(last_p)[0] if not last_p.empty else None},
         "settings": settings_view(c),
+        "pending": rule_lock.view(c),
         "last_log": last.iloc[0].to_dict() if not last.empty else None,
     })
 
@@ -296,7 +321,8 @@ def alert_test_run(r: Optional[AlertTestRun] = None):
 def paper_account():
     from algotrade import paper
 
-    return fast_json(paper.account_view(store(), cfg(), now_ist()))
+    c = cfg()
+    return fast_json({**paper.account_view(store(), c, now_ist()), "pending": rule_lock.view(c)})
 
 
 @app.get("/api/paper/test")
@@ -342,15 +368,17 @@ def save_paper_settings(s: PaperSettings):
             vals["paper_last_entry"] = config._hhmm(vals["paper_last_entry"])
         except (ValueError, TypeError):
             raise HTTPException(400, "Last entry time must look like 14:30.")
-    config.save_settings(**vals)
+    before = cfg()
+    lock = rule_lock.save(before, vals, now_ist())   # mid-day: what adds risk waits for the close
     restarted = False
-    if backend.running_pid():   # the collector reads the rules at start
+    if cfg() != before and backend.running_pid():   # the collector reads the rules at start
         backend.stop()
         backend.start()
         restarted = True
     c = cfg()
     return {"saved": True, "restarted": restarted, "settings": paper.paper_settings(c),
-            "rules": paper.describe(paper.rules_from(c))}
+            "rules": paper.describe(paper.rules_from(c)), "applied": lock["applied"], "held": lock["held"],
+            "pending": rule_lock.view(c)}
 
 
 # ---- early mover score tested on past days ------------------------------------------------------
@@ -571,18 +599,29 @@ UNIVERSE_KEYS = ("include_etfs", "include_sme", "include_bse_indices", "commodit
 
 @app.post("/api/settings")
 def save_settings(s: Settings):
-    before = universe_view(cfg())
+    saved = cfg()
+    before = universe_view(saved)
     toggles = {k: getattr(s, k) for k in UNIVERSE_KEYS if getattr(s, k) is not None}
-    config.save_settings(s.capital, s.risk_per_trade_pct, s.daily_max_loss_pct, **toggles)
+    vals = {"capital": s.capital, "risk_per_trade_pct": s.risk_per_trade_pct, "daily_max_loss_pct": s.daily_max_loss_pct,
+            **toggles}
+    lock = rule_lock.save(saved, vals, now_ist())   # mid-day: a bigger risk waits for the close
     after = universe_view(cfg())
     added = [k for k in UNIVERSE_KEYS if after[k] and not before[k]]
     restarted = False
-    if backend.running_pid():   # live alerts and the F&O list read the settings at start
+    if cfg() != saved and backend.running_pid():   # live alerts and the F&O list read them at start
         backend.stop()
         backend.start()
         restarted = True
-    return {"saved": True, "restarted": restarted, "settings": settings_view(cfg()),
-            "universe_changed": before != after, "needs_rebuild": bool(added)}
+    c = cfg()
+    return {"saved": True, "restarted": restarted, "settings": settings_view(c),
+            "universe_changed": before != after, "needs_rebuild": bool(added), "applied": lock["applied"],
+            "held": lock["held"], "pending": rule_lock.view(c)}
+
+
+@app.post("/api/settings/pending/cancel")
+def cancel_pending():
+    """Drop the rule changes that are waiting for the market to close."""
+    return {"cancelled": rule_lock.cancel(), "pending": None}
 
 
 @app.post("/api/collector/{action}")

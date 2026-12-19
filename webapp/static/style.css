@@ -207,6 +207,22 @@ td.n { text-align: right; font-variant-numeric: tabular-nums; }
 .toasts { position: fixed; bottom: 18px; right: 18px; display: flex; flex-direction: column; gap: 8px; z-index: 60; }
 .toast { background: var(--panel2); border: 1px solid var(--line); padding: 10px 14px; border-radius: 10px; box-shadow: var(--shadow); max-width: 380px; animation: fade .2s; }
 .toast.ok { border-color: var(--green); } .toast.err { border-color: var(--red); }
+/* paper trade popups: stay until closed */
+.trade-pops { position: fixed; top: 74px; right: 18px; width: min(410px, calc(100vw - 36px)); max-height: calc(100vh - 92px); overflow-y: auto;
+  display: flex; flex-direction: column; gap: 10px; z-index: 65; pointer-events: none; }
+.tpop, .tpop-clear { pointer-events: auto; }
+.tpop { background: var(--panel); border: 1px solid var(--line); border-left: 5px solid var(--amber); border-radius: 12px; padding: 12px 14px;
+  box-shadow: 0 14px 36px rgba(0,0,0,.5); animation: tpop-in .25s ease-out; }
+.tpop.open { border-color: var(--blue); border-left-color: var(--blue); box-shadow: 0 0 0 3px var(--blue-bg), 0 14px 36px rgba(0,0,0,.5); }
+.tpop.open.ce { border-left-color: var(--green); } .tpop.open.pe { border-left-color: var(--red); }
+.tpop.win { border-left-color: var(--green); } .tpop.loss { border-left-color: var(--red); }
+.tpop-head { display: flex; align-items: flex-start; gap: 8px; margin-bottom: 6px; font-size: 15px; }
+.tpop-time { white-space: nowrap; padding-top: 2px; }
+.tpop-opt { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: 16px; margin-bottom: 2px; }
+.tpop-x { background: none; border: 0; color: var(--muted); cursor: pointer; font-size: 15px; padding: 0 2px; line-height: 1; }
+.tpop-x:hover { color: var(--text); }
+.tpop-clear { align-self: flex-end; }
+@keyframes tpop-in { from { transform: translateX(24px); opacity: 0; } to { transform: none; opacity: 1; } }
 .skeleton { background: linear-gradient(90deg, var(--panel) 0%, var(--panel2) 50%, var(--panel) 100%); background-size: 200% 100%; animation: sk 1.2s infinite; border-radius: var(--radius); height: 180px; }
 @keyframes sk { to { background-position: -200% 0; } }
 

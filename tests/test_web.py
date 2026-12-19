@@ -316,6 +316,12 @@ def test_paper_trades_page(client, monkeypatch):
     assert {x["code"] for x in h["skip_reasons"]} >= {"level", "lot_risk"}
     s = client.get("/api/status").json()["paper"]
     assert s["today"] == 2 and s["open"] == 1 and s["last"]["option"]
+    ev = s["events"]                                   # today's moments, for the popups
+    assert [e["time"] for e in ev] == sorted(e["time"] for e in ev) and len({e["key"] for e in ev}) == len(ev)
+    assert [e["type"] for e in ev].count("open") == 2 and [e["type"] for e in ev].count("close") == 1
+    assert {e["type"] for e in ev} & {"booked", "breakeven"}              # the open trade passed +1R
+    taken = next(e for e in ev if e["type"] == "open")
+    assert taken["option"] and taken["entry"] > taken["stop"] > 0 and taken["lot_cost"] > 0 and taken["lot_loss"] > 0
     assert client.get("/api/paper/test").json()["state"] == "no_alert_test"
 
     calls = []

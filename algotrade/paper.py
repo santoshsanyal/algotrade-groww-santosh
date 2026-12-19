@@ -386,6 +386,8 @@ class Position:
         d = asdict(self)
         d.update(qty=self.qty, fill=round(self.fill, 2), r_unit=round(self.r_unit, 2), be_price=round(self.be_price, 2),
                  risk_rupees=round(self.risk_rupees, 2), net=round(self.net(), 2), r=round(self.r_mult(), 2),
+                 lot_cost=round(self.entry * self.lot_size, 2),
+                 lot_loss=round(loss_at_stop(self.entry, self.stop0, self.lot_size, self.slippage, self.brokerage), 2),
                  worst_case=round(self.worst_case(), 2), stop_kind=self.stop_kind(),
                  level_name=LEVEL_NAMES.get(self.kind, self.kind),
                  stop_pct=round(100 * self.r_unit / self.entry, 1) if self.entry else None, **self.money())
@@ -807,6 +809,64 @@ class PaperTrader:
             except Exception as e:
                 log.warning("Paper trading error: %s: %s", type(e).__name__, e)
             stop.wait(self.rules.poll_seconds)
+
+
+# ---- moment by moment: what the dashboard's popups announce ---------------------------------------------------
+def trade_events(p: Position) -> list[dict]:
+    """A paper trade's moments, in order: taken, half booked (or the stop moved to break-even without booking),
+    and closed. Each has a key that never changes (trade id + what happened), so the dashboard pops each moment
+    up once. Trailing-stop steps are left out: they can come every few seconds."""
+    lot = max(1, int(p.lot_size))
+    base = {"trade_id": p.id, "day": p.day, "opened_at": p.opened_at, "underlying": p.underlying, "kind": p.kind,
+            "level_name": LEVEL_NAMES.get(p.kind, p.kind), "action": p.action, "option": p.option,
+            "expiry": str(p.expiry)[:10] if p.expiry else None, "lots": int(p.lots), "lot_size": lot,
+            "entry": round(p.entry, 2)}
+    out = [{**base, "key": f"{p.id}:open", "type": "open", "time": p.opened_at, "qty": p.qty,
+            "stop": round(p.stop0, 2), "target": round(p.target, 2), "premium": round(p.fill * p.qty, 2),
+            "risk_rupees": round(p.risk_rupees, 2),
+            "stop_pct": round(100 * (p.entry - p.stop0) / p.entry, 1) if p.entry else None,
+            "target_pct": round(100 * (p.target - p.entry) / p.entry, 1) if p.entry else None,
+            "lot_cost": round(p.entry * lot, 2),
+            "lot_loss": round(loss_at_stop(p.entry, p.stop0, lot, p.slippage, p.brokerage), 2)}]
+
+    def stop_at(t: str) -> float:
+        moved = [m["stop"] for m in p.stop_moves if str(m["time"]) <= str(t)]
+        return round(moved[-1] if moved else p.stop0, 2)
+
+    final = len(p.legs) - 1 if p.status == "closed" else len(p.legs)
+    left = p.qty
+    booked_at = set()
+    for i, lg in enumerate(p.legs[:final]):
+        left -= int(lg["qty"])
+        booked_at.add(str(lg["time"]))
+        out.append({**base, "key": f"{p.id}:sold{i}", "type": "booked", "time": lg["time"], "qty": int(lg["qty"]),
+                    "lots_sold": int(lg["qty"]) // lot, "lots_left": left // lot, "price": lg["price"], "why": lg["why"],
+                    "stop": stop_at(lg["time"]), "chg_pct": round(100 * (lg["price"] / p.entry - 1), 1) if p.entry else None})
+    be = next((m for m in p.stop_moves if m.get("why") == "break-even"), None)
+    if be and str(be["time"]) not in booked_at and not (p.status == "closed" and str(be["time"]) == str(p.closed_at)):
+        out.append({**base, "key": f"{p.id}:breakeven", "type": "breakeven", "time": be["time"], "stop": round(be["stop"], 2)})
+    if p.status == "closed" and p.legs:
+        last = p.legs[-1]
+        out.append({**base, "key": f"{p.id}:close", "type": "close", "time": p.closed_at or last["time"],
+                    "reason": p.reason, "price": last["price"], "qty": int(last["qty"]), "net": round(p.net(), 2),
+                    "r": round(p.r_mult(), 2), "exit_avg": p.money()["exit_avg"],
+                    "chg_pct": round(100 * (last["price"] / p.entry - 1), 1) if p.entry else None})
+    out.sort(key=lambda e: str(e["time"]))      # stable: same-time moments keep the order above
+    return out
+
+
+def events(store, day: str, limit: int = 40) -> list[dict]:
+    """Every paper trade moment of one day, oldest first (the last `limit` of them)."""
+    out: list[dict] = []
+    for r in store.paper_rows(day=day, statuses=("open", "closed")).itertuples(index=False):
+        try:
+            p = Position.from_json(r.data)
+        except (TypeError, ValueError):
+            continue
+        p.id = int(r.id)
+        out += trade_events(p)
+    out.sort(key=lambda e: str(e["time"]))
+    return out[-limit:]
 
 
 # ---- the dashboard's view of the paper account ------------------------------------------------------------

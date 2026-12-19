@@ -92,7 +92,9 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
 - **⚡ Live market**: breakout alert cards (copy the option symbol in one click, optional sound and desktop
   notification), today's movers, option-chain scanner (PCR, max pain, OI walls), and a status line showing how many
   symbols have fresh prices and from where. Outside market hours it shows the last session.
-- **🧾 Paper trades**: today's paper P&L, the daily loss limit used, open trades with their live stop (break-even or
+- **🧾 Paper trades**: a popup with a sound and a desktop notification on any tab when a paper trade is taken (the
+  option, buy price, stop-loss, target, and what 1 lot costs and risks), half booked, moved to break-even or closed;
+  today's paper P&L, the daily loss limit used, open trades with their live stop (break-even or
   trailing), closed trades and every skipped alert with the reason; all paper trades so far, each with its option,
   expiry, lots, quantity, money paid, every sale, stop moves and charges (click a row); the rules (editable), with
   warnings for limits that can't work; and the rules replayed on past alerts next to "every alert, no limits", plus

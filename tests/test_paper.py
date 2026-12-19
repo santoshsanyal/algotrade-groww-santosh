@@ -119,6 +119,54 @@ def test_position_survives_a_round_trip_to_the_database():
     assert q.legs == p.legs and q.stop == p.stop and q.qty_open == p.qty_open and q.net() == pytest.approx(p.net())
 
 
+# ---- the moments the dashboard pops up -------------------------------------------------------------------------
+def test_each_trade_moment_has_a_lasting_key_in_order():
+    _, p = take(sig={"stop_loss": 97.0}, lots=2)      # R = 3
+    p.id = 7
+    ev = paper.trade_events(p)
+    assert [e["type"] for e in ev] == ["open"] and ev[0]["key"] == "7:open"
+    o = ev[0]
+    assert (o["option"], o["action"], o["underlying"], o["level_name"]) == ("NIFTY24500CE", "BUY CE", "NIFTY", "Opening range")
+    assert (o["entry"], o["stop"], o["target"], o["lots"], o["qty"]) == (100.0, 97.0, 106.0, 2, 130)
+    assert o["lot_cost"] == 6500 and o["lot_loss"] == pytest.approx(loss_at_stop(100, 97, 65), abs=0.01)
+    assert o["stop_pct"] == 3.0 and o["target_pct"] == 6.0 and o["premium"] == pytest.approx(p.fill * 130, abs=0.01)
+    bar(p, 100, 103.2, 99.5, 102.5)                   # +1R: half booked, stop to break-even (one moment)
+    ev = paper.trade_events(p)
+    assert [e["type"] for e in ev] == ["open", "booked"]
+    b = ev[1]
+    assert (b["lots_sold"], b["lots_left"], b["price"], b["chg_pct"]) == (1, 1, 103.0, 3.0) and b["stop"] == p.be_price
+    bar(p, 102.5, 105, 102, 104.8, 2)                 # the stop trails: not a moment of its own
+    assert len(paper.trade_events(p)) == 2
+    bar(p, 104.8, 104.9, 101, 101.5, 3)
+    ev = paper.trade_events(p)
+    assert [e["type"] for e in ev] == ["open", "booked", "close"] and ev[-1]["key"] == "7:close"
+    c = ev[-1]
+    assert c["reason"] == "trailing stop" and c["price"] == 102.0 and c["net"] > 0
+    assert c["net"] == pytest.approx(p.net(), abs=0.01)
+    q = Position.from_json(p.to_row()["data"])        # read back from the database: the same keys
+    q.id = 7
+    assert [e["key"] for e in paper.trade_events(q)] == ["7:open", "7:sold0", "7:close"]
+
+
+def test_one_lot_trade_announces_the_break_even_move():
+    _, p = take(sig={"stop_loss": 97.0}, lots=1)
+    p.id = 3
+    bar(p, 100, 103.1, 99.5, 102)                     # 1 lot can't be split: only the stop moves
+    ev = paper.trade_events(p)
+    assert [e["type"] for e in ev] == ["open", "breakeven"] and ev[1]["stop"] == p.be_price
+    bar(p, 102, 102.2, 99, 99.5, 2)
+    ev = paper.trade_events(p)
+    assert [e["type"] for e in ev] == ["open", "breakeven", "close"] and ev[-1]["reason"] == "break-even stop"
+
+
+def test_stopped_out_trade_is_taken_then_closed():
+    _, p = take()
+    p.id = 1
+    bar(p, 96, 97, 93, 93.5)
+    ev = paper.trade_events(p)
+    assert [e["type"] for e in ev] == ["open", "close"] and ev[1]["net"] < 0 and ev[1]["chg_pct"] == -6.0
+
+
 # ---- which alerts it takes -----------------------------------------------------------------------------------
 def _closed(d, sym, net_sign):
     _, p = take(sig={"underlying": sym}, lots=1, day=d)
@@ -518,6 +566,21 @@ def test_paper_trader_takes_manages_and_survives_a_restart(home):  # noqa: F811
     pt2.on_price("NIFTY24500CE", 112.5, now=_at(day, 10, 40))
     row = store.paper_rows(statuses=("closed",)).iloc[0]
     assert row["reason"] == "target" and row["pnl"] > 0
+
+
+def test_a_days_moments_come_from_the_database_in_time_order(home):  # noqa: F811
+    day = datetime(2026, 12, 10, tzinfo=IST).date()
+    pt, store, _ = _trader(home)
+    p = pt.on_card(dict(SIG), expiry="2026-12-15", now=_at(day, 10, 1))
+    assert pt.on_card(dict(SIG, underlying="BANKNIFTY", trading_symbol="BN1CE"), now=_at(day, 10, 2)) is None   # skipped
+    pt.on_price(p.option, 106.5, now=_at(day, 10, 20))
+    pt.on_price(p.option, 112.5, now=_at(day, 10, 40))
+    ev = paper.events(store, day.isoformat())
+    assert ev[0]["type"] == "open" and ev[-1]["type"] == "close" and ev[-1]["reason"] == "target"
+    assert all(e["trade_id"] == p.id for e in ev) and len({e["key"] for e in ev}) == len(ev)
+    assert [e["time"] for e in ev] == sorted(e["time"] for e in ev)
+    assert paper.events(store, "2026-12-11") == []
+    assert len(paper.events(store, day.isoformat(), limit=1)) == 1
 
 
 def test_open_trade_from_an_earlier_day_is_closed_at_its_last_price(home):  # noqa: F811

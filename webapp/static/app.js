@@ -9,6 +9,7 @@ const isNum = (v) => v !== null && v !== undefined && v !== "" && !Number.isNaN(
 const fmt = (v, d = 2) => (isNum(v) ? Number(v).toLocaleString("en-IN", { minimumFractionDigits: d, maximumFractionDigits: d }) : "–");
 const fmt0 = (v) => fmt(v, 0);
 const rupee = (v) => (isNum(v) ? (Number(v) < -0.5 ? "−₹" : "₹") + Math.abs(Number(v)).toLocaleString("en-IN", { maximumFractionDigits: 0 }) : "–");
+const signedRupee = (v) => (isNum(v) && Number(v) > 0.5 ? "+" : "") + rupee(v);
 const pct = (v, d = 1) => (isNum(v) ? (v > 0 ? "+" : "") + Number(v).toFixed(d) + "%" : "–");
 const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
 const timeIST = (iso) => (iso ? String(iso).slice(11, 16) : "");
@@ -124,11 +125,21 @@ function beep() {
     });
   } catch (_) { /* audio blocked */ }
 }
-function desktopNotify(title, body) {
+function desktopNotify(title, body, tab = "live", sticky = false) {
   if (!("Notification" in window) || Notification.permission !== "granted" || !pref("alertDesktop")) return;
-  try { const n = new Notification(title, { body, tag: "algotrade-" + Date.now() }); n.onclick = () => { window.focus(); switchTab("live"); n.close(); }; } catch (_) { /* not allowed */ }
+  try {
+    const n = new Notification(title, { body, tag: "algotrade-" + Date.now(), requireInteraction: sticky });
+    n.onclick = () => { window.focus(); switchTab(tab); n.close(); };
+  } catch (_) { /* not allowed */ }
 }
-function updateTitle() { document.title = (S.unseen ? `(${S.unseen}) ` : "") + BASE_TITLE; }
+function toggleSound() { localStorage.setItem("alertSound", pref("alertSound") ? "0" : "1"); if (pref("alertSound")) beep(); }
+async function toggleDesktop() {
+  if (Notification.permission === "granted") { localStorage.setItem("alertDesktop", pref("alertDesktop") ? "0" : "1"); return; }
+  if (Notification.permission === "denied") { toast("Notifications are blocked for this page in your browser settings.", "err"); return; }
+  const r = await Notification.requestPermission();
+  if (r === "granted") { localStorage.setItem("alertDesktop", "1"); desktopNotify("AlgoTrade", "Desktop alerts are on. You'll get one for every new alert and paper trade."); }
+}
+function updateTitle() { const n = S.unseen + (S.paperUnseen || 0); document.title = (n ? `(${n}) ` : "") + BASE_TITLE; }
 function checkAlerts(al) {
   if (!al) return;
   const n = al.today || 0;
@@ -155,7 +166,12 @@ function checkEarly(e) {
   });
   if (fresh.length) { beep(); if (S.tab === "live") renderPrices(); }
 }
-document.addEventListener("visibilitychange", () => { if (!document.hidden && S.tab === "live") { S.unseen = 0; updateTitle(); } });
+document.addEventListener("visibilitychange", () => {
+  if (document.hidden) return;
+  S.paperUnseen = 0;
+  if (S.tab === "live") S.unseen = 0;
+  updateTitle();
+});
 
 // ---------- plan: items ----------
 function fnoItem(r) {
@@ -880,15 +896,8 @@ function renderLive() {
     if (focusQ) { sq.focus(); sq.setSelectionRange(sq.value.length, sq.value.length); }
   }
   const bs = $("#btn-start"); if (bs) bs.onclick = () => collectorAction("start");
-  const snd = $("#btn-sound"); if (snd) snd.onclick = () => { localStorage.setItem("alertSound", pref("alertSound") ? "0" : "1"); if (pref("alertSound")) beep(); renderLive(); };
-  const dk = $("#btn-desk");
-  if (dk) dk.onclick = async () => {
-    if (Notification.permission === "granted") { localStorage.setItem("alertDesktop", pref("alertDesktop") ? "0" : "1"); return renderLive(); }
-    if (Notification.permission === "denied") return toast("Notifications are blocked for this page in your browser settings.", "err");
-    const r = await Notification.requestPermission();
-    if (r === "granted") { localStorage.setItem("alertDesktop", "1"); desktopNotify("AlgoTrade", "Desktop alerts are on. You'll get one for every new trade alert."); }
-    renderLive();
-  };
+  const snd = $("#btn-sound"); if (snd) snd.onclick = () => { toggleSound(); renderLive(); };
+  const dk = $("#btn-desk"); if (dk) dk.onclick = async () => { await toggleDesktop(); renderLive(); };
 }
 
 function scannerRows(rows, q) {
@@ -1286,16 +1295,135 @@ async function loadPaperTest() {
   const st = (S.paperTest && S.paperTest.status) || {};
   if (st.running && S.tab === "paper") ptTimer = setTimeout(loadPaperTest, 3000);
 }
+// ---------- 🧾 paper trade popups: taken, half booked, stop at break-even, closed ----------
+// Each moment comes with /api/status (paper.events) under a key that never changes, so it pops up once in this
+// browser, also after a reload. A page opened later doesn't replay the morning: the first time it looks, it only
+// shows moments from the last 10 minutes.
+function chime(kind) {
+  if (!pref("alertSound") || !audioCtx) return;
+  const notes = kind === "open" ? [660, 880, 1175] : kind === "win" ? [880, 1175] : kind === "loss" ? [523, 392] : [880, 880];
+  try {
+    if (audioCtx.state === "suspended") audioCtx.resume();
+    notes.forEach((f, i) => {
+      const o = audioCtx.createOscillator(), g = audioCtx.createGain(), t = audioCtx.currentTime + i * 0.18;
+      o.frequency.value = f; o.connect(g); g.connect(audioCtx.destination);
+      g.gain.setValueAtTime(0.0001, t); g.gain.exponentialRampToValueAtTime(0.3, t + 0.02); g.gain.exponentialRampToValueAtTime(0.0001, t + 0.3);
+      o.start(t); o.stop(t + 0.32);
+    });
+  } catch (_) { /* audio blocked */ }
+}
+function paperSeenLoad(day) {
+  try { const v = JSON.parse(localStorage.getItem("paperSeen") || "{}"); return new Set(v.day === day ? v.keys || [] : []); } catch (_) { return new Set(); }
+}
+function paperSeenSave(day, keys) { try { localStorage.setItem("paperSeen", JSON.stringify({ day, keys: [...keys] })); } catch (_) { /* storage full */ } }
 function checkPaper(p) {
-  if (!p) return;
-  const last = p.last || {}, key = `${last.id}|${last.status}|${last.reason}`;
-  if (S.paperSeen === undefined) { S.paperSeen = key; return; }        // first poll: don't announce earlier ones
-  if (key === S.paperSeen || !last.id) return;
-  S.paperSeen = key;
-  const msg = last.status === "open" ? `🧾 Paper trade opened: ${esc(last.option)} (simulated, no order sent)`
-    : `🧾 Paper trade closed: ${esc(last.option)}, ${esc(last.reason)} · <b class="${pnlCls(last.pnl)}">${rupee(last.pnl)}</b>`;
-  toast(`${msg} <button class="btn small" data-goto="paper">Open</button>`, last.status === "open" || last.pnl >= 0 ? "ok" : "");
-  if (S.tab === "paper") loadPaper();
+  if (!p || !S.status) return;
+  const day = String(S.status.now || "").slice(0, 10), now = new Date(S.status.now).getTime();
+  const first = !S.paperSeen || S.paperSeen.day !== day;
+  if (first) S.paperSeen = { day, keys: paperSeenLoad(day) };
+  const fresh = (p.events || []).filter((e) => !S.paperSeen.keys.has(e.key));
+  if (!fresh.length) return;
+  fresh.forEach((e) => S.paperSeen.keys.add(e.key));
+  paperSeenSave(day, S.paperSeen.keys);
+  const show = first ? fresh.filter((e) => now - new Date(e.time).getTime() < 10 * 60000) : fresh;
+  show.forEach((e) => announceTrade(e, false, false));
+  if (show.length) chime(show.some((e) => e.type === "open") ? "open" : chimeKind(show.find((e) => e.type === "close") || show[0]));   // one sound for all
+  if (S.tab === "paper") { S.paperKey = null; loadPaper(); }
+}
+const chimeKind = (e) => (e.type === "open" ? "open" : e.type === "close" ? (e.net > 0.5 ? "win" : e.net < -0.5 ? "loss" : "info") : "info");
+const reasonText = (r) => {
+  r = String(r || "");
+  if (r === "target") return "target hit";
+  if (r.startsWith("closed at")) return "closed when the app restarted";
+  if (/^(stop-loss|break-even stop|trailing stop)/.test(r)) return r.replace(" (gap)", "") + " hit" + (r.includes("(gap)") ? " (price jumped past it)" : "");
+  return r;
+};
+function tradeText(e) {
+  const lots = (n) => `${fmt0(n)} lot${n === 1 ? "" : "s"}`;
+  if (e.type === "open") return { title: `🧾 Paper trade taken: ${e.underlying}`,
+    body: `${e.action} ${e.option} · buy near ₹${fmt(e.entry)} · stop-loss ₹${fmt(e.stop)} · target ₹${fmt(e.target)} · ${lots(e.lots)}` };
+  if (e.type === "booked") return { title: `🔒 Half booked: ${e.underlying}`,
+    body: `Sold ${fmt0(e.lots_sold)} of ${lots(e.lots)} of ${e.option} at ₹${fmt(e.price)}. Stop-loss for the other ${lots(e.lots_left)} is now ₹${fmt(e.stop)}.` };
+  if (e.type === "breakeven") return { title: `🔒 Stop-loss to break-even: ${e.underlying}`, body: `${e.option}: stop-loss is now ₹${fmt(e.stop)}.` };
+  const icon = e.net > 0.5 ? "✅" : e.net < -0.5 ? "❌" : "➖";
+  return { title: `${icon} ${cap(reasonText(e.reason))}: ${e.underlying}`, body: `Sold ${e.option} at ₹${fmt(e.price)} · paper result ${signedRupee(e.net)}` };
+}
+function announceTrade(e, sample = false, sound = true) {
+  tradePopup(e, sample);
+  if (sound) chime(chimeKind(e));
+  const t = tradeText(e);
+  desktopNotify((sample ? "SAMPLE · " : "") + t.title, t.body, "paper", e.type === "open");
+  if (document.hidden && !sample) { S.paperUnseen = (S.paperUnseen || 0) + 1; updateTitle(); }
+}
+const TPOP_MAX = 6;
+function tradePopup(e, sample = false) {
+  const box = $("#trade-pops");
+  if (!box) return;
+  const ce = String(e.action).includes("CE"), opt = esc(e.option), lots = (n) => `${fmt0(n)} lot${n === 1 ? "" : "s"}`;
+  const t = tradeText(e);
+  let cls = "info", body = "";
+  if (e.type === "open") {
+    cls = "open";
+    body = `<div class="tpop-opt"><span class="chip ${ce ? "g" : "r"}">${esc(e.action)}</span><b class="num">${opt}</b><button class="btn tiny" data-copy="${opt}" title="Copy the option's name">⧉</button></div>
+      <div class="small muted">${esc(e.level_name)} alert${e.expiry ? ` · expiry ${esc(e.expiry)}` : ""}</div>
+      <div class="levels"><div class="lv e"><div class="k">Buy near</div><div class="v num">₹${fmt(e.entry)}</div></div>
+        <div class="lv s"><div class="k">Stop-loss</div><div class="v num">₹${fmt(e.stop)}</div></div>
+        <div class="lv t"><div class="k">Target</div><div class="v num">₹${fmt(e.target)}</div></div></div>
+      <div class="small">Paper size: ${lots(e.lots)} × ${fmt0(e.lot_size)} = ${fmt0(e.qty)} qty · ${rupee(e.premium)}</div>
+      <div class="small muted">1 lot costs about ${rupee(e.lot_cost)} and loses about ${rupee(e.lot_loss)} at the stop-loss.</div>`;
+  } else if (e.type === "booked") {
+    body = `<div class="small">Sold ${fmt0(e.lots_sold)} of ${lots(e.lots)} of <b class="num">${opt}</b> at ₹${fmt(e.price)} (${pct(e.chg_pct)} from the buy price).</div>
+      <div class="small" style="margin-top:3px">Stop-loss for the other ${lots(e.lots_left)} moved to <b>₹${fmt(e.stop)}</b>, about the buy price plus charges.</div>`;
+  } else if (e.type === "breakeven") {
+    body = `<div class="small"><b class="num">${opt}</b>: stop-loss moved to <b>₹${fmt(e.stop)}</b>, about the buy price plus charges.</div>`;
+  } else {
+    cls = e.net > 0.5 ? "win" : e.net < -0.5 ? "loss" : "info";
+    body = `<div class="small">Sold <b class="num">${opt}</b> at ₹${fmt(e.price)} · bought at ₹${fmt(e.entry)} (${pct(e.chg_pct)})</div>
+      <div style="margin-top:4px">Paper result <b class="${pnlCls(e.net)}">${signedRupee(e.net)}</b> <span class="muted small">${rText(e.r)}</span></div>`;
+  }
+  const k = paperKeyOf({ id: e.trade_id, opened_at: e.opened_at, option: e.option });
+  const el = document.createElement("div");
+  el.className = `tpop ${cls} ${ce ? "ce" : "pe"}`;
+  el.innerHTML = `<div class="tpop-head"><b>${esc(t.title)}</b><span class="grow"></span><span class="muted small tpop-time">${timeIST(e.time)} IST</span>
+      <button class="tpop-x" data-tpop-close title="Close">✕</button></div>${body}
+    <div class="row" style="margin-top:8px">${e.trade_id != null ? `<button class="btn small" data-tpop-open="${esc(k)}">Open the trade</button>` : ""}<span class="grow"></span>
+      ${sample ? `<span class="chip a">Sample</span>` : ""}<span class="muted small">Practice trade · no order sent</span></div>`;
+  box.insertBefore(el, box.querySelector(".tpop"));
+  const all = $$(".tpop", box);
+  all.slice(TPOP_MAX).forEach((x) => x.remove());
+  popClearAll();
+}
+function popClearAll() {
+  const box = $("#trade-pops"), n = $$(".tpop", box).length;
+  let b = $(".tpop-clear", box);
+  if (n < 2) { if (b) b.remove(); return; }
+  if (!b) { b = document.createElement("button"); b.className = "btn small tpop-clear"; b.dataset.tpopClear = "1"; box.prepend(b); }
+  b.textContent = `Close all ${n}`;
+}
+async function openPaperTrade(k) {
+  (S.paperOpen || (S.paperOpen = new Set())).add(k);
+  if (S.tab !== "paper") switchTab("paper");
+  S.paperKey = null; await loadPaper();
+  const row = $$("[data-ptoggle]").find((x) => x.dataset.ptoggle === k);
+  if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+}
+function sampleTrade() {
+  const p = ((S.paper && S.paper.history && S.paper.history.trades_list) || [])[0], at = (S.status && S.status.now) || new Date().toISOString();
+  if (!p) return { type: "open", key: "sample", trade_id: null, time: at, opened_at: at, underlying: "NIFTY", action: "BUY CE", option: "NIFTY (sample)", level_name: "Fast move",
+    expiry: null, lots: 2, lot_size: 65, qty: 130, entry: 100, stop: 90, target: 120, premium: 13065, lot_cost: 6500, lot_loss: 700 };
+  return { type: "open", key: "sample", trade_id: p.id, time: p.opened_at, opened_at: p.opened_at, underlying: p.underlying, action: p.action, option: p.option,
+    level_name: p.level_name, expiry: p.expiry ? String(p.expiry).slice(0, 10) : null, lots: p.lots, lot_size: p.lot_size, qty: p.qty, entry: p.entry,
+    stop: p.stop0, target: p.target, premium: p.premium, lot_cost: p.lot_cost, lot_loss: p.lot_loss };
+}
+function popupControlsHTML() {
+  const canNotify = "Notification" in window, deskOn = canNotify && Notification.permission === "granted" && pref("alertDesktop");
+  return `<div class="panel" style="margin-bottom:16px"><div class="panel-title"><h3>🔔 Trade popups</h3></div>
+    <div class="small muted">When a paper trade is taken, half booked, moved to break-even or closed, a popup appears on whichever tab you're on and stays until you close it, with a sound${canNotify ? " and a desktop notification that shows even when this window is in the background" : ""}.
+      After opening the dashboard, click anywhere on it once so the browser allows the sound.</div>
+    <div class="row" style="margin-top:10px">
+      <button class="btn small" data-psound title="Play a sound for new alerts and paper trades">${pref("alertSound") ? "🔊 Sound on" : "🔇 Sound off"}</button>
+      ${canNotify ? `<button class="btn small" data-pdesk title="Show a desktop notification for new alerts and paper trades, even when this window is in the background">${deskOn ? "🖥 Desktop alerts on" : "🖥 Desktop alerts off: turn on"}</button>` : ""}
+      <button class="btn small" data-psample>Show a sample popup</button></div></div>`;
 }
 
 function paperPosHTML(p) {
@@ -1548,7 +1676,7 @@ function renderPaper() {
       ${paperTradesTable(H.trades_list)}</div>`;
   const rules = `<div class="panel"><div class="panel-title"><h3>The rules</h3><span class="muted small">same rules live and in the test below</span></div><ul class="why" style="font-size:13px">${(P.rules || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>`;
   const keep = $$(".table-wrap", el).map((w) => w.scrollTop);
-  el.innerHTML = banner + pendingHTML(P.pending) + paperWarnings(P.warnings) + today + hist + rules + paperRulesForm(P) + paperTestHTML();
+  el.innerHTML = banner + pendingHTML(P.pending) + paperWarnings(P.warnings) + popupControlsHTML() + today + hist + rules + paperRulesForm(P) + paperTestHTML();
   $$(".table-wrap", el).forEach((w, i) => { if (keep[i]) w.scrollTop = keep[i]; });
   drawPaperEquity("pa-chart", H.equity);
   drawPaperEquity("pt-chart", S.paperTest && S.paperTest.main && S.paperTest.main.equity);
@@ -1633,6 +1761,12 @@ async function collectorAction(action) {
 
 // ---------- wiring ----------
 document.addEventListener("click", (e) => {
+  const tc = e.target.closest("[data-tpop-close]"); if (tc) { tc.closest(".tpop").remove(); popClearAll(); return; }
+  const tca = e.target.closest("[data-tpop-clear]"); if (tca) { $$("#trade-pops .tpop").forEach((x) => x.remove()); popClearAll(); return; }
+  const to = e.target.closest("[data-tpop-open]"); if (to) { to.closest(".tpop").remove(); popClearAll(); openPaperTrade(to.dataset.tpopOpen); return; }
+  if (e.target.closest("[data-psound]")) { toggleSound(); S.paperKey = null; renderPaper(); return; }
+  if (e.target.closest("[data-pdesk]")) { toggleDesktop().then(() => { S.paperKey = null; renderPaper(); }); return; }
+  if (e.target.closest("[data-psample]")) { announceTrade(sampleTrade(), true); return; }
   const cp = e.target.closest("[data-copy]");
   if (cp) { e.stopPropagation(); navigator.clipboard?.writeText(cp.dataset.copy).then(() => toast("Copied " + esc(cp.dataset.copy))); return; }
   const go = e.target.closest("[data-goto]"); if (go) { e.preventDefault(); switchTab(go.dataset.goto); return; }

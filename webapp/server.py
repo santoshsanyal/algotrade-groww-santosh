@@ -163,6 +163,15 @@ def index():
 
 
 # ---- status ----------------------------------------------------------------------------
+def _paper_events(s: Store, day: str) -> list[dict]:
+    """Today's paper trade moments (taken, half booked, stop to break-even, closed) for the popups."""
+    from algotrade import paper
+    try:
+        return paper.events(s, day)
+    except (OSError, ValueError, TypeError, KeyError):
+        return []
+
+
 @app.get("/api/status")
 def status():
     _apply_pending_if_due()
@@ -190,7 +199,8 @@ def status():
                    "last": records(latest)[0] if not latest.empty else None},
         "early": {"session": early.get("session"), "flagged": early.get("flagged") or []},
         "paper": {"today": int(pp["n"].iloc[0] or 0), "open": int(pp["open"].iloc[0] or 0),
-                  "last": records(last_p)[0] if not last_p.empty else None},
+                  "last": records(last_p)[0] if not last_p.empty else None,
+                  "events": _paper_events(s, now.date().isoformat())},
         "settings": settings_view(c),
         "pending": rule_lock.view(c),
         "last_log": last.iloc[0].to_dict() if not last.empty else None,

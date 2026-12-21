@@ -32,8 +32,10 @@ safety rules, step by step with screenshots.
    (fast moves left out, and levels that lost money in the alert test), sized so a stop-loss costs at most your risk
    per trade even if the price jumps 0.25R past it (a lot that would cost more is skipped, never forced; 10 lots at
    most), a daily loss limit that counts open trades at
-   their stop, at most 2 trades a day, a stop after 2 losses in a row, break-even and half booking at +1R, a
-   trailing stop, the 2R target and the 3:10 PM exit, all on live option prices with slippage and charges. The
+   their stop, at most 2 trades a day, a stop after 2 losses in a row, break-even and half booking at +1R (or at a
+   profit in rupees, such as ₹500), a trailing stop, the 2R target (or selling everything at a profit in rupees, such
+   as ₹1,000, worked out to the exact price with costs) and the 3:10 PM exit, all on live option prices with slippage
+   and charges. The
    same rules are replayed on the alert test's past alerts (walk-forward) with every losing trade listed
    (`python -m algotrade.paper`), with a what-if table that changes one rule at a time and checks both halves of the
    period, and `python -m algotrade.paper_report` explains where the money was made or lost. No rules can promise
@@ -93,7 +95,8 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
   notification), today's movers, option-chain scanner (PCR, max pain, OI walls), and a status line showing how many
   symbols have fresh prices and from where. Outside market hours it shows the last session.
 - **🧾 Paper trades**: a popup with a sound and a desktop notification on any tab when a paper trade is taken (the
-  option, buy price, stop-loss, target, and what 1 lot costs and risks), half booked, moved to break-even or closed;
+  option, buy price, stop-loss, the price it sells at, where the stop moves to break-even, and what 1 lot costs and
+  risks), half booked, moved to break-even or closed;
   today's paper P&L, the daily loss limit used, open trades with their live stop (break-even or
   trailing), closed trades and every skipped alert with the reason; all paper trades so far, each with its option,
   expiry, lots, quantity, money paid, every sale, stop moves and charges (click a row); the rules (editable), with

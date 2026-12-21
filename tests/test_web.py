@@ -322,6 +322,7 @@ def test_paper_trades_page(client, monkeypatch):
     assert {e["type"] for e in ev} & {"booked", "breakeven"}              # the open trade passed +1R
     taken = next(e for e in ev if e["type"] == "open")
     assert taken["option"] and taken["entry"] > taken["stop"] > 0 and taken["lot_cost"] > 0 and taken["lot_loss"] > 0
+    assert taken["sell_why"] == "target" and taken["sell_at"] == taken["target"] and taken["protect_at"] > taken["entry"]
     assert client.get("/api/paper/test").json()["state"] == "no_alert_test"
 
     calls = []
@@ -330,15 +331,17 @@ def test_paper_trades_page(client, monkeypatch):
     monkeypatch.setattr(backend, "start", lambda: calls.append("start"))
     o = d["open"][0]
     assert o["premium"] > 0 and o["qty"] == o["lots"] * o["lot_size"] and o["expiry"]           # every detail of a trade
+    assert o["sell_at"] == o["target"] and o["protect_words"] == "+1R"
     _clock(monkeypatch, client.demo_at.replace(hour=16, minute=0))      # after the close: new rules apply at once
     r = client.post("/api/paper/settings", json={"paper_levels": ["ORB", "MOVE"], "paper_trail_r": 0,
                                                  "max_trades_per_day": 3, "paper_last_entry": "13:5",
                                                  "paper_max_cost_r": 0.2, "paper_max_lots": 4,
-                                                 "paper_again_after_win": False}).json()
+                                                 "paper_again_after_win": False, "paper_protect_rupees": 500}).json()
     assert r["saved"] and r["restarted"] and calls == ["stop", "start"]
     assert r["settings"]["levels"] == ["ORB", "MOVE"] and r["settings"]["trail_r"] == 0 and r["settings"]["last_entry"] == "13:05"
     assert client.get("/api/paper").json()["limits"]["max_trades"] == 3
     assert r["settings"]["max_cost_r"] == 0.2 and r["settings"]["max_lots"] == 4
     assert r["settings"]["again_after_win"] is False and not any("again once" in x for x in r["rules"])
+    assert r["settings"]["protect_rupees"] == 500 and any("₹500 up after slippage" in x for x in r["rules"])
     assert client.post("/api/paper/settings", json={"paper_last_entry": "lunch"}).status_code == 400
     assert client.post("/api/paper/settings", json={"max_trades_per_day": 0}).status_code == 422

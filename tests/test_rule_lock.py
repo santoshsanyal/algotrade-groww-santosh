@@ -10,7 +10,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from test_e2e import home  # noqa: F401  (fixture)
 
-from algotrade import config, rule_lock
+from algotrade import config, paper, rule_lock
 from algotrade.timeutil import IST
 
 NOON = datetime(2026, 12, 18, 12, 32, tzinfo=IST)          # a Friday, market open
@@ -29,9 +29,17 @@ NEXT_MORNING = datetime(2026, 12, 21, 10, 0, tzinfo=IST)   # Monday, market open
     ("paper_max_cost_r", 0.1, 0.5, False), ("paper_gap_allowance_r", 0.25, 0.1, False),
     ("paper_last_entry", "14:30", "15:00", False), ("paper_last_entry", "14:30", "13:00", True),
     ("paper_again_after_win", False, True, False), ("paper_again_after_win", True, False, True),
-    ("paper_trail_r", 1.0, 0.0, False), ("paper_target_r", 2.0, 3.0, False)])
+    ("paper_trail_r", 1.0, 0.0, False), ("paper_target_r", 2.0, 3.0, False),
+    ("paper_protect_rupees", 0.0, 500.0, False), ("paper_profit_rupees", 1000.0, 0.0, False)])
 def test_what_counts_as_lowering_risk(key, old, new, ok):
     assert rule_lock.safer(key, old, new) is ok
+
+
+def test_exits_in_rupees_wait_mid_day_and_read_in_rupees(home):  # noqa: F811
+    out = rule_lock.save(config.load_config(), {"paper_protect_rupees": 500, "paper_profit_rupees": 0}, NOON)
+    assert out["held"] == [{"key": "paper_protect_rupees", "label": "Break-even at ₹ profit", "old": "off",
+                            "new": "₹500 profit"}] and out["applied"] == []          # 0 → 0 changes nothing
+    assert paper.rules_from(config.load_config()).protect_rupees == 0                     # today keeps its exits
 
 
 def test_outside_market_hours_everything_applies_at_once(home):  # noqa: F811

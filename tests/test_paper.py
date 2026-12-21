@@ -119,6 +119,74 @@ def test_position_survives_a_round_trip_to_the_database():
     assert q.legs == p.legs and q.stop == p.stop and q.qty_open == p.qty_open and q.net() == pytest.approx(p.net())
 
 
+# ---- exits set in rupees: exact prices, with slippage and charges ----------------------------------------------
+BIG = replace(RULES, risk_per_trade=5000, daily_max_loss=15000)
+
+
+def test_price_for_a_profit_is_the_exact_tick_where_it_is_reached():
+    _, p = take(BIG, sig={"stop_loss": 97.0}, lots=4)
+    for x in (0.0, 500.0, 1000.0, 2500.0):
+        px = p.price_for_net(x)
+        assert px == round(round(px / paper.TICK) * paper.TICK, 2)                     # a real price, on the tick
+        assert p.net(mark=px) >= x > p.net(mark=round(px - paper.TICK, 2))             # the first tick that makes it
+    assert abs(p.price_for_net(0.0) - p.be_price) <= paper.TICK + 1e-9
+    bar(p, 100, 103.5, 99.5, 103)                     # +1R: half booked; what is left has its own price for ₹1,000
+    px = p.price_for_net(1000.0)
+    assert len(p.legs) == 1 and p.net(mark=px) >= 1000 > p.net(mark=round(px - paper.TICK, 2))
+    p.close(T0, 104, "test")
+    assert p.price_for_net(1000.0) is None
+
+
+def test_sell_everything_at_a_profit_in_rupees():
+    """₹1,000 profit: everything is sold at the first price that leaves the whole trade ₹1,000 up after slippage and
+    charges, not a rupee less (and at most one tick's worth more)."""
+    _, p = take(replace(BIG, protect_rupees=500.0, profit_rupees=1000.0, book_half=False), sig={"stop_loss": 90.0}, lots=4)
+    plan = p.plan()
+    assert plan["sell_why"] == "₹1,000 profit" and plan["protect_at"] < plan["sell_at"] < p.target
+    bar(p, 100, plan["protect_at"], 99.5, plan["protect_at"] - 0.5)       # ₹500 up: stop to break-even, nothing sold
+    assert p.be_done and p.stop == p.be_price and not p.legs
+    bar(p, 103, 115, 102.5, 114, 2)                   # through the ₹1,000 price: sold there
+    assert p.status == "closed" and p.reason == "₹1,000 profit" and p.legs == [
+        {"time": p.legs[0]["time"], "qty": 260, "price": plan["sell_at"], "why": "₹1,000 profit"}]
+    assert 1000 <= p.net() < 1000 + 260 * paper.TICK
+
+
+def test_half_booked_at_a_profit_in_rupees_and_the_rest_cannot_lose():
+    """Break-even at ₹500 profit with 4 lots: 2 lots sold at the exact ₹500 price and the stop moved to break-even.
+    A fall back below the buy price then sells the rest at break-even, so the trade still ends up."""
+    _, p = take(replace(BIG, protect_rupees=500.0), sig={"stop_loss": 90.0}, lots=4)
+    at = p.plan()["protect_at"]
+    assert p.net(mark=at) >= 500 > p.net(mark=round(at - paper.TICK, 2)) and at < p.entry + p.r_unit   # before +1R
+    bar(p, 100, at + 0.2, 99.5, at)
+    assert p.legs == [{"time": p.legs[0]["time"], "qty": 130, "price": at, "why": "booked 2 of 4 lots at ₹500 profit"}]
+    assert p.stop == p.be_price and p.stop_kind() == "break-even stop" and p.worst_case() > 0
+    bar(p, at, at + 0.1, 99, 99.5, 2)                 # back below the buy price: the rest goes at break-even
+    assert p.status == "closed" and p.reason == "break-even stop" and p.legs[-1]["price"] == p.be_price
+    assert p.net() > 0                                # the money paid is back, with the half's profit on top
+
+
+def test_live_prices_book_half_at_the_price_seen_then_sell_at_the_profit():
+    _, p = take(replace(BIG, protect_rupees=500.0, profit_rupees=1000.0), sig={"stop_loss": 90.0}, lots=4)
+    plan = p.plan()
+    for px in (101.0, plan["protect_at"] + 0.4):
+        p.step(T0, px, px, px, px, tick=True)
+    assert p.legs[0]["qty"] == 130 and p.legs[0]["price"] == round(plan["protect_at"] + 0.4, 2)   # the price seen
+    at, why = p.exit_target()
+    assert why == "₹1,000 profit" and at > plan["sell_at"]     # 2 lots left must go higher for the whole ₹1,000
+    assert p.view()["sell_at"] == at
+    p.step(T0, 119.0, 119.0, 119.0, 119.0, tick=True)          # a jump: sold at the ₹1,000 price, like a limit order
+    assert p.status == "closed" and p.reason == "₹1,000 profit" and p.legs[-1]["price"] == at
+    assert 1000 <= p.net() < 1000 + 130 * paper.TICK
+
+
+def test_a_profit_level_past_the_target_never_fires():
+    _, p = take(replace(BIG, protect_rupees=50000.0, profit_rupees=90000.0), sig={"stop_loss": 97.0}, lots=1)
+    assert p.plan() == {"sell_at": 106.0, "sell_why": "target", "protect_at": None, "protect_words": None,
+                        "books_half": False}
+    bar(p, 100, 107, 99.5, 106.5)
+    assert p.reason == "target" and len(p.legs) == 1 and not p.stop_moves
+
+
 # ---- the moments the dashboard pops up -------------------------------------------------------------------------
 def test_each_trade_moment_has_a_lasting_key_in_order():
     _, p = take(sig={"stop_loss": 97.0}, lots=2)      # R = 3
@@ -146,6 +214,17 @@ def test_each_trade_moment_has_a_lasting_key_in_order():
     q = Position.from_json(p.to_row()["data"])        # read back from the database: the same keys
     q.id = 7
     assert [e["key"] for e in paper.trade_events(q)] == ["7:open", "7:sold0", "7:close"]
+
+
+def test_the_new_trade_moment_has_the_exact_exit_prices():
+    _, p = take(replace(BIG, protect_rupees=500.0, profit_rupees=1000.0), sig={"stop_loss": 90.0}, lots=4)
+    p.id = 9
+    o = paper.trade_events(p)[0]
+    assert {k: o[k] for k in ("sell_at", "sell_why", "protect_at", "protect_words", "books_half")} == p.plan()
+    assert o["protect_words"] == "₹500 profit" and o["books_half"] is True and o["sell_why"] == "₹1,000 profit"
+    _, q = take(sig={"stop_loss": 97.0}, lots=1)      # the R rules: break-even at +1R, sold at the target
+    assert q.plan() == {"sell_at": 106.0, "sell_why": "target", "protect_at": 103.0, "protect_words": "+1R",
+                        "books_half": False}
 
 
 def test_one_lot_trade_announces_the_break_even_move():
@@ -640,3 +719,19 @@ def test_paper_settings_from_the_dashboard(home):  # noqa: F811
     assert r.max_trades == 3 and r.stop_after_losses == 2          # a bad value is ignored, the default stays
     assert r.max_cost_r == 0.15 and r.max_lots == 0 and r.gap_allowance_r == 0.5
     assert any("Fast move" in x for x in paper.describe(r))
+
+
+def test_rupee_exits_from_the_settings(home):  # noqa: F811
+    config.save_settings(paper_protect_rupees=500, paper_profit_rupees="1000", paper_breakeven_at_r=0)
+    r = paper.rules_from(config.load_config())
+    assert (r.protect_rupees, r.profit_rupees, r.breakeven_at_r) == (500.0, 1000.0, 0)
+    words = " ".join(paper.describe(r))
+    assert "₹500 up after slippage and charges" in words and "₹1,000 up after slippage and charges" in words
+    assert "so what is left can't turn into a loss" in words
+    assert "so the trade can't turn into a loss" in " ".join(paper.describe(replace(r, book_half=False)))
+    p = Day(r, "2026-12-10").open_position({**SIG, "stop_loss": 90.0}, 4, T0)
+    assert (p.protect_rs, p.profit_rs, p.book_half, p.trail_r) == (500.0, 1000.0, True, 1.0)   # on, though +R is off
+    assert paper.warnings(replace(r, protect_rupees=1500.0))[-1].startswith("Trades are sold at ₹1,000 profit")
+    plain = {c: x for c, _, x in paper.variants(r)}["plain"]
+    assert plain.protect_rupees == plain.profit_rupees == 0             # the comparison without these steps
+    assert Position.from_json(p.to_row()["data"]).plan() == p.plan()    # kept with the trade in the database

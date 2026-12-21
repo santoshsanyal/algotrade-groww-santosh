@@ -15,10 +15,12 @@ allowed to lose, and they keep to it:
    It never risks more than what is left of today's loss limit, counting every open trade as if its stop were
    hit, and never spends more cash than your capital. After N losing trades in a row, or once the daily loss
    limit is used up, it stops for the day (the kill switch).
-3. How it manages a trade: the stop-loss is always there. At +1R it books half the lots (when there are 2 or
-   more) and moves the stop to break-even (entry plus charges), so the rest can't lose unless the price jumps
-   past the stop. Then the stop follows the best price 1R behind it. The rest is sold at the target, or at
-   3:10 PM.
+3. How it manages a trade: the stop-loss is always there. At +1R (or, when set, once the trade is a set number
+   of rupees up after slippage and charges) it books half the lots (when there are 2 or more) and moves the stop
+   to break-even (entry plus charges), so the rest can't lose unless the price jumps past the stop. Then the stop
+   follows the best price 1R behind it. The rest is sold at the target (or, when set, once the whole trade is a
+   set number of rupees up after costs), or at 3:10 PM. Those rupee levels are exact prices on the 0.05 tick,
+   worked out with the same slippage and charges as the trade's result.
 
 The same rules replay past alerts (paper_test): the alert test's real option prices, walk-forward (a level is
 judged only on alerts from earlier days), with slippage and charges, losing trades included.
@@ -48,7 +50,7 @@ DEFAULTS = {"enabled": True, "levels": ["ORB", "PDH", "PDL", "RANGE"], "use_trac
             "min_track_alerts": 20, "last_entry": "14:30", "one_per_symbol": True, "again_after_win": True,
             "stop_after_losses": 2,
             "max_cost_r": 0.5, "breakeven_at_r": 1.0, "book_half": True, "trail_r": 1.0, "target_r": 2.0,
-            "max_lots": 10, "gap_allowance_r": 0.25, "poll_seconds": 3}
+            "protect_rupees": 0, "profit_rupees": 0, "max_lots": 10, "gap_allowance_r": 0.25, "poll_seconds": 3}
 TICK = 0.05                     # option price step on NSE
 
 
@@ -84,6 +86,8 @@ class Rules:
     book_half: bool = True
     trail_r: float = 1.0                   # 0 = off
     target_r: float = 2.0
+    protect_rupees: float = 0.0            # ₹ up after costs that books half and moves the stop to break-even (0 = at +breakeven_at_r R)
+    profit_rupees: float = 0.0             # ₹ up after costs that sells everything (0 = off: the R target only)
     slippage: float = 0.005                # fraction of the premium, each side
     brokerage: float = 20.0                # ₹ per order
     limits: bool = True                    # False: take every alert at 1+ lot (the "every alert" comparison)
@@ -114,6 +118,7 @@ def rules_from(cfg: dict) -> Rules:
         max_lots=max(0, int(p["max_lots"])), gap_allowance_r=max(0.0, float(p["gap_allowance_r"])),
         breakeven_at_r=max(0.0, float(p["breakeven_at_r"])), book_half=bool(p["book_half"]),
         trail_r=max(0.0, float(p["trail_r"])), target_r=max(0.5, float(p["target_r"])),
+        protect_rupees=max(0.0, float(p["protect_rupees"])), profit_rupees=max(0.0, float(p["profit_rupees"])),
         slippage=float(p.get("slippage_pct", at.get("slippage_pct", 0.5))) / 100,
         brokerage=float(p.get("brokerage_per_order", at.get("brokerage_per_order", 20))),
         enabled=bool(p["enabled"]), poll_seconds=max(1.0, float(p["poll_seconds"])))
@@ -136,6 +141,9 @@ def warnings(r: Rules) -> list[str]:
     if dpct > 6.0 + 1e-9:
         out.append(f"Your daily loss limit is {dpct:g}% of your capital: three bad days would lose about "
                    f"{100 * (1 - (1 - dpct / 100) ** 3):.0f}%. A daily limit of 2–5% is common.")
+    if 0 < r.profit_rupees <= r.protect_rupees:
+        out.append(f"Trades are sold at {rupee(r.profit_rupees)} profit before they reach the {rupee(r.protect_rupees)} that "
+                   "moves the stop to break-even, so that step never happens. Set break-even at a smaller profit.")
     return out
 
 
@@ -190,12 +198,17 @@ def describe(r: Rules) -> list[str]:
            + (f" Stops for the day after {r.stop_after_losses} losing trade{'s' if r.stop_after_losses != 1 else ''} in a row." if r.stop_after_losses else ""),
            f"Skips a trade when charges and slippage would eat more than {r.max_cost_r:.0%} of 1R.",
            f"Never spends more than your {rupee(r.capital)} capital on option premiums."]
-    if r.breakeven_at_r > 0:
-        out.append(f"At +{r.breakeven_at_r:g}R: " + ("books half the lots (with 2 or more) and " if r.book_half else "")
-                   + "moves the stop to break-even (entry plus charges)"
-                   + (f", then trails it {r.trail_r:g}R behind the best price." if r.trail_r > 0 else "."))
-    out.append(f"Sells the rest at +{r.target_r:g}R (the target) or at {exit_label(r.exit_by)[:-5]}. No new trades "
-               f"after {exit_label(r.last_entry)[:-5]}.")
+    if r.protect_rupees > 0 or r.breakeven_at_r > 0:
+        at = (f"Once a trade is {rupee(r.protect_rupees)} up after slippage and charges" if r.protect_rupees > 0
+              else f"At +{r.breakeven_at_r:g}R")
+        out.append(at + ": " + ("books half the lots (with 2 or more) and " if r.book_half else "")
+                   + "moves the stop to break-even (entry plus charges), so " + ("what is left" if r.book_half else "the trade")
+                   + " can't turn into a loss unless the price jumps past it"
+                   + (f"; then trails it {r.trail_r:g}R behind the best price." if r.trail_r > 0 else "."))
+    sell = (f"Sells what is left once the whole trade is {rupee(r.profit_rupees)} up after slippage and charges (or at "
+            f"+{r.target_r:g}R, the target, if that comes first)" if r.profit_rupees > 0
+            else f"Sells the rest at +{r.target_r:g}R (the target)")
+    out.append(f"{sell}, or at {exit_label(r.exit_by)[:-5]}. No new trades after {exit_label(r.last_entry)[:-5]}.")
     out.append(f"Costs: {r.slippage * 100:.1f}% slippage each way, ₹{r.brokerage:g} per order, STT, exchange charges, "
                "stamp duty and GST.")
     return out
@@ -222,6 +235,8 @@ class Position:
     be_at_r: float = 1.0
     book_half: bool = True
     trail_r: float = 1.0
+    protect_rs: float = 0.0          # ₹ up after costs that books half and moves the stop to break-even (0: +be_at_r R)
+    profit_rs: float = 0.0           # ₹ up after costs that sells everything (0: the target only)
     note: str = ""                   # why it was taken (sizing)
     id: int | None = None
     status: str = "open"
@@ -293,6 +308,55 @@ class Position:
         rr = self.risk_rupees
         return self.net(mark) / rr if rr > 0 else 0.0
 
+    # -- exact exit prices --
+    def price_for_net(self, rupees: float) -> float | None:
+        """The lowest price on the 0.05 tick at which selling what is still open leaves the whole trade at least
+        `rupees` up after slippage and charges (lots already sold counted). None when nothing is open."""
+        if self.qty_open <= 0:
+            return None
+        base = self.net(mark=0.0)
+        per_rupee = self.net(mark=1.0) - base            # net is a straight line in the price: charges are percentages
+        if per_rupee <= 0:
+            return None
+        px = round(max(TICK, math.ceil((rupees - base) / per_rupee / TICK - 1e-6) * TICK), 2)
+        while self.net(mark=px) < rupees - 1e-6:          # never a tick too low ...
+            px = round(px + TICK, 2)
+        while px > TICK and self.net(mark=round(px - TICK, 2)) >= rupees - 1e-6:     # ... nor a tick too high
+            px = round(px - TICK, 2)
+        return px
+
+    def be_trigger(self) -> float | None:
+        """The price that books half and moves the stop to break-even: where the trade is `protect_rs` rupees up
+        after costs, or else +be_at_r R. None when that step is off."""
+        if self.protect_rs > 0:
+            return self.price_for_net(self.protect_rs)
+        if self.be_at_r > 0 and self.r_unit > 0:
+            return self.entry + self.be_at_r * self.r_unit
+        return None
+
+    def be_words(self) -> str:
+        return f"{rupee(self.protect_rs)} profit" if self.protect_rs > 0 else f"+{self.be_at_r:g}R"
+
+    def exit_target(self) -> tuple[float, str]:
+        """Where what is still open is sold for profit, and why: the price that leaves the whole trade `profit_rs`
+        rupees up after costs, when that comes before the target, or else the target."""
+        if self.profit_rs > 0:
+            px = self.price_for_net(self.profit_rs)
+            if px is not None and px < self.target:
+                return px, f"{rupee(self.profit_rs)} profit"
+        return self.target, "target"
+
+    def plan(self) -> dict:
+        """The exits as planned when the trade was taken, as exact prices: where the stop moves to break-even (and
+        half is booked), and where it is sold for profit."""
+        f = replace(self, legs=[], stop_moves=[], qty_open=self.qty, status="open", be_done=False, stop=self.stop0,
+                    peak=self.entry)
+        sell_at, sell_why = f.exit_target()
+        trig = f.be_trigger()
+        on = trig is not None and f.r_unit > 0 and trig < sell_at
+        return {"sell_at": round(sell_at, 2), "sell_why": sell_why, "protect_at": round(trig, 2) if on else None,
+                "protect_words": f.be_words() if on else None, "books_half": bool(on and self.book_half and self.lots >= 2)}
+
     # -- events --
     def _leg(self, t: str, q: int, price: float, why: str) -> None:
         q = min(q, self.qty_open)
@@ -322,29 +386,32 @@ class Position:
         """One price update: a 5-minute option candle (backtest) or a live price (tick=True, o=h=l=c). Cautious
         where a candle can't tell the order: a stop touched in the same candle as the target counts first, and a
         jump past the target books only the target. A stop raised during a candle (at +1R, or trailing its high)
-        is hit in that candle only if the candle closed below it (the close comes after the high)."""
+        is hit in that candle only if the candle closed below it (the close comes after the high). Profit levels
+        in rupees are exact prices (exit_target, be_trigger), checked the same way as the target and +1R."""
         if self.status != "open":
             return
         o, h, lo, c = (float(x) for x in (o, h, lo, c))
         self.last_price, self.last_time = c, t
         if o <= self.stop:
             return self.close(t, o, self.stop_kind() + ("" if tick else " (gap)"))
-        if o >= self.target:
-            return self.close(t, self.target, "target")
+        tgt, why = self.exit_target()
+        if o >= tgt:
+            return self.close(t, tgt, why)
         if lo <= self.stop:
             return self.close(t, self.stop, self.stop_kind())
         before = self.stop
         R = self.r_unit
-        trigger = self.entry + self.be_at_r * R
-        if self.be_at_r > 0 and not self.be_done and R > 0 and h >= trigger:
+        trigger = None if self.be_done else self.be_trigger()
+        if trigger is not None and R > 0 and trigger < tgt and h >= trigger:
             if self.book_half and self.lots >= 2 and self.qty_open == self.qty:
                 half = self.lots // 2
                 self._leg(t, half * self.lot_size, c if tick else trigger,
-                          f"booked {half} of {self.lots} lots at +{self.be_at_r:g}R")
+                          f"booked {half} of {self.lots} lots at {self.be_words()}")
             self.be_done = True
             self._move_stop(t, min(self.be_price, trigger - TICK), "break-even")
-        if h >= self.target:
-            return self.close(t, self.target, "target")
+            tgt, why = self.exit_target()             # what is left now has its own price for the profit
+        if h >= tgt:
+            return self.close(t, tgt, why)
         self.peak = max(self.peak, h)
         if self.be_done and self.trail_r > 0:
             self._move_stop(t, self.peak - self.trail_r * R, "trailing")
@@ -384,6 +451,11 @@ class Position:
     def view(self) -> dict:
         """What the dashboard shows for a trade."""
         d = asdict(self)
+        plan = self.plan()
+        if self.status == "open":                      # after half is booked, the rest has its own profit price
+            at, why = self.exit_target()
+            plan.update(sell_at=round(at, 2), sell_why=why)
+        d.update(plan)
         d.update(qty=self.qty, fill=round(self.fill, 2), r_unit=round(self.r_unit, 2), be_price=round(self.be_price, 2),
                  risk_rupees=round(self.risk_rupees, 2), net=round(self.net(), 2), r=round(self.r_mult(), 2),
                  lot_cost=round(self.entry * self.lot_size, 2),
@@ -517,12 +589,14 @@ class Day:
                       expiry: str | None = None) -> Position:
         r = self.rules
         entry, stop = float(sig["entry"]), float(sig["stop_loss"])
+        be_on = r.breakeven_at_r > 0 or r.protect_rupees > 0
         p = Position(underlying=str(sig["underlying"]), kind=str(sig.get("kind") or ""), action=str(sig.get("action") or ""),
                      option=str(sig.get("trading_symbol") or sig.get("option") or ""), lot_size=int(sig["lot_size"]),
                      lots=int(lots), entry=entry, stop0=stop, target=round(entry + r.target_r * (entry - stop), 2),
                      opened_at=opened_at, day=self.day, exchange=exchange, expiry=expiry, slippage=r.slippage,
-                     brokerage=r.brokerage, be_at_r=r.breakeven_at_r, book_half=r.book_half and r.breakeven_at_r > 0,
-                     trail_r=r.trail_r if r.breakeven_at_r > 0 else 0.0, note=note)
+                     brokerage=r.brokerage, be_at_r=r.breakeven_at_r, book_half=r.book_half and be_on,
+                     trail_r=r.trail_r if be_on else 0.0, protect_rs=r.protect_rupees, profit_rs=r.profit_rupees,
+                     note=note)
         self.taken.append(p)
         return p
 
@@ -827,7 +901,7 @@ def trade_events(p: Position) -> list[dict]:
             "stop_pct": round(100 * (p.entry - p.stop0) / p.entry, 1) if p.entry else None,
             "target_pct": round(100 * (p.target - p.entry) / p.entry, 1) if p.entry else None,
             "lot_cost": round(p.entry * lot, 2),
-            "lot_loss": round(loss_at_stop(p.entry, p.stop0, lot, p.slippage, p.brokerage), 2)}]
+            "lot_loss": round(loss_at_stop(p.entry, p.stop0, lot, p.slippage, p.brokerage), 2), **p.plan()}]
 
     def stop_at(t: str) -> float:
         moved = [m["stop"] for m in p.stop_moves if str(m["time"]) <= str(t)]
@@ -995,9 +1069,9 @@ def _replay(alerts: pd.DataFrame, paths: dict, rules: Rules, walk_forward: bool 
 
 
 def variants(rules: Rules) -> list[tuple[str, str, Rules]]:
-    plain = replace(rules, breakeven_at_r=0.0, book_half=False, trail_r=0.0)
+    plain = replace(rules, breakeven_at_r=0.0, book_half=False, trail_r=0.0, protect_rupees=0.0, profit_rupees=0.0)
     every = replace(rules, limits=False, levels=ALL_LEVELS, use_track_record=False, breakeven_at_r=0.0,
-                    book_half=False, trail_r=0.0, target_r=2.0)
+                    book_half=False, trail_r=0.0, target_r=2.0, protect_rupees=0.0, profit_rupees=0.0)
     return [("rules", "Your paper rules", rules),
             ("plain", "Same, without break-even and trailing (stop or 2R target only)", plain),
             ("every", "Every alert, no limits (as in the alert test)", every)]

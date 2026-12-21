@@ -439,6 +439,7 @@ def run(groww=None, store=None, cfg=None, limiter=None, days: int | None = None,
     from .access import PLAN_HELP, is_forbidden
     from .backtest_alerts import pick_symbols
     from .config import ROOT, load_config
+    from .instruments import download as download_instruments
     from .instruments import fno_universe
     from .ratelimit import RateLimiter
     from .storage import Store
@@ -498,7 +499,7 @@ def run(groww=None, store=None, cfg=None, limiter=None, days: int | None = None,
                                       max(10, int(rl["live_data_per_min"] * share)))
             api = _Api(groww, limiter, root)
             _status(root, "running", "Loading the F&O list ...")
-            uni = fno_universe(groww.get_all_instruments(), cfg, today=now.date())
+            uni = fno_universe(download_instruments(groww), cfg, today=now.date())
             if uni.empty:
                 raise RuntimeError("Groww's instrument list has no F&O underlyings.")
             pick = pick_symbols(store, uni, cfg, stocks if stocks > 0 else 10_000, symbols)

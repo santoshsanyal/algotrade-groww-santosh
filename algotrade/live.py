@@ -34,6 +34,7 @@ from .auth import get_client
 from .breakout import BreakoutDetector, make_card, move_steps
 from .candles import Candle, CandleBuilder, ts_from_millis
 from .config import ROOT, load_config
+from .instruments import download as download_instruments
 from .instruments import fno_universe
 from .optionchain import chain_to_frame, summary, window
 from .ratelimit import RateLimiter
@@ -93,7 +94,7 @@ class Collector:
         self.limiter = RateLimiter(per_s, per_m)                          # everything goes through this one
         self.chain_limiter = RateLimiter(max(1, int(per_s * share)), max(1, int(per_m * share)))   # + this for chains
         log.info("Downloading Groww's instrument list ...")
-        instruments = self.groww.get_all_instruments()
+        instruments = download_instruments(self.groww)
         self.universe = fno_universe(instruments, cfg, today=self.started.date())
         if self.universe.empty:
             raise RuntimeError("Groww's instrument list had no option contracts (download problem?)")

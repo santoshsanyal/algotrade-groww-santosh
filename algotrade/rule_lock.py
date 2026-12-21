@@ -26,7 +26,7 @@ PENDING = "data/settings_pending.json"
 LOCKED = ("capital", "risk_per_trade_pct", "daily_max_loss_pct", "max_trades_per_day", "max_open_positions",
           "paper_levels", "paper_use_track_record", "paper_last_entry", "paper_stop_after_losses",
           "paper_again_after_win", "paper_breakeven_at_r", "paper_book_half", "paper_trail_r", "paper_target_r",
-          "paper_max_cost_r", "paper_max_lots", "paper_gap_allowance_r")
+          "paper_max_cost_r", "paper_max_lots", "paper_gap_allowance_r", "paper_protect_rupees", "paper_profit_rupees")
 
 LABELS = {"capital": "Capital", "risk_per_trade_pct": "Risk per trade", "daily_max_loss_pct": "Daily loss limit",
           "max_trades_per_day": "Trades a day", "max_open_positions": "Open at a time",
@@ -35,7 +35,8 @@ LABELS = {"capital": "Capital", "risk_per_trade_pct": "Risk per trade", "daily_m
           "paper_again_after_win": "Trade a stock again after a win", "paper_breakeven_at_r": "Break-even at +R",
           "paper_book_half": "Book half at break-even", "paper_trail_r": "Trail the stop (R behind)",
           "paper_target_r": "Target (R)", "paper_max_cost_r": "Skip if costs are over",
-          "paper_max_lots": "Lots a trade at most", "paper_gap_allowance_r": "Allow for a jump past the stop (R)"}
+          "paper_max_lots": "Lots a trade at most", "paper_gap_allowance_r": "Allow for a jump past the stop (R)",
+          "paper_protect_rupees": "Break-even at ₹ profit", "paper_profit_rupees": "Sell everything at ₹ profit"}
 
 _LOWER_IS_SAFER = ("capital", "risk_per_trade_pct", "daily_max_loss_pct", "max_trades_per_day", "max_open_positions",
                    "paper_max_cost_r", "paper_last_entry")
@@ -82,7 +83,7 @@ def safer(key: str, old, new) -> bool:
         return not new or bool(old)
     if key == "paper_levels":
         return set(new) <= set(old)
-    return False      # how a trade is managed (break-even, half booking, trailing, target): a rule change, it waits
+    return False      # how a trade is managed (break-even, half booking, trailing, target, ₹ profit): a rule change, it waits
 
 
 def split(cfg: dict, vals: dict, now: datetime) -> tuple[dict, dict]:
@@ -204,6 +205,8 @@ def show(key: str, v) -> str:
         return ", ".join(LEVEL_NAMES.get(x, x) for x in v) or "none"
     if key in ("paper_stop_after_losses", "paper_max_lots") and v == 0:
         return "off" if key == "paper_stop_after_losses" else "no cap"
+    if key in ("paper_protect_rupees", "paper_profit_rupees"):
+        return f"₹{v:,.0f} profit" if v else "off"
     return f"{v:g}" if isinstance(v, float) else str(v)
 
 

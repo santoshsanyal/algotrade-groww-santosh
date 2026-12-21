@@ -1334,14 +1334,20 @@ const chimeKind = (e) => (e.type === "open" ? "open" : e.type === "close" ? (e.n
 const reasonText = (r) => {
   r = String(r || "");
   if (r === "target") return "target hit";
+  if (/^₹[\d,]+ profit$/.test(r)) return r + " reached";
   if (r.startsWith("closed at")) return "closed when the app restarted";
   if (/^(stop-loss|break-even stop|trailing stop)/.test(r)) return r.replace(" (gap)", "") + " hit" + (r.includes("(gap)") ? " (price jumped past it)" : "");
   return r;
 };
+// Where a trade is sold for profit: the target, or the price that makes it ₹X up after costs (exact, on the tick).
+const sellAt = (p) => p.sell_at ?? p.target;
+const sellByRupees = (p) => !!p.sell_why && p.sell_why !== "target";
+const sellLabel = (p) => (sellByRupees(p) ? `Sell at ${esc(p.sell_why)}` : "Target");
+const protectHTML = (p) => (p.protect_at != null ? `🔒 At ₹${fmt(p.protect_at)} (${esc(p.protect_words)}): ${p.books_half ? "sell half and " : ""}move the stop-loss to break-even` : "");
 function tradeText(e) {
   const lots = (n) => `${fmt0(n)} lot${n === 1 ? "" : "s"}`;
   if (e.type === "open") return { title: `🧾 Paper trade taken: ${e.underlying}`,
-    body: `${e.action} ${e.option} · buy near ₹${fmt(e.entry)} · stop-loss ₹${fmt(e.stop)} · target ₹${fmt(e.target)} · ${lots(e.lots)}` };
+    body: `${e.action} ${e.option} · buy near ₹${fmt(e.entry)} · stop-loss ₹${fmt(e.stop)} · ${sellByRupees(e) ? `sell at ₹${fmt(e.sell_at)} (${e.sell_why})` : `target ₹${fmt(e.target)}`} · ${lots(e.lots)}` };
   if (e.type === "booked") return { title: `🔒 Half booked: ${e.underlying}`,
     body: `Sold ${fmt0(e.lots_sold)} of ${lots(e.lots)} of ${e.option} at ₹${fmt(e.price)}. Stop-loss for the other ${lots(e.lots_left)} is now ₹${fmt(e.stop)}.` };
   if (e.type === "breakeven") return { title: `🔒 Stop-loss to break-even: ${e.underlying}`, body: `${e.option}: stop-loss is now ₹${fmt(e.stop)}.` };
@@ -1368,11 +1374,13 @@ function tradePopup(e, sample = false) {
       <div class="small muted">${esc(e.level_name)} alert${e.expiry ? ` · expiry ${esc(e.expiry)}` : ""}</div>
       <div class="levels"><div class="lv e"><div class="k">Buy near</div><div class="v num">₹${fmt(e.entry)}</div></div>
         <div class="lv s"><div class="k">Stop-loss</div><div class="v num">₹${fmt(e.stop)}</div></div>
-        <div class="lv t"><div class="k">Target</div><div class="v num">₹${fmt(e.target)}</div></div></div>
+        <div class="lv t"><div class="k">${sellLabel(e)}</div><div class="v num">₹${fmt(sellAt(e))}</div></div></div>
+      ${e.protect_at != null ? `<div class="small" style="margin-bottom:3px">${protectHTML(e)}.</div>` : ""}
       <div class="small">Paper size: ${lots(e.lots)} × ${fmt0(e.lot_size)} = ${fmt0(e.qty)} qty · ${rupee(e.premium)}</div>
       <div class="small muted">1 lot costs about ${rupee(e.lot_cost)} and loses about ${rupee(e.lot_loss)} at the stop-loss.</div>`;
   } else if (e.type === "booked") {
-    body = `<div class="small">Sold ${fmt0(e.lots_sold)} of ${lots(e.lots)} of <b class="num">${opt}</b> at ₹${fmt(e.price)} (${pct(e.chg_pct)} from the buy price).</div>
+    const lvl = (String(e.why || "").match(/ at (₹[\d,]+ profit|\+[\d.]+R)$/) || [])[1];
+    body = `<div class="small">Sold ${fmt0(e.lots_sold)} of ${lots(e.lots)} of <b class="num">${opt}</b> at ₹${fmt(e.price)}${lvl ? `, the ${esc(lvl)} level` : ""} (${pct(e.chg_pct)} from the buy price).</div>
       <div class="small" style="margin-top:3px">Stop-loss for the other ${lots(e.lots_left)} moved to <b>₹${fmt(e.stop)}</b>, about the buy price plus charges.</div>`;
   } else if (e.type === "breakeven") {
     body = `<div class="small"><b class="num">${opt}</b>: stop-loss moved to <b>₹${fmt(e.stop)}</b>, about the buy price plus charges.</div>`;
@@ -1410,10 +1418,12 @@ async function openPaperTrade(k) {
 function sampleTrade() {
   const p = ((S.paper && S.paper.history && S.paper.history.trades_list) || [])[0], at = (S.status && S.status.now) || new Date().toISOString();
   if (!p) return { type: "open", key: "sample", trade_id: null, time: at, opened_at: at, underlying: "NIFTY", action: "BUY CE", option: "NIFTY (sample)", level_name: "Fast move",
-    expiry: null, lots: 2, lot_size: 65, qty: 130, entry: 100, stop: 90, target: 120, premium: 13065, lot_cost: 6500, lot_loss: 700 };
+    expiry: null, lots: 2, lot_size: 65, qty: 130, entry: 100, stop: 90, target: 120, premium: 13065, lot_cost: 6500, lot_loss: 700,
+    sell_at: 120, sell_why: "target", protect_at: 110, protect_words: "+1R", books_half: true };
   return { type: "open", key: "sample", trade_id: p.id, time: p.opened_at, opened_at: p.opened_at, underlying: p.underlying, action: p.action, option: p.option,
     level_name: p.level_name, expiry: p.expiry ? String(p.expiry).slice(0, 10) : null, lots: p.lots, lot_size: p.lot_size, qty: p.qty, entry: p.entry,
-    stop: p.stop0, target: p.target, premium: p.premium, lot_cost: p.lot_cost, lot_loss: p.lot_loss };
+    stop: p.stop0, target: p.target, premium: p.premium, lot_cost: p.lot_cost, lot_loss: p.lot_loss,
+    sell_at: p.sell_at, sell_why: p.sell_why, protect_at: p.protect_at, protect_words: p.protect_words, books_half: p.books_half };
 }
 function popupControlsHTML() {
   const canNotify = "Notification" in window, deskOn = canNotify && Notification.permission === "granted" && pref("alertDesktop");
@@ -1438,8 +1448,8 @@ function paperPosHTML(p) {
     <div class="big" style="margin:8px 0 4px">${esc(p.option)}</div>
     <div class="levels"><div class="lv e"><div class="k">Bought at</div><div class="v num">₹${fmt(p.entry)}</div></div>
       <div class="lv"><div class="k">Now</div><div class="v num">₹${fmt(p.last_price)}</div></div>
-      <div class="lv t"><div class="k">Target</div><div class="v num">₹${fmt(p.target)}</div></div></div>
-    <div class="chips">${stopChip}<span class="chip">${fmt0(p.lots)} lot${p.lots === 1 ? "" : "s"} × ${fmt0(p.lot_size)} = ${fmt0(p.qty)} qty${p.qty_open !== p.qty ? ` · ${fmt0(p.qty_open)} still open` : ""}</span>
+      <div class="lv t"><div class="k">${sellLabel(p)}</div><div class="v num">₹${fmt(sellAt(p))}</div></div></div>
+    <div class="chips">${stopChip}${!p.be_done && p.protect_at != null ? `<span class="chip" title="An exact price, worked out with the same slippage and charges as the result">${protectHTML(p)}</span>` : ""}<span class="chip">${fmt0(p.lots)} lot${p.lots === 1 ? "" : "s"} × ${fmt0(p.lot_size)} = ${fmt0(p.qty)} qty${p.qty_open !== p.qty ? ` · ${fmt0(p.qty_open)} still open` : ""}</span>
       <span class="chip" title="Quantity × the price with slippage">Paid ${rupee(p.premium)}</span>${p.expiry ? `<span class="chip">Expiry ${esc(String(p.expiry).slice(0, 10))}</span>` : ""}
       <span class="chip ${p.worst_case < 0 ? "r" : "g"}" title="If the stop is hit now (gaps aside), after slippage and charges">If stopped now: ${rupee(p.worst_case)}</span></div>
     ${(p.legs || []).length ? `<div class="small muted">${p.legs.map((l) => `${timeIST(l.time)} sold ${fmt0(l.qty)} at ₹${fmt(l.price)} (${esc(l.why)})`).join(" · ")}</div>` : ""}
@@ -1463,7 +1473,8 @@ function paperTradeDetail(p) {
       ${kv("Bought at", `₹${fmt(p.entry)} <span class="muted small">alert price · ₹${fmt(p.fill)} with slippage</span>`)}
       ${kv("Money paid", `<b>${rupee(p.premium)}</b> <span class="muted small">${fmt0(p.qty)} × ₹${fmt(p.fill)}</span>`)}
       ${kv("Stop-loss", `₹${fmt(p.stop0)} <span class="muted small">${p.stop_pct != null ? fmt(p.stop_pct, 1) + "% below" : ""}${p.stop > p.stop0 + 1e-9 ? ` · now ₹${fmt(p.stop)} (${esc(p.stop_kind)})` : ""}</span>`, "down")}
-      ${kv("Target", `₹${fmt(p.target)}`, "up")}
+      ${kv("Target", `₹${fmt(p.target)}${sellByRupees(p) ? ` <span class="muted small">· sells at ₹${fmt(p.sell_at)} (${esc(p.sell_why)}) if that comes first</span>` : ""}`, "up")}
+      ${kv("Break-even step", p.protect_at != null ? `₹${fmt(p.protect_at)} <span class="muted small">at ${esc(p.protect_words)}: ${p.books_half ? "sells half, " : ""}stop-loss to ₹${fmt(p.be_price)}</span>` : "off")}
       ${kv("Planned loss at the stop", rupee(-p.risk_rupees), "down")}
       ${kv("Break-even price", `₹${fmt(p.be_price)} <span class="muted small">gets the money paid and charges back</span>`)}
       ${open ? kv("Now", `₹${fmt(p.last_price)} <span class="muted small">at ${timeIST(p.last_time)}</span>`) :
@@ -1635,7 +1646,9 @@ function paperRulesForm(P) {
         <div class="small"><label class="row" style="justify-content:space-between">Break-even at +R (0 = off) <input type="number" name="paper_breakeven_at_r" min="0" max="10" step="0.25" value="${esc(s.breakeven_at_r)}" style="width:70px"></label>
           <label class="row" style="gap:6px"><input type="checkbox" name="paper_book_half" ${s.book_half ? "checked" : ""}> Book half there (2+ lots)</label>
           <label class="row" style="justify-content:space-between">Trail the stop R behind (0 = off) <input type="number" name="paper_trail_r" min="0" max="10" step="0.25" value="${esc(s.trail_r)}" style="width:70px"></label>
-          <label class="row" style="justify-content:space-between">Target at +R <input type="number" name="paper_target_r" min="0.5" max="10" step="0.25" value="${esc(s.target_r)}" style="width:70px"></label></div>
+          <label class="row" style="justify-content:space-between">Target at +R <input type="number" name="paper_target_r" min="0.5" max="10" step="0.25" value="${esc(s.target_r)}" style="width:70px"></label>
+          <label class="row" style="justify-content:space-between" title="Once a trade is this many rupees up after slippage and charges: book half (with 2+ lots, if ticked) and move the stop to break-even. When set, it replaces Break-even at +R.">Break-even at ₹ profit (0 = off) <input type="number" name="paper_protect_rupees" min="0" step="50" value="${esc(s.protect_rupees ?? 0)}" style="width:70px"></label>
+          <label class="row" style="justify-content:space-between" title="Sell everything once the whole trade is this many rupees up after slippage and charges, or at the target if that comes first.">Sell all at ₹ profit (0 = off) <input type="number" name="paper_profit_rupees" min="0" step="50" value="${esc(s.profit_rupees ?? 0)}" style="width:70px"></label></div>
         <div class="small"><label class="row" style="justify-content:space-between" title="Skips alerts whose stop-loss is so close that slippage and charges would eat more than this share of the planned loss">Skip if costs are over (% of planned loss) <input type="number" name="paper_max_cost_pct" min="1" max="500" step="1" value="${esc(Math.round((s.max_cost_r ?? 0.5) * 100))}" style="width:70px"></label>
           <label class="row" style="justify-content:space-between">Lots a trade at most (0 = no cap) <input type="number" name="paper_max_lots" min="0" max="500" value="${esc(s.max_lots ?? 10)}" style="width:70px"></label>
           <label class="row" style="justify-content:space-between" title="Each trade is sized so the loss stays within your risk per trade even if the price jumps this many R past the stop-loss before it sells">Allow for a jump past the stop (R) <input type="number" name="paper_gap_allowance_r" min="0" max="5" step="0.05" value="${esc(s.gap_allowance_r ?? 0.25)}" style="width:70px"></label></div>
@@ -1701,6 +1714,7 @@ async function savePaperRules(e) {
     paper_stop_after_losses: num("paper_stop_after_losses"), paper_last_entry: F.paper_last_entry.value, paper_breakeven_at_r: num("paper_breakeven_at_r"),
     paper_book_half: F.paper_book_half.checked, paper_trail_r: num("paper_trail_r"), paper_target_r: num("paper_target_r"),
     paper_again_after_win: F.paper_again_after_win.checked,
+    paper_protect_rupees: num("paper_protect_rupees"), paper_profit_rupees: num("paper_profit_rupees"),
     paper_max_cost_r: num("paper_max_cost_pct") / 100, paper_max_lots: num("paper_max_lots"), paper_gap_allowance_r: num("paper_gap_allowance_r") };
   try {
     const r = await api("/api/paper/settings", { method: "POST", body: JSON.stringify(body) });

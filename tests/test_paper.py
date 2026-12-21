@@ -727,6 +727,8 @@ def test_rupee_exits_from_the_settings(home):  # noqa: F811
     assert (r.protect_rupees, r.profit_rupees, r.breakeven_at_r) == (500.0, 1000.0, 0)
     words = " ".join(paper.describe(r))
     assert "₹500 up after slippage and charges" in words and "₹1,000 up after slippage and charges" in words
+    assert "so what is left can't turn into a loss" in words
+    assert "so the trade can't turn into a loss" in " ".join(paper.describe(replace(r, book_half=False)))
     p = Day(r, "2026-12-10").open_position({**SIG, "stop_loss": 90.0}, 4, T0)
     assert (p.protect_rs, p.profit_rs, p.book_half, p.trail_r) == (500.0, 1000.0, True, 1.0)   # on, though +R is off
     assert paper.warnings(replace(r, protect_rupees=1500.0))[-1].startswith("Trades are sold at ₹1,000 profit")

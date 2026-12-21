@@ -202,8 +202,9 @@ def describe(r: Rules) -> list[str]:
         at = (f"Once a trade is {rupee(r.protect_rupees)} up after slippage and charges" if r.protect_rupees > 0
               else f"At +{r.breakeven_at_r:g}R")
         out.append(at + ": " + ("books half the lots (with 2 or more) and " if r.book_half else "")
-                   + "moves the stop to break-even (entry plus charges), so what is left can't turn into a loss unless "
-                   "the price jumps past it" + (f"; then trails it {r.trail_r:g}R behind the best price." if r.trail_r > 0 else "."))
+                   + "moves the stop to break-even (entry plus charges), so " + ("what is left" if r.book_half else "the trade")
+                   + " can't turn into a loss unless the price jumps past it"
+                   + (f"; then trails it {r.trail_r:g}R behind the best price." if r.trail_r > 0 else "."))
     sell = (f"Sells what is left once the whole trade is {rupee(r.profit_rupees)} up after slippage and charges (or at "
             f"+{r.target_r:g}R, the target, if that comes first)" if r.profit_rupees > 0
             else f"Sells the rest at +{r.target_r:g}R (the target)")

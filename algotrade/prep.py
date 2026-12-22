@@ -658,6 +658,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
     from .access import PLAN_HELP, is_forbidden
     from .backtest_daily import backtest_symbol, summarise
     from .config import ROOT, load_config
+    from .instruments import download as download_instruments
     from .instruments import fno_universe
     from .ratelimit import RateLimiter
     from .storage import Store
@@ -684,7 +685,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         pdate = plan_date_for(now, cfg)
 
         _status("running", "Loading instrument lists ...")
-        inst = groww.get_all_instruments()
+        inst = download_instruments(groww)
         fno = fno_universe(inst, cfg, today=pdate)      # option contracts still trading on the plan date
         fno_syms = set(fno["underlying"]) if not fno.empty else set()
         shares = share_universe(inst, ex, include_etfs=bool(sc.get("include_etfs", False)),

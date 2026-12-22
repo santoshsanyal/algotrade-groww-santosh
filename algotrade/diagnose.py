@@ -82,7 +82,9 @@ def report(groww=None, store=None, cfg=None, live: bool = True) -> str:
                 from .auth import get_client
 
                 groww = get_client()
-            inst = groww.get_all_instruments()
+            from .instruments import download as download_instruments
+
+            inst = download_instruments(groww)
             w(f"\n== Instruments: {len(inst):,} rows; dtypes exchange_token={inst['exchange_token'].dtype}, "
               f"underlying_exchange_token={inst['underlying_exchange_token'].dtype}")
             grp = inst.groupby(["exchange", "segment", "instrument_type"]).size().sort_values(ascending=False).head(12)

@@ -20,6 +20,7 @@ def _err(e: Exception) -> str:
 
 def run_checks(groww=None, cfg: dict | None = None, feed_seconds: float = 8.0, feed_cls=None) -> list[dict]:
     from .config import SecretError, load_config
+    from .instruments import download as download_instruments
     from .instruments import fno_universe
     from .timeutil import is_market_open, now_ist
 
@@ -47,7 +48,7 @@ def run_checks(groww=None, cfg: dict | None = None, feed_seconds: float = 8.0, f
     # 2. instruments + universe
     universe = None
     try:
-        inst = groww.get_all_instruments()
+        inst = download_instruments(groww)
         universe = fno_universe(inst, cfg)
         n_idx = int(universe["is_index"].sum()) if not universe.empty else 0
         ok = len(universe) > 0

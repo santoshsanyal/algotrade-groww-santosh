@@ -1,0 +1,65 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0f1d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="AlgoTrade">
+<meta name="robots" content="noindex">
+<title>AlgoTrade · Connect this phone</title>
+<link rel="manifest" href="/static/phone/manifest.json">
+<link rel="icon" href="/static/phone/icon-192.png">
+<link rel="apple-touch-icon" href="/static/phone/icon-180.png">
+<style>
+  * { box-sizing: border-box; }
+  body { margin: 0; min-height: 100vh; min-height: 100dvh; display: grid; place-items: center; padding: 24px 20px; background: #0a0f1d; color: #e7ebf5;
+    font: 16px/1.5 Inter, ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; }
+  main { width: 100%; max-width: 360px; text-align: center; }
+  img { width: 72px; height: 72px; border-radius: 18px; }
+  h1 { font-size: 22px; margin: 16px 0 6px; }
+  p { color: #8b96b3; margin: 0 0 18px; } p b { color: #e7ebf5; }
+  input { width: 100%; font: inherit; font-weight: 600; font-size: 28px; letter-spacing: 5px; text-align: center; padding: 14px 8px; color: #e7ebf5; background: #111a2e;
+    border: 1px solid #22304f; border-radius: 14px; font-variant-numeric: tabular-nums; }
+  input:focus { outline: 2px solid #3b82f6; outline-offset: 1px; }
+  button { width: 100%; margin-top: 12px; font: inherit; font-weight: 600; padding: 14px; color: white; background: #3b82f6; border: 0; border-radius: 14px; }
+  button:disabled { opacity: .6; }
+  #msg { min-height: 24px; margin: 14px 0 0; color: #f5a524; }
+</style>
+</head>
+<body>
+<main>
+  <img src="/static/phone/icon-192.png" alt="">
+  <h1>Connect this phone</h1>
+  <p>On your computer, open AlgoTrade and click <b>📱 Phone</b>. Type the 8-digit code shown there.</p>
+  <form id="f">
+    <input id="code" inputmode="numeric" autocomplete="one-time-code" maxlength="11" placeholder="0000 0000" aria-label="8-digit code" required>
+    <button id="go">Connect</button>
+  </form>
+  <div id="msg" role="alert"></div>
+</main>
+<script>
+  "use strict";
+  const code = document.getElementById("code"), go = document.getElementById("go"), msg = document.getElementById("msg");
+  async function connect(value) {
+    go.disabled = true; go.textContent = "Connecting…"; msg.textContent = "";
+    try {
+      const r = await fetch("/connect", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ code: value }) });
+      if (r.ok) { location.replace("/"); return; }
+      msg.textContent = (await r.json()).detail;
+    } catch (e) { msg.textContent = "Can't reach your computer. Check that it is awake and on the same Wi-Fi."; }
+    go.disabled = false; go.textContent = "Connect";
+  }
+  document.getElementById("f").addEventListener("submit", (e) => { e.preventDefault(); connect(code.value); });
+  code.addEventListener("input", () => {
+    const d = code.value.replace(/\D/g, "").slice(0, 8);
+    code.value = d.length > 4 ? d.slice(0, 4) + " " + d.slice(4) : d;
+    if (d.length === 8 && !go.disabled) connect(d);
+  });
+  const m = location.hash.match(/code=(\d{8})/);        // from the QR code
+  if (m) { history.replaceState(null, "", "/"); code.value = m[1].slice(0, 4) + " " + m[1].slice(4); connect(m[1]); }
+</script>
+</body>
+</html>

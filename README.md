@@ -125,6 +125,8 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
   minutes for 60 days), pauses while the plan builds, and uses a quarter of the rate limit during market hours.
   Below it, the next-day plan's setups tested the same way. (`python -m algotrade.backtest_alerts --days 60`)
 - **🛢 Commodities**, **📜 Logs** (filter by level, source, search), **🩺 Health check**.
+- **📱 Phone**: opens the dashboard on your phone. Turn it on, scan the QR code, add it to the Home Screen. Same Wi-Fi, or
+  anywhere through Tailscale. Only phones connected with a code get in, and you can remove them one by one.
 - **⚙ Settings**: capital and risk per trade (quantities update immediately; the collector restarts by itself),
   and what the plan covers (ETFs, SME, BSE indices, MCX).
 
@@ -150,6 +152,7 @@ API doesn't support MCX trading).
 | Path | What |
 |---|---|
 | `webapp/server.py`, `webapp/static/` | Dashboard: FastAPI + a single-page app (TradingView Lightweight Charts™) |
+| `webapp/phone.py`, `webapp/static/phone/` | 📱 Phone access: the code-protected listener, the connect page, icons |
 | `algotrade/live.py` | Collector: feed + polling fallback, breakout alerts, option-chain polling, plan scheduler |
 | `algotrade/prep.py` | Next-day plan for F&O, shares, ETFs and commodities |
 | `algotrade/analysis.py`, `mood.py`, `backtest_daily.py` | Analysis engine, market mood, track record |
@@ -171,4 +174,7 @@ API doesn't support MCX trading).
 - The local database (`data/`, SQLite in WAL mode) keeps 3 days of option-chain rows and ticks and 30 days of
   1-minute candles and summaries; older rows are removed at each daily start. Logs rotate at 5 MB.
 - No order-placing code exists, by design: signals and paper trades only (a test checks that no code calls an order
-  API). The dashboard listens on localhost only.
+  API). The dashboard listens on localhost only. Phone access (off by default) adds a second listener, port 8580, that
+  serves nothing but a connect page until a phone is connected with a one-time code from the computer (10 minutes, 10
+  tries); phones keep a random key, stored here only as a hash in `data/phone.json`. It is plain HTTP, so use it on a
+  trusted Wi-Fi or through Tailscale.

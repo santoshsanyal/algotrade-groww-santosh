@@ -9,7 +9,7 @@ if [ ! -d .venv ]; then
   "$PY" -m venv .venv || exit 1
 fi
 source .venv/bin/activate
-if ! python -c "import fastapi, uvicorn, growwapi, pandas, yaml" 2>/dev/null; then
+if ! python -c "import fastapi, uvicorn, growwapi, pandas, yaml, segno" 2>/dev/null; then
   echo "Installing the required packages (one time) ..."
   python -m pip install -q --upgrade pip >/dev/null 2>&1
   python -m pip install -q -r requirements.txt || exit 1

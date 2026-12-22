@@ -81,6 +81,34 @@ Start the app once in the morning with `./start.sh` and leave it running all day
 
 The app knows NSE holidays for 2026, so it skips them and builds the plan for the next real trading day.
 
+## Use it on your phone
+
+AlgoTrade keeps running on your Mac; the phone shows the same dashboard, with a menu at the bottom and everything sized for a small screen. You can read alerts, live prices, paper trades and tomorrow's plan, and change settings.
+
+![The dashboard on a phone: live alerts, paper trades and a stock's details](img/phone.png)
+
+*On a phone: Live, Paper, and the details of a stock.*
+
+**Connect your phone (once):**
+
+1. On the Mac, click **📱 Phone** at the top right, then **Turn on phone access**.
+2. Put the phone on the same Wi-Fi as the Mac and scan the QR code with its camera. If it asks for a code, type the 8 digits shown next to the QR code.
+3. Keep it as an app. On an iPhone, tap Share, then **Add to Home Screen**. On Android, tap ⋮, then **Add to Home screen**.
+
+If macOS asks whether Python may accept incoming connections, click **Allow**.
+
+![The Phone window with the QR code, the 8-digit code and the connected phones](img/phone-connect.png)
+
+*The 📱 Phone window on the Mac.*
+
+**Away from home** the phone can't reach your Wi-Fi, so use [Tailscale](https://tailscale.com/download), an app with a free plan for personal use that joins your phone and Mac in a private network. Install it on both, sign in with the same account, and open **📱 Phone → Away from home**: a QR code for that address appears. It works at home too.
+
+**Good to know:**
+
+- The Mac must stay awake with AlgoTrade running (`caffeinate -i ./start.sh`). If the phone can't reach it, a red bar says so and shows how old the prices are.
+- Popups and sounds work while AlgoTrade is open on the phone's screen. A locked phone does not get alerts. Tap the page once after opening it so the phone allows the sound.
+- To disconnect a lost phone, click **Remove** next to it in the 📱 Phone window. **Turn off phone access** closes the door for all of them.
+
 ## Live market tab: acting on an alert
 
 There are two kinds of alert:
@@ -370,6 +398,8 @@ Log files rotate at 5 MB, so they never fill your disk.
 | The port is busy when you start | Nothing to do. The app picks the next free port, or reopens the dashboard that is already running. |
 | No alerts today | Often normal on quiet days. Check that the Live Status box shows fresh prices (for example "212 of 212 symbols have fresh prices"). Alerts only come between 9:30 AM and 2:45 PM on trading days. |
 | Alerts stop when the Mac sleeps | Start the app with `caffeinate -i ./start.sh` so the Mac stays awake while it runs. |
+| The phone can't open the page | Both must be on the same Wi-Fi (not a guest network), the Mac awake and AlgoTrade running. Turn off a VPN on the phone. If macOS asked about incoming connections for Python, it needs **Allow**: System Settings → Network → Firewall. |
+| The phone asks for a code again | On the Mac, click **📱 Phone**, then **Connect another phone**, and type the new code. |
 | The plan shows a date two or more days ahead | Tomorrow is a market holiday or a weekend. The plan is always for the next trading day. |
 | Anything else | Open **Health check**, click **Create report**, then **Copy report**, and paste it into your chat with Claude. The report has no keys in it. |
 
@@ -386,7 +416,7 @@ These rules matter more than any single alert.
 - **Test before you trust.** Run the alert test on the Track record tab and read the result. If it shows a loss over many days, treat the alerts as ideas to study, not trades to take.
 - **Paper trade first.** Let the 🧾 Paper trades tab run for a few weeks. Move to real money only if the paper results, losing trades included, are ones you could live with.
 - **No strategy guarantees profit.** Losing days and losing weeks will happen, even with good rules.
-- **The dashboard is private to your computer.** It runs on `localhost` and no one else on the internet can open it.
+- **The dashboard is private to you.** It runs on `localhost`, so only your computer can open it. If you turn on phone access, devices on your Wi-Fi can reach its connect page, but only a phone you connected with a code gets in. Nothing is put on the internet. The Wi-Fi connection itself is not encrypted, so turn phone access on only on a network you trust, such as home; Tailscale is encrypted everywhere.
 
 ## Quick reference: words and symbols
 

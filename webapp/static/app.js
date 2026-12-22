@@ -19,8 +19,18 @@ const ago = (iso) => {
   return m < 1 ? "just now" : m < 60 ? `${m} min ago` : m < 1440 ? `${Math.round(m / 60)} h ago` : `${Math.round(m / 1440)} d ago`;
 };
 
+// On the Mac itself the page is on localhost; on a phone it is on the Mac's address (webapp/phone.py)
+const ON_MAC = ["localhost", "127.0.0.1", "[::1]"].includes(location.hostname);
+const TOUCH = matchMedia("(pointer: coarse)").matches;
+const alt = (wide, short) => `<span class="wide">${wide}</span><span class="short">${short}</span>`;   // computer / phone wording
+
 async function api(path, opts = {}) {
-  const r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...opts });
+  const { timeout, ...rest } = opts;
+  const stop = timeout ? new AbortController() : null, timer = stop && setTimeout(() => stop.abort(), timeout);
+  let r;
+  try { r = await fetch(path, { headers: { "Content-Type": "application/json" }, ...(stop ? { signal: stop.signal } : {}), ...rest }); }
+  finally { clearTimeout(timer); }
+  if (r.status === 401 && !ON_MAC) { location.reload(); throw new Error("This phone is no longer connected."); }   // shows the code page
   let body = null;
   try { body = await r.json(); } catch (_) { /* empty */ }
   if (!r.ok) throw new Error((body && body.detail) || r.statusText);
@@ -49,12 +59,15 @@ const S = {
 const BASE_TITLE = document.title;
 
 // ---------- tabs ----------
+const MORE_TABS = ["commodities", "track", "logs", "health"];     // behind "More" in the phone's bottom menu
 function switchTab(name) {
+  if (S.tab && S.tab !== name) window.scrollTo(0, 0);
   S.tab = name;
+  $("#tab-more").classList.toggle("active", MORE_TABS.includes(name));
   if (name === "live") { S.unseen = 0; updateTitle(); }
   $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
-  if (location.hash !== "#" + name) history.replaceState(null, "", "#" + name);
+  if (location.hash !== "#" + name) history.replaceState(history.state, "", "#" + name);
   ({ live: () => { loadLive(); if (!S.earlyTest) loadEarlyTest(); }, plan: loadPlan, commodities: loadPlan,
      paper: () => { S.paperKey = null; loadPaper(); loadPaperTest(); if (!S.alertTest) api("/api/alert-test").then((a) => { S.alertTest = a; }).catch(() => {}); },
      track: () => { loadPlan(); loadAlertTest(); loadEarlyTest(); }, strategies: loadStrategies, logs: loadLogs, health: renderHealth })[name]?.();
@@ -69,33 +82,34 @@ function renderTop() {
   $("#clock").textContent = "IST " + st.now.slice(11, 16);
   pill($("#pill-market"), st.market_open ? "ok" : "", st.market_open ? "Market open" : "Market closed");
   const c = st.collector || {};
-  let ctext = "Collector stopped · click to start", ccls = "bad";
+  let ctext = alt("Collector stopped · click to start", "Stopped · tap to start"), ccls = "bad";
   if (c.running) {
     ccls = "ok";
     if (st.market_open) {
       const live = c.symbols_live ?? 0;
-      ctext = c.updated ? `Watching ${live}/${c.symbols ?? "?"} live · ${c.feed_ok ? "streaming" : "polling"}` : "Collector starting…";
+      ctext = c.updated ? alt(`Watching ${live}/${c.symbols ?? "?"} live · ${c.feed_ok ? "streaming" : "polling"}`, `${live}/${c.symbols ?? "?"} live`) : alt("Collector starting…", "Starting…");
       if (c.updated && live === 0) ccls = "warn";
-    } else ctext = "Collector running";
+    } else ctext = alt("Collector running", "Running");
   }
   pill($("#pill-collector"), ccls, ctext);
   const set = st.settings || {};
   const comTab = $('#tabs button[data-tab="commodities"]');
   if (comTab) {
-    comTab.classList.toggle("hidden", !set.commodities);
+    [comTab, $('#dlg-more [data-tab="commodities"]')].forEach((b) => b.classList.toggle("hidden", !set.commodities));
     if (!set.commodities && S.tab === "commodities") switchTab("plan");
   }
   const p = st.plan || {};
   if (p.running) pill($("#pill-plan"), "busy", `Building plan ${p.total ? Math.round((100 * (p.done || 0)) / p.total) + "%" : "…"}`);
   else if (p.state === "failed" || p.state === "stopped") pill($("#pill-plan"), "bad", "Plan build failed");
-  else if (p.plan_date) pill($("#pill-plan"), "ok", `Plan for ${p.plan_date}`);
+  else if (p.plan_date) pill($("#pill-plan"), "ok", alt(`Plan for ${esc(p.plan_date)}`, `Plan ${esc(shortDate(p.plan_date))}`));
   else pill($("#pill-plan"), "", "No plan yet");
 }
 
 async function pollStatus() {
   try {
     const prev = S.status;
-    S.status = await api("/api/status");
+    S.status = await api("/api/status", { timeout: 8000 });
+    S.pollFails = 0; $("#offline").classList.add("hidden");
     renderTop();
     const p = S.status.plan || {}, pp = (prev && prev.plan) || {};
     if (pp.running && !p.running) toast(p.state === "done" ? "✅ " + esc(p.message) : "⚠️ " + esc(p.message), p.state === "done" ? "ok" : "err");
@@ -107,12 +121,29 @@ async function pollStatus() {
     checkAlerts(S.status.alerts);
     checkEarly(S.status.early);
     checkPaper(S.status.paper);
-  } catch (e) { pill($("#pill-collector"), "bad", "Dashboard server not reachable"); }
+  } catch (e) {
+    pill($("#pill-collector"), "bad", alt("Dashboard server not reachable", "Not reachable"));
+    S.pollFails = (S.pollFails || 0) + 1;
+    if (S.pollFails >= 2) {       // prices on the page are getting old: say so, wherever the page is scrolled
+      const at = S.status ? ` What you see is from ${timeIST(S.status.now)} IST.` : "";
+      $("#offline").innerHTML = ON_MAC ? `⚠️ <b>The dashboard has stopped.</b>${at} Start it again with <code>./start.sh</code>.`
+        : `⚠️ <b>Can't reach your Mac.</b>${at} Check that the Mac is awake, AlgoTrade is running on it, and this phone is on the same Wi-Fi.`;
+      $("#offline").classList.remove("hidden");
+    }
+  }
 }
 
 // ---------- new-alert notifications (toast, sound, tab title, desktop) ----------
 let audioCtx = null;
-document.addEventListener("pointerdown", () => { try { if (!audioCtx && window.AudioContext) audioCtx = new AudioContext(); } catch (_) { /* no audio */ } }, { once: true });
+// Browsers allow sound only after a tap or click, and phones pause it whenever the page goes to the background
+["pointerdown", "touchend", "click"].forEach((ev) => document.addEventListener(ev, () => {
+  try {
+    if (!audioCtx && window.AudioContext) audioCtx = new AudioContext();
+    if (audioCtx && audioCtx.state !== "running") audioCtx.resume().catch(() => {});
+  } catch (_) { /* no audio */ }
+}, { passive: true }));
+// Desktop notifications: browsers allow them only on localhost or https, and phones don't show them from a page
+const CAN_NOTIFY = "Notification" in window && window.isSecureContext && !/Android|iPhone|iPad/i.test(navigator.userAgent);
 const pref = (k, def = "1") => (localStorage.getItem(k) ?? def) === "1";
 function beep() {
   if (!pref("alertSound") || !audioCtx) return;
@@ -126,7 +157,7 @@ function beep() {
   } catch (_) { /* audio blocked */ }
 }
 function desktopNotify(title, body, tab = "live", sticky = false) {
-  if (!("Notification" in window) || Notification.permission !== "granted" || !pref("alertDesktop")) return;
+  if (!CAN_NOTIFY || Notification.permission !== "granted" || !pref("alertDesktop")) return;
   try {
     const n = new Notification(title, { body, tag: "algotrade-" + Date.now(), requireInteraction: sticky });
     n.onclick = () => { window.focus(); switchTab(tab); n.close(); };
@@ -168,6 +199,7 @@ function checkEarly(e) {
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
+  if (S.status) { pollStatus(); if (S.tab === "live") loadLive(); if (S.tab === "paper") loadPaper(); }    // back from the background: no old prices
   S.paperUnseen = 0;
   if (S.tab === "live") S.unseen = 0;
   updateTitle();
@@ -579,7 +611,7 @@ function alertTestHTML() {
         ${groupTable("By time of day", x.by_hour, "Hour (IST)")}${groupTable("How trades ended", x.by_result, "Exit")}</div>
       ${groupTable("By symbol", x.by_symbol, "Symbol")}
       ${trades.length ? `<div class="panel" style="margin-top:12px"><div class="panel-title"><h3>Every past alert</h3><span class="muted small">newest first · ${fmt0(Math.min(shown, trades.length))} of ${fmt0(A.trades_total ?? trades.length)}${(A.trades_total ?? 0) > trades.length ? ` (latest ${fmt0(trades.length)} loaded)` : ""}</span></div>
-        <div class="table-wrap" style="max-height:560px"><table><thead><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Level</th><th>Alert</th><th>Option</th><th>Entry</th><th>Stop</th><th>Target</th><th>Exit</th><th>Result</th><th>R</th><th>₹</th></tr></thead>
+        <div class="table-wrap" style="max-height:560px"><table class="free"><thead><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Level</th><th>Alert</th><th>Option</th><th>Entry</th><th>Stop</th><th>Target</th><th>Exit</th><th>Result</th><th>R</th><th>₹</th></tr></thead>
         <tbody>${rows}</tbody></table></div>${trades.length > shown ? `<div class="more"><button class="btn" id="at-more">Show ${fmt0(Math.min(200, trades.length - shown))} more</button></div>` : ""}</div>` : ""}
       ${how}</div>`;
 }
@@ -589,7 +621,7 @@ function drawAlertEquity() {
   if (atChart) { try { atChart.remove(); } catch (e) { /* already gone */ } atChart = null; }
   if (!el || !x || !(x.equity || []).length) return;
   atChart = LightweightCharts.createChart(el, {
-    autoSize: true, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
+    autoSize: true, handleScroll: { vertTouchDrag: false }, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
     grid: { vertLines: { color: "#161f36" }, horzLines: { color: "#161f36" } }, rightPriceScale: { borderColor: "#22304f" },
     timeScale: { borderColor: "#22304f", timeVisible: true, secondsVisible: false }, crosshair: { mode: 0 },
     localization: { priceFormatter: (p) => (x.basis === "estimate" ? fmt(p) + "R" : rupee(p)) },
@@ -682,12 +714,12 @@ function earlyTestHTML() {
       <div class="small muted" style="margin-top:6px">Holding = still on the side of VWAP (the day's average traded price) that matches the move. Lost = back through it.</div></div>` : "";
   const big = (bm.list || []).slice(0, 60);
   const bigT = big.length ? `<div class="panel"><div class="panel-title"><h3>The days' big movers (5%+)</h3><span class="muted small">newest first · ${fmt0(Math.min(60, (bm.list || []).length))} of ${fmt0((bm.list || []).length)}</span></div>
-      <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>Date</th><th>Symbol</th><th>Day</th><th>Flagged at</th><th>Move then</th></tr></thead><tbody>
+      <div class="table-wrap" style="max-height:420px"><table class="free"><thead><tr><th>Date</th><th>Symbol</th><th>Day</th><th>Flagged at</th><th>Move then</th></tr></thead><tbody>
       ${big.map((b) => `<tr data-sym="${esc(b.symbol)}"><td>${esc(b.date)}</td><td><b>${esc(b.symbol)}</b></td><td class="n ${b.day_chg >= 0 ? "up" : "down"}">${pct(b.day_chg, 1)}</td>
         <td>${b.flagged_at ? "🚀 " + esc(b.flagged_at) : `<span class="muted">not flagged</span>`}</td><td class="n">${isNum(b.chg_then) ? pct(b.chg_then, 1) : "–"}</td></tr>`).join("")}</tbody></table></div></div>` : "";
   const fl = (A.flags || []).slice(0, S.etShown || 100);
   const flT = fl.length ? `<div class="panel" style="margin-top:12px"><div class="panel-title"><h3>Every past flag</h3><span class="muted small">first flag of each stock and day · newest first · ${fmt0(fl.length)} of ${fmt0((A.flags || []).length)}</span></div>
-      <div class="table-wrap" style="max-height:520px"><table><thead><tr><th>Date</th><th>At</th><th>Symbol</th><th>Score</th><th>Move then</th><th>Then to 3:10</th><th>Best</th><th>Day</th><th>Why</th></tr></thead><tbody>
+      <div class="table-wrap" style="max-height:520px"><table class="free"><thead><tr><th>Date</th><th>At</th><th>Symbol</th><th>Score</th><th>Move then</th><th>Then to 3:10</th><th>Best</th><th>Day</th><th>Why</th></tr></thead><tbody>
       ${fl.map((r) => `<tr data-sym="${esc(r.symbol)}"><td>${esc(r.date)}</td><td>${esc(r.checkpoint)}</td><td><b>${esc(r.symbol)}</b></td><td class="n ${r.dir === "UP" ? "up" : "down"}">${r.dir === "UP" ? "▲" : "▼"} ${fmt0(r.score)}</td>
         <td class="n">${pct(r.chg, 1)}</td><td class="n ${r.ret_exit >= 0 ? "up" : "down"}">${pct(r.ret_exit, 2)}</td><td class="n up">${pct(r.mfe, 2)}</td><td class="n ${r.day_chg >= 0 ? "up" : "down"}">${pct(r.day_chg, 1)}</td>
         <td class="small muted" style="white-space:normal;min-width:240px">${esc(r.why)}</td></tr>`).join("")}</tbody></table></div>
@@ -832,9 +864,9 @@ function alertHTML(a) {
   const kind = a.kind === "MOVE" ? `<span class="chip a" title="Fired on the live price, without waiting for a candle to close">⚡ Fast move</span>`
     : a.kind ? `<span class="chip" title="Fired when a 5-minute candle closed beyond the level">Breakout · ${esc(LEVEL_NAME[a.kind] || a.kind)}</span>` : "";
   return `<div class="alert ${isNew ? "new" : ""}" data-sym="${esc(a.underlying)}">
-    <div class="row"><span class="chip ${ce ? "g" : "r"}">${esc(a.action)}</span>${kind}<span class="muted small">${timeIST(a.time)} IST · ${ago(a.time)}</span>${isNew ? `<span class="chip g">NEW</span>` : ""}<span class="grow"></span>
+    <div class="row"><span class="chip ${ce ? "g" : "r"}">${esc(a.action)}</span>${kind}<span class="muted small">${timeIST(a.time)} IST · ${ago(a.time)}</span>${isNew ? `<span class="chip g">NEW</span>` : ""}</div>
+    <div class="row" style="margin:8px 0 4px;flex-wrap:nowrap"><div class="big grow">${esc(a.trading_symbol)}</div>
       <button class="btn small" data-copy="${esc(a.trading_symbol)}" title="Copy the option symbol to search it in Groww">⧉ Copy</button></div>
-    <div class="big" style="margin:8px 0 4px">${esc(a.trading_symbol)}</div>
     <div class="levels"><div class="lv e"><div class="k">Buy near</div><div class="v num">₹${fmt(a.entry)}</div></div>
       <div class="lv s"><div class="k">Stop-loss</div><div class="v num">₹${fmt(a.stop_loss)}</div></div>
       <div class="lv t"><div class="k">Target</div><div class="v num">₹${fmt(a.target)}</div></div></div>
@@ -855,13 +887,13 @@ function renderLive() {
   const focusQ = document.activeElement && document.activeElement.id === "scan-q";
   const focusPx = document.activeElement && document.activeElement.id === "px-q";
   const pxSeg = (k, label) => `<button data-px="${k}" class="${(S.pxMode || "moves") === k ? "on" : ""}">${label}</button>`;
-  const canNotify = "Notification" in window;
+  const canNotify = CAN_NOTIFY;
   const deskOn = canNotify && Notification.permission === "granted" && pref("alertDesktop");
   el.innerHTML = `<div class="live-grid">
     <div><div class="panel-title"><h3>🔔 ${past ? "Last session's alerts" : "Alerts today"}</h3><div class="row"><span class="muted small">${sigs.length} alert${sigs.length === 1 ? "" : "s"}${past ? ` · ${esc(dayName)}` : ""}</span>
       <button class="btn small" id="btn-sound" title="Play a sound when a new alert arrives">${pref("alertSound") ? "🔊 Sound on" : "🔇 Sound off"}</button>
       ${canNotify ? `<button class="btn small" id="btn-desk" title="Show a desktop notification when a new alert arrives, even if this tab is in the background">${deskOn ? "🖥 Desktop alerts on" : "🖥 Desktop alerts off"}</button>` : ""}</div></div>
-      ${sigs.length ? sigs.map(alertHTML).join("") : `<div class="panel empty"><div class="big">🔕</div>${L.market_open ? "No alert yet today. Alerts appear here automatically between 9:30 AM and 2:45 PM, with the exact option, premium, stop-loss and target. Watch the live prices on the right meanwhile." :
+      ${sigs.length ? sigs.map(alertHTML).join("") : `<div class="panel empty"><div class="big">🔕</div>${L.market_open ? "No alert yet today. Alerts appear here automatically between 9:30 AM and 2:45 PM, with the exact option, premium, stop-loss and target. Watch the live prices meanwhile." :
         past ? `No breakout alerts in the last session (${esc(dayName)}). Alerts appear here on trading days between 9:30 AM and 2:45 PM.` :
         "The market is closed. Alerts appear here on trading days between 9:30 AM and 2:45 PM."}<div style="margin-top:12px"><button class="btn" data-goto="plan">See tomorrow's plan →</button></div></div>`}
       <div class="panel small muted" style="margin-top:10px">How alerts work: <b>⚡ Fast move</b> fires the moment an F&O stock is 3%, 5% or 7% away from yesterday's close (an index 1% or 2%), straight from the live price.
@@ -872,7 +904,7 @@ function renderLive() {
           <div class="row"><div class="seg" id="px-mode">${pxSeg("early", "🚀 Early movers")}${pxSeg("moves", "Biggest moves")}${pxSeg("up", "Gainers")}${pxSeg("down", "Losers")}${pxSeg("all", "All")}</div>
           <input type="search" id="px-q" placeholder="Find a symbol…" style="min-width:130px" value="${esc(S.pxQ || "")}"></div></div>
         <div class="muted small" id="px-note" style="margin-bottom:8px"></div>
-        <div class="table-wrap" style="max-height:430px"><table><thead><tr><th>Symbol</th><th class="n">Price</th><th class="n">Change</th><th class="n" id="px-last">Day low – high</th></tr></thead><tbody id="px-body"></tbody></table></div>
+        <div class="table-wrap" style="max-height:430px"><table class="rows px-table"><thead><tr><th>Symbol</th><th class="n">Price</th><th class="n">Change</th><th class="n" id="px-last">Day low – high</th></tr></thead><tbody id="px-body"></tbody></table></div>
         ${(S.pxMode || "moves") === "early" ? earlyHowHTML(L.early) : ""}</div>
       <div class="panel"><div class="panel-title"><h3>Option-chain scanner</h3><input type="search" id="scan-q" placeholder="Filter…" style="min-width:140px" value="${esc(S.scanQ)}"></div>
         ${(L.scanner || []).length ? `<div class="table-wrap" style="max-height:520px"><table><thead><tr><th>Symbol</th><th>Spot</th><th>PCR</th><th>Max pain</th><th>Put OI wall</th><th>Call OI wall</th><th>Updated</th></tr></thead>
@@ -909,10 +941,13 @@ function scannerRows(rows, q) {
 
 // ---------- drawer (symbol drill-down) ----------
 let charts = [];
-function closeDrawer() { $("#drawer").classList.remove("on"); $("#scrim").classList.remove("on"); charts.forEach((c) => c.remove()); charts = []; }
+function hideDrawer() { $("#drawer").classList.remove("on"); $("#scrim").classList.remove("on"); document.body.classList.remove("locked"); charts.forEach((c) => c.remove()); charts = []; }
+function closeDrawer() { hideDrawer(); if (history.state && history.state.drawer) history.back(); }
+window.addEventListener("popstate", () => { if ($("#drawer").classList.contains("on")) hideDrawer(); });      // the phone's back button or swipe closes the details
 
 async function openSymbol(sym) {
-  $("#drawer").classList.add("on"); $("#scrim").classList.add("on");
+  if (!(history.state && history.state.drawer)) history.pushState({ drawer: true }, "");
+  $("#drawer").classList.add("on"); $("#scrim").classList.add("on"); document.body.classList.add("locked");
   $("#drawer-title").innerHTML = `<span class="sym">${esc(sym)}</span>`;
   $("#drawer-body").innerHTML = `<div class="skeleton"></div>`;
   let d;
@@ -1087,7 +1122,7 @@ function levelsFor(f, s, cm, a, bull) {
 
 function chartBase(el) {
   const C = LightweightCharts.createChart(el, {
-    autoSize: true, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
+    autoSize: true, handleScroll: { vertTouchDrag: false }, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
     grid: { vertLines: { color: "#161f36" }, horzLines: { color: "#161f36" } }, rightPriceScale: { borderColor: "#22304f" },
     timeScale: { borderColor: "#22304f" }, crosshair: { mode: 0 }, localization: { priceFormatter: (p) => fmt(p) },
   });
@@ -1193,7 +1228,7 @@ function oiSection(f, d) {
     bars = `<div class="row small muted" style="justify-content:space-between;margin:10px 0 4px"><span>◀ Call OI (sellers' resistance)</span><span>Strike</span><span>Put OI (sellers' support) ▶</span></div>
       <div class="oi-bars">${strikes.map((s) => { const c = by[s].CE || {}, p = by[s].PE || {};
         return `<div class="c" style="width:${((c.oi || 0) / mx) * 100}%" title="CE ${fmt0(c.oi)} OI · ₹${fmt(c.ltp)}"></div><div class="k ${s === atm ? "atm" : ""}">${fmt0(s)}</div><div class="p" style="width:${((p.oi || 0) / mx) * 100}%" title="PE ${fmt0(p.oi)} OI · ₹${fmt(p.ltp)}"></div>`; }).join("")}</div>
-      <div class="muted small" style="margin-top:6px">Option chain snapshot ${esc(String(d.chain[0].ts).slice(0, 16).replace("T", " "))} · expiry ${esc(d.chain[0].expiry)}. Hover a bar for OI and premium.</div>`;
+      <div class="muted small" style="margin-top:6px">Option chain snapshot ${esc(String(d.chain[0].ts).slice(0, 16).replace("T", " "))} · expiry ${esc(d.chain[0].expiry)}. ${TOUCH ? "Tap" : "Hover"} a bar for OI and premium.</div>`;
   }
   return `<section class="panel"><h4>📊 Options & open interest</h4>${f && f.oi_view ? `<div class="small" style="margin-bottom:8px">${esc(cap(f.oi_view))}</div>` : ""}<div class="kv">${kv.join("")}</div>${bars}</section>`;
 }
@@ -1264,7 +1299,7 @@ async function renderHealth(poll) {
       ${S.diag ? `<pre class="log" style="white-space:pre-wrap;margin-top:10px;max-height:60vh;overflow:auto">${esc(S.diag)}</pre>` : ""}</div>`);
   $("#dg-run").onclick = async () => { const b = $("#dg-run"); b.disabled = true; b.textContent = "Working… (about 20 s)";
     try { S.diag = (await api("/api/diagnose")).text; } catch (e) { S.diag = "Could not create the report: " + e.message; } renderHealth(true); };
-  $("#dg-copy").onclick = () => navigator.clipboard?.writeText(S.diag || "").then(() => toast("Report copied. Paste it in the chat."));
+  $("#dg-copy").onclick = () => copyText(S.diag || "", "Report copied. Paste it in the chat.");
   $("#hc-run").onclick = async () => { S.health = await api("/api/health", { method: "POST" }); renderHealth(true); waitHealth(); };
   if (H.running) waitHealth();
 }
@@ -1426,10 +1461,10 @@ function sampleTrade() {
     sell_at: p.sell_at, sell_why: p.sell_why, protect_at: p.protect_at, protect_words: p.protect_words, books_half: p.books_half };
 }
 function popupControlsHTML() {
-  const canNotify = "Notification" in window, deskOn = canNotify && Notification.permission === "granted" && pref("alertDesktop");
-  return `<div class="panel" style="margin-bottom:16px"><div class="panel-title"><h3>🔔 Trade popups</h3></div>
+  const canNotify = CAN_NOTIFY, deskOn = canNotify && Notification.permission === "granted" && pref("alertDesktop");
+  return `<div class="panel pop-controls" style="margin-bottom:16px"><div class="panel-title"><h3>🔔 Trade popups</h3></div>
     <div class="small muted">When a paper trade is taken, half booked, moved to break-even or closed, a popup appears on whichever tab you're on and stays until you close it, with a sound${canNotify ? " and a desktop notification that shows even when this window is in the background" : ""}.
-      After opening the dashboard, click anywhere on it once so the browser allows the sound.</div>
+      After opening the dashboard, ${TOUCH ? "tap" : "click"} anywhere on it once so the browser allows the sound.</div>
     <div class="row" style="margin-top:10px">
       <button class="btn small" data-psound title="Play a sound for new alerts and paper trades">${pref("alertSound") ? "🔊 Sound on" : "🔇 Sound off"}</button>
       ${canNotify ? `<button class="btn small" data-pdesk title="Show a desktop notification for new alerts and paper trades, even when this window is in the background">${deskOn ? "🖥 Desktop alerts on" : "🖥 Desktop alerts off: turn on"}</button>` : ""}
@@ -1491,13 +1526,13 @@ function paperTradeDetail(p) {
 function paperTradesTable(list, max = 400) {
   if (!list || !list.length) return `<div class="muted small" style="padding:10px">None yet.</div>`;
   const openSet = S.paperOpen || (S.paperOpen = new Set());
-  return `<div class="table-wrap" style="max-height:560px"><table class="pt-table"><thead><tr><th></th><th>Date</th><th>Time</th><th>Symbol</th><th>Option</th><th>Expiry</th><th title="Lots × lot size = quantity">Lots × size</th><th>Paid</th><th>Entry</th><th>Stop</th><th>Target</th><th>Sold at</th><th>How it ended</th><th>₹ net</th><th>R</th></tr></thead><tbody>
-    ${list.slice(0, max).map((p) => { const k = paperKeyOf(p), on = openSet.has(k); return `<tr class="pt-row" data-ptoggle="${esc(k)}" title="Click for every detail of this trade"><td class="muted">${on ? "▾" : "▸"}</td><td>${esc(p.day)}</td><td>${timeIST(p.opened_at)}</td><td><b data-sym="${esc(p.underlying)}" data-sym-link="1" class="link" title="Open the chart">${esc(p.underlying)}</b><div class="muted small">${esc(p.level_name)}</div></td>
-      <td class="small ${String(p.action).includes("CE") ? "up" : "down"}">${esc(p.action)}<div class="num" style="color:#c9d1e6">${esc(p.option)}</div></td><td class="small">${esc(p.expiry ? String(p.expiry).slice(0, 10) : "–")}</td>
-      <td class="n">${fmt0(p.lots)} × ${fmt0(p.lot_size)}<div class="muted small">${fmt0(p.qty)} qty</div></td><td class="n">${rupee(p.premium)}</td><td class="n">${fmt(p.entry)}</td><td class="n">${fmt(p.stop0)}</td><td class="n">${fmt(p.target)}</td>
-      <td class="n">${p.status === "open" ? `<span class="muted">now ${fmt(p.last_price)}</span>` : p.exit_avg != null ? fmt(p.exit_avg) + `<div class="muted small">${timeIST(p.closed_at)}</div>` : "–"}</td>
-      <td class="small ${p.status === "open" ? "muted" : p.net >= 0 ? "up" : "down"}">${p.status === "open" ? "open" : esc(p.reason)}${(p.legs || []).length > 1 ? " · half booked" : ""}</td>
-      <td class="n ${pnlCls(p.net)}">${rupee(p.net)}</td><td class="n ${pnlCls(p.r)}">${rText(p.r)}</td></tr>${on ? `<tr class="pt-open"><td colspan="15">${paperTradeDetail(p)}</td></tr>` : ""}`; }).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap" style="max-height:560px"><table class="rows pt-table"><thead><tr><th></th><th>Date</th><th>Time</th><th>Symbol</th><th>Option</th><th>Expiry</th><th title="Lots × lot size = quantity">Lots × size</th><th>Paid</th><th>Entry</th><th>Stop</th><th>Target</th><th>Sold at</th><th>How it ended</th><th>₹ net</th><th>R</th></tr></thead><tbody>
+    ${list.slice(0, max).map((p) => { const k = paperKeyOf(p), on = openSet.has(k); return `<tr class="pt-row" data-ptoggle="${esc(k)}" title="Click for every detail of this trade"><td class="muted pc-x">${on ? "▾" : "▸"}</td><td class="pc-day">${esc(p.day)}</td><td class="pc-time">${timeIST(p.opened_at)}</td><td class="pc-sym"><b data-sym="${esc(p.underlying)}" data-sym-link="1" class="link" title="Open the chart">${esc(p.underlying)}</b><div class="muted small">${esc(p.level_name)}</div></td>
+      <td class="small pc-opt ${String(p.action).includes("CE") ? "up" : "down"}">${esc(p.action)}<div class="num" style="color:#c9d1e6">${esc(p.option)}</div></td><td class="small pc-x">${esc(p.expiry ? String(p.expiry).slice(0, 10) : "–")}</td>
+      <td class="n pc-x">${fmt0(p.lots)} × ${fmt0(p.lot_size)}<div class="muted small">${fmt0(p.qty)} qty</div></td><td class="n pc-x">${rupee(p.premium)}</td><td class="n pc-x">${fmt(p.entry)}</td><td class="n pc-x">${fmt(p.stop0)}</td><td class="n pc-x">${fmt(p.target)}</td>
+      <td class="n pc-x">${p.status === "open" ? `<span class="muted">now ${fmt(p.last_price)}</span>` : p.exit_avg != null ? fmt(p.exit_avg) + `<div class="muted small">${timeIST(p.closed_at)}</div>` : "–"}</td>
+      <td class="small pc-end ${p.status === "open" ? "muted" : p.net >= 0 ? "up" : "down"}">${p.status === "open" ? "open" : esc(p.reason)}${(p.legs || []).length > 1 ? " · half booked" : ""}</td>
+      <td class="n pc-net ${pnlCls(p.net)}">${rupee(p.net)}</td><td class="n pc-r ${pnlCls(p.r)}">${rText(p.r)}</td></tr>${on ? `<tr class="pt-open"><td colspan="15">${paperTradeDetail(p)}</td></tr>` : ""}`; }).join("")}</tbody></table></div>`;
 }
 function togglePaperTrade(k) {
   const s = S.paperOpen || (S.paperOpen = new Set());
@@ -1506,7 +1541,7 @@ function togglePaperTrade(k) {
 }
 function skippedTable(list, max = 300) {
   if (!list || !list.length) return `<div class="muted small" style="padding:10px">None.</div>`;
-  return `<div class="table-wrap" style="max-height:360px"><table><thead><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Alert</th><th>Why it was skipped</th></tr></thead><tbody>
+  return `<div class="table-wrap" style="max-height:360px"><table class="rows sk-table"><thead><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Alert</th><th>Why it was skipped</th></tr></thead><tbody>
     ${list.slice(0, max).map((s) => `<tr data-sym="${esc(s.underlying)}"><td>${esc(s.day)}</td><td>${timeIST(s.time)}</td><td><b>${esc(s.underlying)}</b></td><td class="small">${esc(s.action)} ${esc(s.option || "")} · ${esc(LEVEL_NAME[s.kind] || s.kind)}</td>
       <td class="small" style="white-space:normal;min-width:300px">${esc(s.reason)}</td></tr>`).join("")}</tbody></table></div>`;
 }
@@ -1531,7 +1566,7 @@ function drawPaperEquity(id, eq) {
   const el = $("#" + id);
   if (!el || !eq || eq.length < 2) return;
   const ch = LightweightCharts.createChart(el, {
-    autoSize: true, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
+    autoSize: true, handleScroll: { vertTouchDrag: false }, layout: { background: { color: "#0d1426" }, textColor: "#8b96b3", fontSize: 11 },
     grid: { vertLines: { color: "#161f36" }, horzLines: { color: "#161f36" } }, rightPriceScale: { borderColor: "#22304f" },
     timeScale: { borderColor: "#22304f", timeVisible: true, secondsVisible: false }, crosshair: { mode: 0 }, localization: { priceFormatter: (p) => rupee(p) },
   });
@@ -1688,9 +1723,9 @@ function renderPaper() {
         ${smallTable("Why alerts were skipped", ["Reason", "Alerts"], (H.skip_reasons || []).map((r) => `<tr><td>${esc(r.label)}</td><td class="n">${fmt0(r.alerts)}</td></tr>`))}</div>
       ${paperTradesTable(H.trades_list)}</div>`;
   const rules = `<div class="panel"><div class="panel-title"><h3>The rules</h3><span class="muted small">same rules live and in the test below</span></div><ul class="why" style="font-size:13px">${(P.rules || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>`;
-  const keep = $$(".table-wrap", el).map((w) => w.scrollTop);
+  const keep = $$(".table-wrap", el).map((w) => [w.scrollTop, w.scrollLeft]);
   el.innerHTML = banner + pendingHTML(P.pending) + paperWarnings(P.warnings) + popupControlsHTML() + today + hist + rules + paperRulesForm(P) + paperTestHTML();
-  $$(".table-wrap", el).forEach((w, i) => { if (keep[i]) w.scrollTop = keep[i]; });
+  $$(".table-wrap", el).forEach((w, i) => { if (keep[i]) [w.scrollTop, w.scrollLeft] = keep[i]; });
   drawPaperEquity("pa-chart", H.equity);
   drawPaperEquity("pt-chart", S.paperTest && S.paperTest.main && S.paperTest.main.equity);
   $("#pr-box").ontoggle = (e) => { S.paperEdit = e.target.open; };
@@ -1768,9 +1803,86 @@ async function openGlossary() {
     Object.entries(S.glossary.grades).map(([g, [n, d]]) => `<div>${gradeBadge(g)}<br><span class="muted">${esc(d)}</span></div>`).join("");
   $("#dlg-glossary").showModal();
 }
+async function copyText(text, done = "Copied " + text) {
+  try {
+    if (navigator.clipboard) await navigator.clipboard.writeText(text);
+    else {                                  // browsers offer navigator.clipboard only on localhost and https
+      const t = document.createElement("textarea");
+      t.value = text; t.readOnly = true; t.style.cssText = "position:fixed;top:0;left:0;opacity:0;font-size:16px";
+      ($("dialog[open]") || document.body).appendChild(t); t.select(); t.setSelectionRange(0, text.length);
+      const ok = document.execCommand("copy"); t.remove();
+      if (!ok) throw new Error("copy refused");
+    }
+    toast(esc(done));
+  } catch (_) { toast("Could not copy. Press and hold the text to copy it.", "err"); }
+}
 async function collectorAction(action) {
   try { await api("/api/collector/" + action, { method: "POST" }); toast(`Collector ${action === "stop" ? "stopped" : "started"}.`, "ok"); setTimeout(pollStatus, 800); }
   catch (e) { toast(esc(e.message), "err"); }
+}
+
+// ---------- 📱 phone access (webapp/phone.py; only on the computer the app runs on) ----------
+let phoneTimer = null;
+async function openPhone() {
+  S.phoneWhere = "wifi"; S.phoneIds = null;
+  $("#phone-body").innerHTML = `<div class="skeleton"></div>`;
+  $("#dlg-phone").showModal();
+  try {
+    let P = await api("/api/phone");
+    if (P.running && !P.code && !P.devices.length) P = await api("/api/phone/code", { method: "POST" });
+    renderPhone(P);
+  } catch (e) { $("#phone-body").innerHTML = `<div class="panel empty">${esc(e.message)}</div>`; }
+  clearInterval(phoneTimer);
+  phoneTimer = setInterval(async () => {                    // shows a phone the moment it connects
+    if (!$("#dlg-phone").open) { clearInterval(phoneTimer); return; }
+    try { renderPhone(await api("/api/phone")); } catch (_) { /* next time */ }
+  }, 2000);
+}
+function renderPhone(P) {
+  const ids = P.devices.map((d) => d.id), fresh = S.phoneIds && P.devices.find((d) => !S.phoneIds.includes(d.id));
+  S.phoneIds = ids;
+  if (fresh) toast(`✅ <b>${esc(fresh.name)} connected.</b>`, "ok");
+  const act = async (path, body) => { try { renderPhone(await api(path, { method: "POST", ...(body ? { body: JSON.stringify(body) } : {}) })); } catch (e) { toast(esc(e.message), "err"); } };
+  const el = $("#phone-body");
+  let html;
+  if (!P.on || !P.running) {
+    html = `<p>See your alerts, live prices, paper trades and tomorrow's plan on your phone. AlgoTrade keeps running on this computer; the phone shows it.</p>
+      <ul class="why"><li>Only phones you connect with a code can open it.</li><li>Nothing is put on the internet. The phone needs the same Wi-Fi, or Tailscale when you're away from home.</li>
+      <li>This computer must stay awake with AlgoTrade running.</li></ul>
+      ${P.error ? `<div class="chip r" style="white-space:normal;margin:8px 0">⚠️ ${esc(P.error)}</div>` : ""}
+      <button class="btn primary" id="ph-on" style="margin:10px 0">Turn on phone access</button>`;
+  } else {
+    const link = P.links.find((l) => l.where === S.phoneWhere), left = P.code ? Math.max(1, Math.ceil(P.code.seconds_left / 60)) : 0;
+    const devices = P.devices.map((d) => `<div class="phone-row"><span>📱 <b>${esc(d.name)}</b> <span class="muted small">last used ${ago(d.seen * 1000)}</span></span><span class="grow"></span>
+        <button class="btn small" data-ph-remove="${esc(d.id)}">Remove</button></div>`).join("");
+    const noTail = S.phoneWhere === "away" && !P.tailscale;
+    const steps = noTail ? `<p>To open AlgoTrade away from home, use <b>Tailscale</b>, a free app that joins your phone and this computer in a private network.</p>
+        <ol class="phone-steps"><li>Install it on this computer and on your phone: <a href="https://tailscale.com/download" target="_blank" rel="noopener">tailscale.com/download</a></li>
+        <li>Sign in on both with the same account.</li><li>Come back here. A QR code for your phone appears in this tab. Its address works at home too.</li></ol>`
+      : !link ? `<p>⚠️ This computer isn't on a Wi-Fi or home network right now. Connect it, and the QR code appears here.</p>`
+      : !P.code ? `<p>To connect ${P.devices.length ? "another" : "a"} phone, make a new code. It works for 10 minutes.</p><button class="btn primary" id="ph-code">Connect ${P.devices.length ? "another" : "a"} phone</button>`
+      : `<div class="phone-pair">${link.qr ? `<div class="qr">${link.qr}</div>` : `<div class="muted small">The QR code shows after the next restart with <code>./start.sh</code>. The address and code work now.</div>`}
+        <ol class="phone-steps"><li>${S.phoneWhere === "wifi" ? "Put the phone on the <b>same Wi-Fi</b> as this computer." : "Switch Tailscale on, on the phone."}</li>
+          <li>Scan the QR code with the phone's camera, or type this address in its browser:<br><span class="addr">${esc(link.url)}</span></li>
+          <li>If it asks for a code: <div class="phone-code">${esc(P.code.code.slice(0, 4))} ${esc(P.code.code.slice(4))}</div><span class="muted small">works for ${left} more minute${left === 1 ? "" : "s"}</span></li>
+          <li>Keep it as an app. iPhone: Share → <b>Add to Home Screen</b>. Android: ⋮ → <b>Add to Home screen</b>.</li></ol></div>
+        <details class="small muted"><summary style="cursor:pointer">The phone can't open it?</summary><ul class="why"><li>If macOS asks whether Python may accept incoming connections, click <b>Allow</b>.</li>
+          <li>Turn off VPN or iCloud Private Relay on the phone, and don't use a guest Wi-Fi: those often keep devices apart.</li>
+          ${P.name_url && S.phoneWhere === "wifi" ? `<li>If the address changes one day, an iPhone can always use <span class="addr">${esc(P.name_url)}</span></li>` : ""}</ul></details>`;
+    html = `<div class="seg" id="ph-where"><button data-w="wifi" class="${S.phoneWhere === "wifi" ? "on" : ""}">🏠 Same Wi-Fi</button><button data-w="away" class="${S.phoneWhere === "away" ? "on" : ""}">🌍 Away from home</button></div>
+      <div style="margin:12px 0">${steps}</div>
+      ${devices ? `<h4 style="margin:14px 0 4px">Connected phones</h4>${devices}` : ""}
+      <div class="muted small" style="margin:12px 0">The phone works while this computer is awake. To stop it sleeping, start the app with <code>caffeinate -i ./start.sh</code>.</div>
+      <button class="btn small" id="ph-off">Turn off phone access</button>`;
+  }
+  if (html === S.phoneHtml && el.firstElementChild && !el.querySelector(".skeleton")) return;      // unchanged: keep what is open
+  S.phoneHtml = html; el.innerHTML = html;
+  const on = $("#ph-on"), off = $("#ph-off"), code = $("#ph-code"), where = $("#ph-where");
+  if (on) on.onclick = () => { on.disabled = true; act("/api/phone", { on: true }); };
+  if (off) off.onclick = () => act("/api/phone", { on: false });
+  if (code) code.onclick = () => act("/api/phone/code");
+  if (where) where.onclick = (e) => { const b = e.target.closest("button"); if (b) { S.phoneWhere = b.dataset.w; renderPhone(P); } };
+  $$("[data-ph-remove]", el).forEach((b) => (b.onclick = () => act("/api/phone/remove/" + b.dataset.phRemove)));
 }
 
 // ---------- wiring ----------
@@ -1782,10 +1894,16 @@ document.addEventListener("click", (e) => {
   if (e.target.closest("[data-pdesk]")) { toggleDesktop().then(() => { S.paperKey = null; renderPaper(); }); return; }
   if (e.target.closest("[data-psample]")) { announceTrade(sampleTrade(), true); return; }
   const cp = e.target.closest("[data-copy]");
-  if (cp) { e.stopPropagation(); navigator.clipboard?.writeText(cp.dataset.copy).then(() => toast("Copied " + esc(cp.dataset.copy))); return; }
-  const go = e.target.closest("[data-goto]"); if (go) { e.preventDefault(); switchTab(go.dataset.goto); return; }
-  const t = e.target.closest("#tabs button"); if (t) { switchTab(t.dataset.tab); return; }
-  const op = e.target.closest("[data-open]"); if (op) { e.preventDefault(); op.dataset.open === "settings" ? openSettings() : openGlossary(); return; }
+  if (cp) { e.stopPropagation(); copyText(cp.dataset.copy); return; }
+  const go = e.target.closest("[data-goto]");
+  if (go) { e.preventDefault(); if (go.closest("#drawer")) { hideDrawer(); history.replaceState(null, ""); } switchTab(go.dataset.goto); return; }
+  if (e.target.closest("#tab-more")) { $("#dlg-more").showModal(); return; }
+  if (e.target.closest("[data-close-more]") || e.target.id === "dlg-more") { $("#dlg-more").close(); return; }
+  const t = e.target.closest("[data-tab]"); if (t) { $("#dlg-more").close(); switchTab(t.dataset.tab); return; }
+  const op = e.target.closest("[data-open]");
+  if (op) { e.preventDefault(); $("#dlg-more").close(); ({ settings: openSettings, glossary: openGlossary, phone: openPhone })[op.dataset.open](); return; }
+  const tip = TOUCH && e.target.closest(".stat[title], th[title], .oi-bars [title], .comp [title]");     // no hover on a phone: tap shows the explanation
+  if (tip) { toast(esc(tip.title), "", 6000); return; }
   const pc = e.target.closest("[data-pending-cancel]"); if (pc) { e.preventDefault(); cancelPending(); return; }
   const tg = e.target.closest("[data-ptoggle]");
   if (tg && !e.target.closest("[data-sym-link]")) { e.preventDefault(); togglePaperTrade(tg.dataset.ptoggle); return; }
@@ -1808,6 +1926,8 @@ if (!localStorage.getItem("introSeen")) $("#intro").classList.remove("hidden");
 $("#intro-close").onclick = () => { localStorage.setItem("introSeen", "1"); $("#intro").classList.add("hidden"); };
 
 (async function init() {
+  if (history.state && history.state.drawer) history.replaceState(null, "");      // reloaded with the details open
+  if (!ON_MAC) $$(".on-mac").forEach((b) => b.remove());
   await pollStatus();
   const want = location.hash.slice(1);
   switchTab(["live", "paper", "plan", "strategies", "commodities", "track", "logs", "health"].includes(want) ? want : S.status && S.status.market_open ? "live" : "plan");

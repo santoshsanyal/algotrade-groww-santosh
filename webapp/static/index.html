@@ -2,7 +2,14 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#0a0f1d">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-status-bar-style" content="black">
+<meta name="apple-mobile-web-app-title" content="AlgoTrade">
+<link rel="manifest" href="/static/phone/manifest.json">
+<link rel="apple-touch-icon" href="/static/phone/icon-180.png">
 <title>AlgoTrade · Signals for Indian markets</title>
 <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%233b82f6'/><path d='M6 22l6-7 5 4 9-11' stroke='white' stroke-width='3' fill='none' stroke-linecap='round' stroke-linejoin='round'/></svg>">
 <link rel="stylesheet" href="/static/style.css">
@@ -21,20 +28,23 @@
   </div>
   <div class="actions">
     <button class="btn ghost" data-open="glossary" title="What do these words mean?">? Help</button>
+    <button class="btn ghost on-mac" data-open="phone" title="Open the dashboard on your phone">📱 Phone</button>
     <button class="btn ghost" data-open="settings">⚙ Settings</button>
   </div>
 </header>
 
 <nav class="tabs" id="tabs">
-  <button data-tab="live">⚡ Live market</button>
-  <button data-tab="paper">🧾 Paper trades</button>
-  <button data-tab="plan">🗓 Tomorrow's plan</button>
-  <button data-tab="strategies">📐 Strategies</button>
-  <button data-tab="commodities">🛢 Commodities</button>
-  <button data-tab="track">🧪 Track record</button>
-  <button data-tab="logs">📜 Logs</button>
-  <button data-tab="health">🩺 Health check</button>
+  <button data-tab="live"><span class="ti">⚡</span> Live<span class="wide"> market</span></button>
+  <button data-tab="paper"><span class="ti">🧾</span> Paper<span class="wide"> trades</span></button>
+  <button data-tab="plan"><span class="ti">🗓</span> <span class="wide">Tomorrow's plan</span><span class="short">Plan</span></button>
+  <button data-tab="strategies"><span class="ti">📐</span> Strategies</button>
+  <button data-tab="commodities" class="sec">🛢 Commodities</button>
+  <button data-tab="track" class="sec">🧪 Track record</button>
+  <button data-tab="logs" class="sec">📜 Logs</button>
+  <button data-tab="health" class="sec">🩺 Health check</button>
+  <button id="tab-more" class="short" aria-haspopup="dialog"><span class="ti">☰</span> More</button>
 </nav>
+<div id="offline" class="offline hidden" role="alert"></div>
 
 <main>
   <div id="intro" class="intro hidden">
@@ -93,6 +103,23 @@
   <h3>What do these words mean?</h3>
   <div id="glossary-body" class="glossary"></div>
   <form method="dialog" class="row end"><button class="btn primary">Close</button></form>
+</dialog>
+
+<dialog id="dlg-phone" class="modal wide">
+  <h3>📱 Use AlgoTrade on your phone</h3>
+  <div id="phone-body"></div>
+  <form method="dialog" class="row end"><button class="btn primary">Close</button></form>
+</dialog>
+
+<!-- phone only: everything that isn't in the bottom menu -->
+<dialog id="dlg-more" class="modal sheet">
+  <button data-tab="commodities">🛢 Commodities</button>
+  <button data-tab="track">🧪 Track record</button>
+  <button data-tab="logs">📜 Logs</button>
+  <button data-tab="health">🩺 Health check</button>
+  <button data-open="settings">⚙ Settings</button>
+  <button data-open="glossary">❓ What do these words mean?</button>
+  <button class="btn" data-close-more>Close</button>
 </dialog>
 
 <div id="trade-pops" class="trade-pops" aria-live="polite"></div>

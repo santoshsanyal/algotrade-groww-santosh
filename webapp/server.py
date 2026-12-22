@@ -16,11 +16,12 @@ from contextlib import asynccontextmanager
 from datetime import date, datetime, timedelta
 from pathlib import Path
 from typing import List, Optional
+from urllib.parse import urlsplit
 
 import numpy as np
 import pandas as pd
-from fastapi import FastAPI, HTTPException
-from fastapi.responses import FileResponse, JSONResponse, Response
+from fastapi import Depends, FastAPI, HTTPException, Request
+from fastapi.responses import HTMLResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
@@ -28,6 +29,7 @@ from algotrade import backend, config, logview, rule_lock
 from algotrade.instruments import INDEX_NAMES
 from algotrade.storage import Store
 from algotrade.timeutil import is_market_open, now_ist
+from webapp import phone
 
 STATIC = Path(__file__).parent / "static"
 
@@ -59,7 +61,9 @@ async def lifespan(_app):
         _apply_pending_if_due()    # changes that waited for yesterday's close, if the app wasn't running then
         backend.start()   # opening the dashboard starts the collector (live prices, alerts, next-day plan)
         threading.Thread(target=_pending_loop, daemon=True, name="rule-lock").start()
+    phone.start_if_on(_app)   # 📱 a second, code-protected listener for the user's phone, if they switched it on
     yield
+    phone.stop()
 
 
 app = FastAPI(title="AlgoTrade", docs_url=None, redoc_url=None, lifespan=lifespan)
@@ -159,7 +163,10 @@ def fast_json(obj) -> Response:
 
 @app.get("/")
 def index():
-    return FileResponse(STATIC / "index.html", headers={"Cache-Control": "no-cache"})
+    html = (STATIC / "index.html").read_text(encoding="utf-8")
+    for name in ("app.js", "style.css"):      # a new version of the app never runs with an old cached script
+        html = html.replace(f"/static/{name}", f"/static/{name}?v={int((STATIC / name).stat().st_mtime)}")
+    return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 # ---- status ----------------------------------------------------------------------------
@@ -645,6 +652,41 @@ def collector(action: str):
     if action in ("start", "restart"):
         backend.start()
     return {"running": bool(backend.running_pid())}
+
+
+# ---- 📱 phone access (webapp/phone.py): managed on this computer only ---------------------------
+def _this_computer(request: Request) -> None:
+    """Refuse phones, other computers and other websites open in this computer's browser."""
+    local = ("localhost", "127.0.0.1", "::1")
+    origin = request.headers.get("origin")
+    if request.scope.get("phone") or request.url.hostname not in local or (origin and urlsplit(origin).hostname not in local):
+        raise HTTPException(403, "Phone access is managed on the computer AlgoTrade runs on, at http://localhost.")
+
+
+class PhoneSwitch(BaseModel):
+    on: bool
+
+
+@app.get("/api/phone", dependencies=[Depends(_this_computer)])
+def phone_view():
+    return phone.view()
+
+
+@app.post("/api/phone", dependencies=[Depends(_this_computer)])
+def phone_switch(s: PhoneSwitch):
+    return phone.switch(app, s.on)
+
+
+@app.post("/api/phone/code", dependencies=[Depends(_this_computer)])
+def phone_code():
+    phone.new_code()
+    return phone.view()
+
+
+@app.post("/api/phone/remove/{device_id}", dependencies=[Depends(_this_computer)])
+def phone_remove(device_id: str):
+    phone.remove(device_id)
+    return phone.view()
 
 
 # ---- health check --------------------------------------------------------------------------------

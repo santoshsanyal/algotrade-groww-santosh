@@ -74,6 +74,8 @@ alert_test:                 # ⚡ live alerts tested on past data (Track record 
   days: 60                  # past trading days to replay
   stocks: 20                # most-traded F&O stocks to include besides the indices
   slippage_pct: 0.5         # assumed worse fill on each side, % of the option premium
+  slippage_min_ticks: 1     # ... but at least this many ₹0.05 ticks (0.5% of a ₹2 option is less than a tick)
+  stop_slip_pct: 1.5        # a stop hit inside a 5-minute candle sells this % below the stop, as live paper trades do
   brokerage_per_order: 20   # rupees (Groww F&O)
 
 early_test:                 # 🚀 early mover score tested on past days (Track record tab)

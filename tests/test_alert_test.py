@@ -61,6 +61,26 @@ def test_simulate_outcomes():
     assert bt.simulate(late, t, 100, 90, 120, EXIT)[::2] == (105.0, "3:10 PM exit")   # nothing after 3:10 PM
 
 
+def test_stops_are_priced_like_live_fills():
+    """A stop hit inside a candle sells 1.5% below the stop (never below that candle's low); a gap sells at the
+    open and a target at the target. Slippage is at least one tick."""
+    cfg = {"capital": 100000, "risk": {"risk_per_trade_pct": 1.0}, "alert_test": {}}
+    row = {"priced_with": "option prices", "entry": 100.0, "stop_loss": 94.0, "lot_size": 65, "r_gross": -1.0}
+    rows = pd.DataFrame([{**row, "exit": 94.0, "result": "stop-loss", "exit_low": 90.0},
+                         {**row, "exit": 94.0, "result": "stop-loss", "exit_low": 93.5},
+                         {**row, "exit": 94.0, "result": "stop-loss", "exit_low": None},     # older tests: no low
+                         {**row, "exit": 90.0, "result": "stop-loss (gap)", "exit_low": None},
+                         {**row, "exit": 112.0, "result": "target", "exit_low": None}])
+    out = bt.with_rupees(rows, cfg)
+    assert list(out["exit"]) == [92.55, 93.5, 92.55, 90.0, 112.0]
+    assert list(out["exit_hit"]) == [94.0, 94.0, 94.0, 90.0, 112.0]
+    off = bt.with_rupees(rows, {**cfg, "alert_test": {"stop_slip_pct": 0}})
+    assert list(off["exit"]) == [94.0, 94.0, 94.0, 90.0, 112.0]
+    assert (out["pnl"] <= off["pnl"]).all() and (out["pnl"] < off["pnl"]).sum() == 3
+    cheap = pd.DataFrame([{**row, "entry": 2.0, "stop_loss": 1.5, "exit": 4.0, "result": "target"}])
+    assert bt.with_rupees(cheap, cfg)["pnl"].iloc[0] < bt.with_rupees(cheap, {**cfg, "alert_test": {"slippage_min_ticks": 0}})["pnl"].iloc[0]
+
+
 def test_replay_never_looks_ahead():
     """An alert must come out the same whether or not the rest of the day exists (no peeking at later candles)."""
     g = MockGroww(intraday=True)
@@ -133,6 +153,8 @@ def test_full_run_on_fake_groww(home):  # noqa: F811
     assert not tr.empty and (tr["priced_with"] == "option prices").all()
     assert set(tr["level"]) <= {"ORB", "PDH", "PDL", "RANGE", "MOVE"} and set(tr["result"]) <= {
         "target", "stop-loss", "stop-loss (gap)", "3:10 PM exit", "no later prices"}
+    stops = tr[tr["result"] == "stop-loss"]           # the low of the candle that hit the stop, for the fill
+    assert len(stops) and (stops["exit_low"] <= stops["stop_loss"]).all()
     s = out["summary"]
     assert s["alerts"] == len(tr) and s["basis"] == "option prices" and s["pnl"] is not None
     assert sum(g["alerts"] for g in s["by_level"]) == s["alerts"] and len(s["equity"]) == s["priced"]

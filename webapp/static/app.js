@@ -573,7 +573,8 @@ function alertTestHTML() {
   const how = more("at-how", "How this test works", `<div class="small muted">Every past trading day is replayed through the same rules the app uses live, one 5-minute candle at a time.
       Each alert “buys” the at-the-money CE or PE of the expiry the app would pick, at that option's real price when the alert fired (Groww's past option candles, expired contracts included),
       with the live stop-loss and 2× target. The option's later candles decide the result: stop, target, or the ${esc((m && m.exit_by) || "15:10")} exit. If a candle touches both, the stop counts.
-      Costs: ${fmt(set.slippage_pct ?? 0.5, 1)}% slippage each way, ₹${fmt0(set.brokerage_per_order ?? 20)} brokerage per order, STT, exchange charges, stamp duty and GST.
+      A stop-loss hit inside a candle sells ${fmt(set.stop_slip_pct ?? 1.5, 1)}% below the stop (never below that candle's low), because live prices jump past a stop: your first paper trades sold a median 1.8% below theirs.
+      Costs: ${fmt(set.slippage_pct ?? 0.5, 1)}% slippage each way (at least ${fmt0(set.slippage_min_ticks ?? 1)} tick of ₹0.05), ₹${fmt0(set.brokerage_per_order ?? 20)} brokerage per order, STT, exchange charges, stamp duty and GST.
       <b>R</b> = multiples of the planned risk; with a 2R target you need a win rate above about 34% (before costs) to come out ahead. Past results don't guarantee future ones.</div>`);
   if (!m) return `<div class="panel" style="margin-bottom:16px">${head}${prog}
       <div class="small" style="margin-top:6px">See how the breakout alerts (opening range, yesterday's high/low, tight 1-hour range) would have done on every index and the most-traded F&O stocks.
@@ -1585,7 +1586,7 @@ function paperTestHTML() {
   const how = more("pt-how", "How this test works", `<div class="small muted">It takes the alerts from the live alert test (every past alert, priced with the real option's past 5-minute prices from Groww)
     and replays them day by day in the order they fired, with exactly the rules above: the same skips, sizes, daily limit and stop moves the live paper trader uses.
     A level is judged only on alerts from <b>earlier</b> days (no peeking at the future). Where a 5-minute candle can't tell the order, it assumes the worse case: a stop touched in the same candle as the target counts first.
-    Slippage and charges are taken off every trade. Past results don't guarantee future ones, and no rules can promise zero losses.</div>`);
+    A stop hit inside a candle (stop-loss, break-even or trailing) sells ${fmt(T.stop_slip_pct ?? 1.5, 1)}% below the stop, never below that candle's low, as your live paper trades did. Slippage (at least one ₹0.05 tick) and charges are taken off every trade. Past results don't guarantee future ones, and no rules can promise zero losses.</div>`);
   if (T.state === "no_alert_test") return `<div>${head}${prog}<div class="small">This needs the live alert test first: it downloads past 5-minute candles and option prices from Groww (about 10–20 minutes, in the background), then these rules are replayed on them in a second.</div>${how}</div>`;
   if (T.state === "no_paths") return `<div>${head}${prog}<div class="small">Your last alert test was run before paper trading existed, so it didn't keep each option's prices after the alert. Run it again (about 10–20 minutes) and these results fill in.</div>${how}</div>`;
   const m = T.meta || {}, x = T.main || {}, V = T.variants || [], over = x.over_limit || [];
@@ -1819,7 +1820,7 @@ function renderPhone(P) {
     html = `<div class="seg" id="ph-where"><button data-w="wifi" class="${S.phoneWhere === "wifi" ? "on" : ""}">🏠 Same Wi-Fi</button><button data-w="away" class="${S.phoneWhere === "away" ? "on" : ""}">🌍 Away from home</button></div>
       <div style="margin:12px 0">${steps}</div>
       ${devices ? `<h4 style="margin:14px 0 4px">Connected phones</h4>${devices}` : ""}
-      <div class="muted small" style="margin:12px 0">The phone works while this computer is awake. To stop it sleeping, start the app with <code>caffeinate -i ./start.sh</code>.</div>
+      <div class="muted small" style="margin:12px 0">The phone works while this computer is awake. <code>./start.sh</code> keeps it awake while the app runs, but closing the lid still sleeps it.</div>
       <button class="btn small" id="ph-off">Turn off phone access</button>`;
   }
   if (html === S.phoneHtml && el.firstElementChild && !el.querySelector(".skeleton")) return;      // unchanged: keep what is open

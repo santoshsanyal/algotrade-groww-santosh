@@ -12,7 +12,9 @@
   prices and alerts always have room.
 - Builds the next-day plan after the close.
 - Starts afresh every morning at 06:05 IST: Groww tokens expire at 06:00, and the fresh start also loads the new
-  day's instrument list and option expiries.
+  day's instrument list and option expiries. A plan build still running then gets 30 minutes to finish, never more.
+- Starts afresh, with a new Groww login, when no live price at all has come in for 10 minutes of market hours (an
+  expired feed login, or a computer that slept and woke up).
 
 Run:  python -m algotrade.live
 """
@@ -44,6 +46,9 @@ from .timeutil import IST, is_market_open, is_trading_day, now_ist, parse_hhmm, 
 log = logging.getLogger("algotrade.live")
 FEED_LIMIT = 1000
 RESTART_AT = dtime(6, 5)       # daily fresh start (Groww tokens expire at 06:00 IST)
+RESTART_WAIT = timedelta(minutes=30)   # how long the daily fresh start waits for a plan build still running
+QUIET_RESTART_S = 600          # no live price at all for this long in market hours: start afresh (new Groww login) ...
+QUIET_CONFIRM_S = 120          # ... if it is still so this much later (a feed that reconnects by itself gets the time)
 ROWS_EVERY_S = 900             # full option-chain rows stored at most every 15 min per underlying (summary every poll)
 STALE_AFTER_S = 4.0            # poll a symbol's price when the feed hasn't updated it for this long (every ~5 s)
 PRICES_EVERY_S = 2.0           # data/live_prices.json refresh
@@ -128,6 +133,7 @@ class Collector:
         self.jobs: queue.Queue = queue.Queue()    # ("backfill" | "check", symbol), one worker, in order
         self.rows_saved: dict[str, float] = {}
         self.building = False
+        self.quiet_since: float | None = None     # time.time() when "no live prices" was first noticed
         self.restart_at = next_restart(self.started)
         self._exec = os.execv
         from .early_live import EarlyScanner
@@ -640,11 +646,45 @@ class Collector:
             self.stop.wait(60)
 
     def maybe_restart(self) -> bool:
-        """Groww tokens expire at 06:00 IST, so start afresh once a day (never mid plan build)."""
-        if now_ist() >= self.restart_at and not self.building:
-            self.restart("daily fresh start: new Groww login, instrument list and option expiries")
+        """Groww tokens expire at 06:00 IST, so start afresh once a day. A plan build still running then gets
+        RESTART_WAIT to finish and no more: its Groww calls fail after 06:00 anyway, and on a computer that slept, a
+        build once crawled on for days and held the fresh start back, leaving the price feed on an expired login.
+        The new process builds the plan again. Also starts afresh when live prices have stopped in market hours."""
+        now = now_ist()
+        if now >= self.restart_at and (not self.building or now >= self.restart_at + RESTART_WAIT):
+            why = "daily fresh start: new Groww login, instrument list and option expiries"
+            if self.building:
+                why += f" (the plan build still running after {RESTART_WAIT.seconds // 60} minutes starts again)"
+            self.restart(why)
+            return True
+        quiet = self.prices_stopped(now)
+        if quiet:
+            self.restart(f"no live prices for {quiet / 60:.0f} minutes of market hours: logging in to Groww again")
             return True
         return False
+
+    def prices_stopped(self, at: datetime) -> float:
+        """Seconds without a single live price (feed or polling) during market hours, once that has lasted
+        QUIET_RESTART_S and was still so QUIET_CONFIRM_S later; else 0. Counted from the latest of the last price,
+        this process's start and today's open, by the wall clock, so time a computer spent asleep counts too."""
+        if not is_market_open(self.cfg, at):
+            self.quiet_since = None
+            return 0.0
+        with self.lock:
+            last = max(self.last_tick.values(), default=0.0)
+        now = at.timestamp()
+        opened = datetime.combine(at.date(), parse_hhmm(self.cfg["session"]["market_open"]), IST).timestamp()
+        quiet = now - max(last, self.started.timestamp(), opened)
+        if quiet < QUIET_RESTART_S:
+            self.quiet_since = None
+            return 0.0
+        if self.quiet_since is None:
+            self.quiet_since = now
+            log.warning("No live prices for %.0f minutes (a computer that slept, or an expired Groww login). If none "
+                        "come in within %d minutes, live data starts afresh with a new login.", quiet / 60,
+                        QUIET_CONFIRM_S // 60)
+            return 0.0
+        return quiet if now - self.quiet_since >= QUIET_CONFIRM_S else 0.0
 
     def restart_loop(self) -> None:
         while not self.stop.wait(30):

@@ -45,9 +45,13 @@ MONTHS = {m: i for i, m in enumerate(["Jan", "Feb", "Mar", "Apr", "May", "Jun", 
 
 # ---- settings ---------------------------------------------------------------------------------------------
 def settings(cfg: dict) -> dict:
+    from .risk import SLIPPAGE_MIN_TICKS, STOP_SLIP_PCT
+
     a = cfg.get("alert_test", {}) or {}
     return {"days": int(a.get("days", 60)), "stocks": int(a.get("stocks", 20)),
             "slippage_pct": float(a.get("slippage_pct", 0.5)),
+            "slippage_min_ticks": max(0.0, float(a.get("slippage_min_ticks", SLIPPAGE_MIN_TICKS))),
+            "stop_slip_pct": max(0.0, float(a.get("stop_slip_pct", STOP_SLIP_PCT))),
             "brokerage_per_order": float(a.get("brokerage_per_order", 20)),
             "rr": 2.0}
 
@@ -402,6 +406,9 @@ def _price_alert(b, sym, d, day, lot, exit_by, st, expiries, contracts, option_d
             target = round(entry + st["rr"] * (entry - sl), 2)
             px, when, why = simulate(opt, t, entry, sl, target, exit_by)
             after = opt[(opt["time"] > t) & (opt["time"].dt.time < exit_by)]
+            if why == "stop-loss":            # the candle's low: a stop that slips can't sell below it
+                hit = after[after["time"] == when]
+                row["exit_low"] = round(float(hit.iloc[0]["low"]), 2) if not hit.empty else None
             row["path"] = [[int(pd.Timestamp(a).timestamp()), round(float(o), 2), round(float(h), 2), round(float(lo), 2),
                             round(float(c), 2)] for a, o, h, lo, c in
                            zip(after["time"], after["open"], after["high"], after["low"], after["close"])]
@@ -418,17 +425,20 @@ def _price_alert(b, sym, d, day, lot, exit_by, st, expiries, contracts, option_d
 
 # ---- results --------------------------------------------------------------------------------------------
 def with_rupees(tr: pd.DataFrame, cfg: dict) -> pd.DataFrame:
-    """Lots, rupee P&L after slippage and charges, and net R, at the CURRENT risk settings."""
-    from .risk import lots_for_risk
+    """Lots, rupee P&L after slippage and charges, and net R, at the CURRENT risk settings. Fills as live: a stop
+    hit inside a candle sells stop_slip_pct below the stop (never below that candle's low), and slippage is at
+    least slippage_min_ticks ticks. `exit` becomes that sale price; `exit_hit` keeps the price the candles reached (stop, target, close)."""
+    from .risk import lots_for_risk, slippage_for, stop_sell_price
 
     if tr.empty:
         return tr
     st = settings(cfg)
-    slip = st["slippage_pct"] / 100
+    slip0, stop_slip = st["slippage_pct"] / 100, st["stop_slip_pct"] / 100
     cap, risk_pct = cfg["capital"], cfg["risk"]["risk_per_trade_pct"]
     tr = tr.copy()
-    lots, pnl, net_r, costs = [], [], [], []
+    lots, pnl, net_r, costs, exits = [], [], [], [], []
     for r in tr.itertuples(index=False):
+        exits.append(getattr(r, "exit", None))
         if r.priced_with != "option prices" or not (r.entry and r.entry > (r.stop_loss or 0)):
             lots.append(None)
             pnl.append(None)
@@ -437,14 +447,21 @@ def with_rupees(tr: pd.DataFrame, cfg: dict) -> pd.DataFrame:
             continue
         n = max(1, lots_for_risk(cap, risk_pct, r.entry, r.stop_loss, int(r.lot_size)))
         qty = n * int(r.lot_size)
-        buy, sell = r.entry * (1 + slip), r.exit * (1 - slip)
+        out = float(r.exit)
+        if r.result == "stop-loss" and stop_slip > 0:
+            low = getattr(r, "exit_low", None)
+            out = stop_sell_price(float(r.stop_loss), stop_slip, None if _nan(low) else float(low))
+            exits[-1] = out
+        slip = slippage_for(float(r.entry), slip0, st["slippage_min_ticks"])
+        buy, sell = r.entry * (1 + slip), out * (1 - slip)
         c = round_trip_costs(buy, sell, qty, st["brokerage_per_order"])
         p = (sell - buy) * qty - c
         lots.append(n)
         costs.append(round(c, 2))
         pnl.append(round(p, 2))
         net_r.append(round(p / ((r.entry - r.stop_loss) * qty), 3))
-    return tr.assign(lots=lots, costs=costs, pnl=pnl, r_net=net_r)
+    extra = {"exit_hit": tr["exit"], "exit": exits} if "exit" in tr else {}
+    return tr.assign(**extra, lots=lots, costs=costs, pnl=pnl, r_net=net_r)
 
 
 def _nan(x) -> bool:

@@ -53,7 +53,9 @@ one on rebuilds the plan to download it.
 
 Both run in the **background collector**, which starts by itself when you open the dashboard. It knows the NSE
 holiday calendar (2026 from NSE's circular; add others under `session.holidays` in `config.yaml`), and restarts
-itself at 6:05 AM every day because Groww logins expire at 6:00 AM.
+itself at 6:05 AM every day because Groww logins expire at 6:00 AM (a plan build still running then gets 30 minutes
+to finish), and again whenever no live price has come in for 10 minutes of market hours. On a Mac, `./start.sh`
+keeps the computer awake while it runs; closing the lid still sleeps it.
 Prices come from Groww's streaming feed; if the feed is quiet or fails, the collector polls prices every 5 seconds,
 so alerts keep working. The plan has its own scheduler and retries a failed build up to 3 times.
 

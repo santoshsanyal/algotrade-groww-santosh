@@ -17,17 +17,18 @@ from datetime import datetime
 import pandas as pd
 
 from .paper import IST, _replay, _skip_counts, paper_test, priced_alerts, rules_from, rupee, stats, variants
-from .risk import charges
+from .risk import charges, slippage_for
 
 INDICES = {"NIFTY", "BANKNIFTY", "FINNIFTY", "MIDCPNIFTY", "NIFTYNXT50", "SENSEX", "BANKEX"}
 
 
-def one_lot_r(a: pd.DataFrame, slip: float, brokerage: float) -> pd.Series:
+def one_lot_r(a: pd.DataFrame, slip: float, brokerage: float, min_ticks: float = 0.0) -> pd.Series:
     """Each alert's result in R at 1 lot, after slippage and charges (the size a small account would trade)."""
     out = []
     for r in a.itertuples(index=False):
         lot = int(r.lot_size)
-        buy, sell = r.entry * (1 + slip) * lot, r.exit * (1 - slip) * lot
+        s = slippage_for(float(r.entry), slip, min_ticks)
+        buy, sell = r.entry * (1 + s) * lot, r.exit * (1 - s) * lot
         risk = (r.entry - r.stop_loss) * lot
         out.append((sell - buy - charges(buy, sell, 2, brokerage)) / risk if risk > 0 else 0.0)
     return pd.Series(out, index=a.index)
@@ -47,7 +48,7 @@ def _bucket_table(a: pd.DataFrame, col: str, order: list | None = None) -> list[
 
 def _alert_breakdown(alerts: pd.DataFrame, rules) -> dict:
     a = alerts.copy()
-    a["r1"] = one_lot_r(a, rules.slippage, rules.brokerage)
+    a["r1"] = one_lot_r(a, rules.slippage, rules.brokerage, rules.slippage_floor_ticks)
     days = sorted(a["date"].unique())
     mid = days[len(days) // 2] if days else None
     a["half"] = (a["date"] >= mid).astype(int) + 1 if mid else 1

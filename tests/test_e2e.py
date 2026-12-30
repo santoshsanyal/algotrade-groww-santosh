@@ -408,8 +408,9 @@ def test_collector_builds_plan_after_close(collector, monkeypatch):
 
 
 def test_daily_fresh_start(collector, monkeypatch):
-    """Groww tokens expire at 06:00: the collector re-executes itself at 06:05 (fresh login, instruments, expiries),
-    but never in the middle of a plan build."""
+    """Groww tokens expire at 06:00: the collector re-executes itself at 06:05 (fresh login, instruments, expiries).
+    A plan build still running then gets 30 minutes to finish, never more: on a Mac that slept, one crawled on for
+    days and kept the price feed on an expired login."""
     from algotrade import live
     c, g = collector()
     assert c.restart_at.time().strftime("%H:%M") == "06:05" and c.restart_at > c.started
@@ -417,9 +418,50 @@ def test_daily_fresh_start(collector, monkeypatch):
     c._exec = lambda exe, args: calls.append(args)
     monkeypatch.setattr(live, "now_ist", lambda: c.restart_at + timedelta(minutes=1))
     c.building = True
-    assert not c.maybe_restart() and not calls
+    assert not c.maybe_restart() and not calls                       # waits for the plan build to finish ...
+    monkeypatch.setattr(live, "now_ist", lambda: c.restart_at + live.RESTART_WAIT)
+    assert c.maybe_restart() and len(calls) == 1                     # ... for 30 minutes at most
     c.building = False
-    assert c.maybe_restart() and calls[0][-2:] == ["-m", "algotrade.live"] and c.stop.is_set()
+    monkeypatch.setattr(live, "now_ist", lambda: c.restart_at + timedelta(minutes=1))
+    assert c.maybe_restart() and calls[1][-2:] == ["-m", "algotrade.live"] and c.stop.is_set()
+
+
+def test_fresh_start_when_live_prices_stop(collector, monkeypatch, caplog):
+    """No live price at all for 10 minutes of market hours (an expired feed login, a Mac that slept and woke up):
+    warn, give the feed 2 more minutes to come back by itself, then start afresh with a new Groww login. Counted
+    from the open, so the quiet night before doesn't count, and a price that comes back starts the count again."""
+    from algotrade import live
+    c, _g = collector()
+    calls = []
+    c._exec = lambda exe, args: calls.append(args)
+    t0 = at_open(60)                                                 # 10:15
+    clock = {"t": t0}
+    monkeypatch.setattr(live, "now_ist", lambda: clock["t"])
+    c.started, c.restart_at = t0 - timedelta(hours=3), t0 + timedelta(hours=20)
+
+    def at(minutes):
+        clock["t"] = t0 + timedelta(minutes=minutes)
+        return clock["t"]
+
+    c.last_tick = {"NIFTY": (t0 - timedelta(minutes=5)).timestamp()}
+    assert c.prices_stopped(at(0)) == 0                              # 5 quiet minutes: nothing to do
+    with caplog.at_level("WARNING"):
+        assert c.prices_stopped(at(6)) == 0                          # 11 minutes: noticed and said ...
+    assert "No live prices for 11 minutes" in caplog.text
+    assert c.prices_stopped(at(7)) == 0 and not c.maybe_restart()    # ... the feed gets 2 more minutes
+    c.last_tick["NIFTY"] = at(7.5).timestamp()                       # a price came back: the count starts again
+    assert c.prices_stopped(at(8)) == 0 and c.quiet_since is None
+    assert c.prices_stopped(at(18)) == 0 and c.quiet_since is not None
+    assert c.prices_stopped(at(19.9)) == 0
+    at(20.5)
+    with caplog.at_level("INFO"):
+        assert c.maybe_restart() and calls[0][-2:] == ["-m", "algotrade.live"]
+    assert "no live prices for 13 minutes of market hours" in caplog.text
+    c.quiet_since, c.last_tick = None, {}
+    morning = at_open(1)                                             # 9:16, nothing since yesterday: too early
+    assert c.prices_stopped(morning) == 0 and c.quiet_since is None
+    evening = at_open(400)                                           # 15:55: market closed, never
+    assert c.prices_stopped(evening) == 0
 
 
 def test_collector_polls_chain(collector, monkeypatch):

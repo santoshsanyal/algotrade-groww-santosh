@@ -681,7 +681,7 @@ class Collector:
         if self.quiet_since is None:
             self.quiet_since = now
             log.warning("No live prices for %.0f minutes (a computer that slept, or an expired Groww login). If none "
-                        "come in within %d minutes, the collector starts afresh with a new login.", quiet / 60,
+                        "come in within %d minutes, live data starts afresh with a new login.", quiet / 60,
                         QUIET_CONFIRM_S // 60)
             return 0.0
         return quiet if now - self.quiet_since >= QUIET_CONFIRM_S else 0.0

@@ -78,7 +78,7 @@ historical candles. Create an API key with TOTP at Groww Cloud > API Keys and pu
 ./start.sh                         # opens the dashboard at http://localhost:8501 and starts the collector
                                    # (running it again just reopens the page; a busy port moves to the next one)
 ```
-Then click **🩺 Health check**: it tests login, the instrument list, live prices, daily candles, the option chain,
+Then open **System** and click **Run health check**: it tests login, the instrument list, live prices, daily candles, the option chain,
 the streaming feed and the collector on your account, and says exactly what to fix.
 
 Other commands:
@@ -93,44 +93,45 @@ python tests/demo_home.py /tmp/demo && ALGOTRADE_HOME=/tmp/demo ALGOTRADE_NO_AUT
 ```
 
 ## The dashboard
-- **⚡ Live market**: breakout alert cards (copy the option symbol in one click, optional sound and desktop
-  notification), today's movers, option-chain scanner (PCR, max pain, OI walls), and a status line showing how many
-  symbols have fresh prices and from where. Outside market hours it shows the last session.
-- **🧾 Paper trades**: a popup with a sound and a desktop notification on any tab when a paper trade is taken (the
-  option, buy price, stop-loss, the price it sells at, where the stop moves to break-even, and what 1 lot costs and
-  risks), half booked, moved to break-even or closed;
-  today's paper P&L, the daily loss limit used, open trades with their live stop (break-even or
-  trailing), closed trades and every skipped alert with the reason; all paper trades so far, each with its option,
-  expiry, lots, quantity, money paid, every sale, stop moves and charges (click a row); the rules (editable), with
-  warnings for limits that can't work; and the rules replayed on past alerts next to "every alert, no limits", plus
-  "what if you changed one rule?".
-- **🗓 Tomorrow's plan**: market mood gauge, plan summary with past win rate, ⭐ Top picks (liquid stocks only), and
-  every F&O / stock idea as cards or a sortable, paged table, with filters for direction, grade, liquidity and
-  symbol. Search finds any symbol, including ones the plan could not rate (with the reason).
-- **📐 Strategies**: 23 classic indicator strategies (SMA/EMA crossovers, MACD, RSI, Bollinger, Supertrend,
-  Keltner and more, from `algo-strategies/`) run on every F&O stock and index after each plan build, on the stored
-  daily candles. New buy and sell / exit signals at the last close, each with that strategy's record on the symbol
-  (filled at the next open, after costs) next to holding it, how many of the 23 are long now, and which strategies
-  have beaten holding most often. Guidance only; configured under `strategies:` in `config.yaml`.
-- **Click any card** for the full breakdown: step-by-step plan, interactive candlestick chart (EMA 20/50, volume,
-  entry / stop / target / support / resistance lines, today's 1-minute chart), why it's recommended and what could
-  go wrong, open interest by strike, futures buildup, the lower-cost spread alternative, the 23 classic strategies
-  on that symbol, and every indicator.
-- **🧪 Track record**: **🚀 early mover score tested on past days**: for every past day and F&O stock, the score at
-  9:20-11:00 from only what was known then, and what happened next: how often flagged stocks ended the day 5%+ and
-  how often they kept going to 3:10 PM, compared with any stock already moving 1-6%, results by score band, how many
-  of the days' 5%+ movers were flagged and how early, holding vs lost VWAP, and which signs mattered. Then **⚡ live alerts tested on past data**. One click replays the exact live alert rules on
-  past 5-minute candles (every NSE index with options plus the most-traded F&O stocks, 60 days by default) and
-  prices every alert with the real option's past premiums from Groww's backtesting data, expired contracts
-  included. You get win rate, average R and ₹ after slippage, brokerage and taxes, the running total, and which
-  levels, times, calls/puts and symbols did best, plus every past alert. It runs in the background (roughly 10–20
-  minutes for 60 days), pauses while the plan builds, and uses a quarter of the rate limit during market hours.
-  Below it, the next-day plan's setups tested the same way. (`python -m algotrade.backtest_alerts --days 60`)
-- **🛢 Commodities**, **📜 Logs** (filter by level, source, search), **🩺 Health check**.
-- **📱 Phone**: opens the dashboard on your phone. Turn it on, scan the QR code, add it to the Home Screen. Same Wi-Fi, or
-  anywhere through Tailscale. Only phones connected with a code get in, and you can remove them one by one.
-- **⚙ Settings**: capital and risk per trade (quantities update immediately; the collector restarts by itself),
-  and what the plan covers (ETFs, SME, BSE indices, MCX).
+- **Today** (opens first): one box that says what to do now (wait, a new alert, nothing to do, sell, read the plan, turn on
+  live data) with a line showing where you are in the trading day; today's paper result, open trades, trades left and the daily
+  loss limit used; each open trade with a bar from stop-loss to target; today's alerts with what your rules did with each; the market.
+- **Live market**: new alerts in full (copy the option's name in one click), older and skipped ones as one line each, live
+  prices with the biggest moves and early movers, and the option-chain numbers (PCR, max pain, OI walls). Outside market hours it
+  shows the last session.
+- **Paper trades**: *Today*, *All trades* (click a row for the option, expiry, lots, money paid, every sale, stop moves and
+  charges), *Rules* (editable, with warnings for limits that can't work) and *Test on past alerts* (the rules replayed next to "every
+  alert, no limits", plus "what if you changed one rule?"). A pop-up with a sound and a desktop notification appears on any tab
+  when a paper trade is taken, half booked, moved to break-even or closed.
+- **Plan**: market mood, how past ideas like these did, the top ideas (liquid stocks only), and every F&O / stock idea as cards or a
+  sortable, paged table, with filters for direction, grade and liquidity. Search finds any symbol, including ones the plan could
+  not rate (with the reason). MCX commodities are a second page when switched on.
+- **Click any card** for the full breakdown: what to do step by step, why it's recommended and what could go wrong, an interactive
+  candlestick chart (EMA 20/50, volume, entry / stop / target / support / resistance lines, today's 1-minute chart), and, folded,
+  the 23 classic strategies on that symbol, open interest by strike with futures buildup, and every indicator.
+- **Past results**, one test per page, verdict first:
+  - *Live alerts*: replays the exact live alert rules on past 5-minute candles (every NSE index with options plus the most-traded
+    F&O stocks, 60 days by default) and prices every alert with the real option's past premiums from Groww's backtesting data,
+    expired contracts included. Win rate, average R and ₹ after slippage, brokerage and taxes, the running total, which levels,
+    times, calls/puts and symbols did best, and every past alert. Runs in the background (roughly 10–20 minutes for 60 days),
+    pauses while the plan builds, and uses a quarter of the rate limit during market hours.
+    (`python -m algotrade.backtest_alerts --days 60`)
+  - *Early movers*: for every past day and F&O stock, the score at 9:20-11:00 from only what was known then, and what happened
+    next: how often flagged stocks ended the day 5%+ and kept going to 3:10 PM, compared with any stock already moving 1-6%,
+    by score band, holding vs lost VWAP, and which signs mattered.
+  - *Next-day plan*: the plan's setups tested the same way.
+  - *Classic strategies*: 23 indicator strategies (SMA/EMA crossovers, MACD, RSI, Bollinger, Supertrend, Keltner and more, from
+    `algo-strategies/`) run on every F&O stock and index after each plan build. New buy and sell signals at the last close, each
+    with that strategy's record on the symbol (filled at the next open, after costs) next to holding it, and which strategies
+    have beaten holding most often. Guidance only; configured under `strategies:` in `config.yaml`.
+- **System**: the health check, restart live data, a diagnostic report, and the logs (filter by level, source, search).
+- **Sound**, **Phone**, **Help** and **Settings** at the top right. *Phone* opens the dashboard on your phone: turn it on, scan the
+  QR code, add it to the Home Screen. Same Wi-Fi, or anywhere through Tailscale. Only phones connected with a code get in, and you
+  can remove them one by one. *Settings* has capital and risk per trade (quantities update immediately; live data restarts by
+  itself) and what the plan covers (ETFs, SME, BSE indices, MCX).
+
+The page is plain HTML, CSS and JavaScript with no build step: `webapp/static/index.html`, `today.js` (the Today tab and the alert
+and trade cards), `app.js` (everything else) and `style.css`.
 
 ## Analysis
 - Trend: EMA 20/50/200, weekly trend, ADX(14), Supertrend(10,3), Donchian 20-day breakout, MACD direction

@@ -68,11 +68,11 @@ If something is still wrong, click **Create report** under Diagnostic report, th
 
 ## Your daily routine
 
-Start the app once in the morning with `./start.sh` and leave it running all day. The Terminal window and the dashboard tab must stay open, and the Mac must stay awake. Run `caffeinate -i ./start.sh` instead to stop the Mac sleeping while the app runs.
+Start the app once in the morning with `./start.sh` and leave it running all day. The Terminal window and the dashboard tab must stay open. On a Mac, `./start.sh` keeps the computer awake while it runs (the screen can still turn off). Closing the lid still puts it to sleep, so keep the lid open and the charger plugged in during market hours. A Mac that sleeps gets no prices, so no alerts and no paper trades.
 
 | Time (IST) | What the app does | What you do |
 | --- | --- | --- |
-| Before 9:15 AM | Logs in fresh (it restarts itself at 6:05 AM because Groww logins expire at 6:00 AM) | Start the app. Read the plan built last evening. Note 2 or 3 ideas you like |
+| Before 9:15 AM | Logs in fresh (it restarts itself at 6:05 AM because Groww logins expire at 6:00 AM, and again if prices ever stop for 10 minutes during the day) | Start the app. Read the plan built last evening. Note 2 or 3 ideas you like |
 | 9:15 to 9:30 AM | Records the opening range: the high and low of the first 15 minutes | Wait. No alerts fire before 9:30 because the opening moves are noisy |
 | 9:30 AM to 2:45 PM | Watches all F&O symbols and sends breakout alerts on the Live market tab, with an optional sound and desktop notification | When an alert fits your plan, place the order in Groww (steps in the next section). For plan ideas, act only if the price crosses the entry |
 | 2:45 to 3:10 PM | No new alerts | Manage open trades. Exit every option trade by 3:10 PM at the latest |
@@ -397,7 +397,7 @@ Log files rotate at 5 MB, so they never fill your disk.
 | A message such as **Plan build failed: GROWW_API_KEY is not set** | Open `.env`, check the key and TOTP secret, save, then click **Build / refresh now** on Tomorrow's plan. |
 | The port is busy when you start | Nothing to do. The app picks the next free port, or reopens the dashboard that is already running. |
 | No alerts today | Often normal on quiet days. Check that the Live Status box shows fresh prices (for example "212 of 212 symbols have fresh prices"). Alerts only come between 9:30 AM and 2:45 PM on trading days. |
-| Alerts stop when the Mac sleeps | Start the app with `caffeinate -i ./start.sh` so the Mac stays awake while it runs. |
+| Alerts stop when the Mac sleeps | `./start.sh` keeps the Mac awake while it runs, but closing the lid still sleeps it. Keep the lid open and the charger plugged in during market hours. When prices stop anyway, the collector logs in to Groww again by itself after about 12 minutes. |
 | The phone can't open the page | Both must be on the same Wi-Fi (not a guest network), the Mac awake and AlgoTrade running. Turn off a VPN on the phone. If macOS asked about incoming connections for Python, it needs **Allow**: System Settings → Network → Firewall. |
 | The phone asks for a code again | On the Mac, click **📱 Phone**, then **Connect another phone**, and type the new code. |
 | The plan shows a date two or more days ahead | Tomorrow is a market holiday or a weekend. The plan is always for the next trading day. |

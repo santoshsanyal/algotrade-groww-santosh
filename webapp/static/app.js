@@ -12,7 +12,7 @@ const rupee = (v) => (isNum(v) ? (Number(v) < -0.5 ? "−₹" : "₹") + Math.ab
 const signedRupee = (v) => (isNum(v) && Number(v) > 0.5 ? "+" : "") + rupee(v);
 const pct = (v, d = 1) => (isNum(v) ? (v > 0 ? "+" : "") + Number(v).toFixed(d) + "%" : "–");
 const cap = (s) => (s ? s[0].toUpperCase() + s.slice(1) : s);
-const timeIST = (iso) => (iso ? String(iso).slice(11, 16) : "");
+const timeIST = (iso) => (iso ? hm12(String(iso).slice(11, 16)) : "");      // "2:56 PM" (hm12 is in today.js)
 const ago = (iso) => {
   if (!iso) return "";
   const m = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
@@ -55,22 +55,44 @@ const S = {
   f: { seg: "top", dir: "both", grades: new Set(["A", "B", "C"]), q: "", sort: "strength", view: "cards", liquid: false },
   shown: 24, tableShown: 200, sortCol: null, sortAsc: false, logF: { levels: new Set(["INFO", "WARNING", "ERROR", "SIGNAL"]), q: "", src: "all", pause: false },
   alertsSeen: null, unseen: 0, liveKey: "", logsKey: "", scanQ: "",
+  sub: { paper: "today", track: "alerts" }, more: {}, alertOpen: new Set(), paperOpen: new Set(), todayParts: {},
 };
 const BASE_TITLE = document.title;
 
 // ---------- tabs ----------
-const MORE_TABS = ["commodities", "track", "logs", "health"];     // behind "More" in the phone's bottom menu
-function switchTab(name) {
-  if (S.tab && S.tab !== name) window.scrollTo(0, 0);
+// The main tabs. Some hold several pages, listed in the bar under the tabs. A page's address is "tab" or "tab/page".
+const VIEWS = ["today", "live", "paper", "plan", "commodities", "track", "strategies", "health", "logs"];
+const MORE_TABS = ["track", "strategies", "commodities", "health", "logs"];     // behind "More" in the phone's bottom menu
+const GROUP = { track: "results", strategies: "results", health: "system", logs: "system", plan: "plan", commodities: "plan", paper: "paper" };
+const SUBNAV = {
+  paper: [["paper", "Today"], ["paper/all", "All trades"], ["paper/rules", "Rules"], ["paper/test", "Test on past alerts"]],
+  plan: [["plan", "Stocks and options"], ["commodities", "Commodities"]],
+  results: [["track", "Live alerts"], ["track/early", "Early movers"], ["track/plan", "Next-day plan"], ["strategies", "Classic strategies"]],
+  system: [["health", "Health check"], ["logs", "Logs"]],
+};
+const FIRST_SUB = { paper: "today", track: "alerts" };
+const address = () => S.tab + (S.sub[S.tab] && S.sub[S.tab] !== FIRST_SUB[S.tab] ? "/" + S.sub[S.tab] : "");
+function renderSubnav() {
+  const g = GROUP[S.tab], el = $("#subnav"), here = address();
+  const show = g && (g !== "plan" || ((S.status && S.status.settings) || {}).commodities);
+  el.classList.toggle("hidden", !show);
+  if (show) el.innerHTML = SUBNAV[g].map(([to, label]) => `<button data-goto="${to}" class="${to === here ? "on" : ""}">${label}</button>`).join("");
+  const on = $(".on", el); if (on) el.scrollLeft = on.offsetLeft - el.offsetLeft - 40;      // on a phone the bar scrolls sideways
+}
+function switchTab(to) {
+  const [name, sub] = String(to).split("/"), before = S.tab && address();
   S.tab = name;
+  if (FIRST_SUB[name]) S.sub[name] = SUBNAV[GROUP[name]].some(([a]) => a === name + "/" + sub) ? sub : FIRST_SUB[name];
+  if (before && before !== address()) window.scrollTo(0, 0);
   $("#tab-more").classList.toggle("active", MORE_TABS.includes(name));
-  if (name === "live") { S.unseen = 0; updateTitle(); }
-  $$("#tabs button").forEach((b) => b.classList.toggle("active", b.dataset.tab === name));
+  if (name === "live" || name === "today") { S.unseen = 0; updateTitle(); }
+  $$("#tabs button[data-tab]").forEach((b) => b.classList.toggle("active", b.dataset.tab === name || (!!b.dataset.group && b.dataset.group === GROUP[name]) || (b.dataset.tab === "plan" && name === "commodities")));
   $$(".view").forEach((v) => v.classList.toggle("active", v.id === "view-" + name));
-  if (location.hash !== "#" + name) history.replaceState(history.state, "", "#" + name);
-  ({ live: () => { loadLive(); if (!S.earlyTest) loadEarlyTest(); }, plan: loadPlan, commodities: loadPlan,
-     paper: () => { S.paperKey = null; loadPaper(); loadPaperTest(); if (!S.alertTest) api("/api/alert-test").then((a) => { S.alertTest = a; }).catch(() => {}); },
-     track: () => { loadPlan(); loadAlertTest(); loadEarlyTest(); }, strategies: loadStrategies, logs: loadLogs, health: renderHealth })[name]?.();
+  renderSubnav();
+  if (location.hash !== "#" + address()) history.replaceState(history.state, "", "#" + address());
+  ({ today: loadToday, live: () => { loadLive(); loadPaper().then(() => { if (S.tab === "live" && S.live) renderLive(); }); if (!S.earlyTest) loadEarlyTest(); }, plan: loadPlan, commodities: loadPlan,
+     paper: () => { S.paperKey = null; if (S.paper) renderPaper(); loadPaper(); loadPaperTest(); if (!S.alertTest) api("/api/alert-test").then((a) => { S.alertTest = a; }).catch(() => {}); },
+     track: () => { renderTrack(); loadPlan(); loadAlertTest(); loadEarlyTest(); }, strategies: loadStrategies, logs: loadLogs, health: renderHealth })[name]?.();
 }
 
 // ---------- top bar ----------
@@ -79,30 +101,27 @@ function pill(el, cls, html) { el.className = "pill " + cls + (el.tagName === "B
 function renderTop() {
   const st = S.status;
   if (!st) return;
-  $("#clock").textContent = "IST " + st.now.slice(11, 16);
-  pill($("#pill-market"), st.market_open ? "ok" : "", st.market_open ? "Market open" : "Market closed");
-  const c = st.collector || {};
-  let ctext = alt("Collector stopped · click to start", "Stopped · tap to start"), ccls = "bad";
-  if (c.running) {
-    ccls = "ok";
-    if (st.market_open) {
-      const live = c.symbols_live ?? 0;
-      ctext = c.updated ? alt(`Watching ${live}/${c.symbols ?? "?"} live · ${c.feed_ok ? "streaming" : "polling"}`, `${live}/${c.symbols ?? "?"} live`) : alt("Collector starting…", "Starting…");
-      if (c.updated && live === 0) ccls = "warn";
-    } else ctext = alt("Collector running", "Running");
+  pill($("#pill-market"), st.market_open ? "ok" : "", `Market ${st.market_open ? "open" : "closed"}<span class="wide muted"> ${hm12(st.now.slice(11, 16))}</span>`);
+  const c = st.collector || {}, el = $("#pill-collector"), live = c.symbols_live ?? 0;
+  if (!c.running) { pill(el, "bad", alt("Live data off · turn on", "Data off")); el.title = "Prices, alerts and paper trades need live data. Click to turn it on."; }
+  else if (st.market_open && !c.updated) { pill(el, "busy", alt("Live data starting…", "Starting…")); el.title = "Prices appear in a minute or two."; }
+  else {
+    pill(el, st.market_open && live === 0 ? "warn" : "ok", st.market_open && live === 0 ? alt("No prices coming in", "No prices") : alt("Live data on", "Live"));
+    el.title = st.market_open ? `${fmt0(live)} of ${fmt0(c.symbols)} symbols have fresh prices (${c.feed_ok ? "streaming" : "checked every 5 seconds"}). Click for the health check.` : "Ready for the next session. Click for the health check.";
   }
-  pill($("#pill-collector"), ccls, ctext);
-  const set = st.settings || {};
-  const comTab = $('#tabs button[data-tab="commodities"]');
-  if (comTab) {
-    [comTab, $('#dlg-more [data-tab="commodities"]')].forEach((b) => b.classList.toggle("hidden", !set.commodities));
-    if (!set.commodities && S.tab === "commodities") switchTab("plan");
-  }
-  const p = st.plan || {};
-  if (p.running) pill($("#pill-plan"), "busy", `Building plan ${p.total ? Math.round((100 * (p.done || 0)) / p.total) + "%" : "…"}`);
-  else if (p.state === "failed" || p.state === "stopped") pill($("#pill-plan"), "bad", "Plan build failed");
-  else if (p.plan_date) pill($("#pill-plan"), "ok", alt(`Plan for ${esc(p.plan_date)}`, `Plan ${esc(shortDate(p.plan_date))}`));
-  else pill($("#pill-plan"), "", "No plan yet");
+  const pp = $("#pill-paper"), D = S.paper && !S.paper.error && S.paper.enabled && S.paper.day;
+  pp.classList.toggle("hidden", !(D && D.is_today && D.trades));
+  if (D && D.is_today && D.trades) { const v = dayMoney(D); pp.className = "pill clickable"; pp.innerHTML = `Paper <b class="${pnlCls(v)}">${signedRupee(v)}</b>`; }
+  $("#bell-text").textContent = pref("alertSound") ? "Sound on" : "Sound off";
+  const com = !!(st.settings || {}).commodities;
+  $('#dlg-more [data-tab="commodities"]').classList.toggle("hidden", !com);
+  if (!com && S.tab === "commodities") switchTab("plan");
+  if (GROUP[S.tab] === "plan" && S.comOn !== com) renderSubnav();
+  S.comOn = com;
+  const p = st.plan || {}, pl = $("#pill-plan"), failed = p.state === "failed" || p.state === "stopped";     // shown only when the plan needs attention
+  pl.classList.toggle("hidden", !(p.running || failed));
+  if (p.running) pill(pl, "busy", `Building plan ${p.total ? Math.round((100 * (p.done || 0)) / p.total) + "%" : "…"}`);
+  else if (failed) pill(pl, "bad", "Plan build failed");
 }
 
 async function pollStatus() {
@@ -118,11 +137,12 @@ async function pollStatus() {
     else if (pp.running && !p.running && S.tab === "plan") renderPlanHero();
     if (pp.running && !p.running && S.tab === "strategies") loadStrategies();
     if (S.tab === "plan" && p.running) renderPlanHero();
+    if (S.tab === "today" && S.paper) renderToday();
     checkAlerts(S.status.alerts);
     checkEarly(S.status.early);
     checkPaper(S.status.paper);
   } catch (e) {
-    pill($("#pill-collector"), "bad", alt("Dashboard server not reachable", "Not reachable"));
+    pill($("#pill-collector"), "bad", alt("Can't reach the app", "Not reachable"));
     S.pollFails = (S.pollFails || 0) + 1;
     if (S.pollFails >= 2) {       // prices on the page are getting old: say so, wherever the page is scrolled
       const at = S.status ? ` What you see is from ${timeIST(S.status.now)} IST.` : "";
@@ -176,11 +196,12 @@ function checkAlerts(al) {
   const n = al.today || 0;
   if (S.alertsSeen === null) { S.alertsSeen = n; return; }      // first poll: don't announce earlier alerts
   if (n > S.alertsSeen) {
-    const a = al.last || {}, msg = `${a.action || "New alert"} ${a.trading_symbol || a.underlying || ""}${isNum(a.entry) ? " near ₹" + fmt(a.entry) : ""}`;
-    toast(`🔔 <b>${esc(msg)}</b> <button class="btn small" data-goto="live">Open</button>`, "ok");
+    const a = al.last || {}, msg = `${a.action ? sideText(a.action) : "New alert"}: ${a.trading_symbol || a.underlying || ""}${isNum(a.entry) ? " near ₹" + fmt(a.entry) : ""}`;
+    toast(`<b>${esc(msg)}</b> <button class="btn small" data-goto="today">Open</button>`, "ok");
     beep(); desktopNotify("AlgoTrade: new trade alert", msg);
-    if (S.tab !== "live" || document.hidden) { S.unseen += n - S.alertsSeen; updateTitle(); }
-    if (S.tab === "live") loadLive(true);
+    if ((S.tab !== "live" && S.tab !== "today") || document.hidden) { S.unseen += n - S.alertsSeen; updateTitle(); }
+    if (S.tab === "live") loadPaper().then(() => loadLive(true));
+    if (S.tab === "today") loadToday();
   }
   S.alertsSeen = n;
 }
@@ -192,16 +213,16 @@ function checkEarly(e) {
   fresh.forEach((f) => {
     S.earlySeen.add(f.symbol);
     const msg = `${f.symbol} ${f.dir === "UP" ? "up" : "down"} ${pct(f.chg)} · score ${f.score}`;
-    toast(`🚀 <b>Early mover: ${esc(msg)}</b> · in play, not a buy/sell signal <button class="btn small" data-goto="live">Open</button>`, "ok");
+    toast(`<b>Early mover: ${esc(msg)}</b> · in play, not a buy/sell signal <button class="btn small" data-goto="live">Open</button>`, "ok");
     desktopNotify("AlgoTrade: early mover", msg + ((f.why || []).length ? " · " + f.why.join("; ") : ""));
   });
   if (fresh.length) { beep(); if (S.tab === "live") renderPrices(); }
 }
 document.addEventListener("visibilitychange", () => {
   if (document.hidden) return;
-  if (S.status) { pollStatus(); if (S.tab === "live") loadLive(); if (S.tab === "paper") loadPaper(); }    // back from the background: no old prices
+  if (S.status) { pollStatus(); if (S.tab === "today") loadToday(); if (S.tab === "live") loadLive(); if (S.tab === "paper") loadPaper(); }    // back from the background: no old prices
   S.paperUnseen = 0;
-  if (S.tab === "live") S.unseen = 0;
+  if (S.tab === "live" || S.tab === "today") S.unseen = 0;
   updateTitle();
 });
 
@@ -212,11 +233,9 @@ function fnoItem(r) {
   return {
     kind: "fno", sym: r.underlying, type: r.is_index ? "Index" : "F&O stock", bull, grade: r.grade, score: r.score, close: r.close,
     entry: bull ? r.buy_ce_above : r.buy_pe_below, stop: bull ? r.ce_exit_if_below : r.pe_exit_if_above, target: bull ? r.ce_spot_target : r.pe_spot_target,
-    head: noEdge ? `No clear edge · watch <b>${fmt(r.buy_ce_above)}</b> / <b>${fmt(r.buy_pe_below)}</b>` :
-      `Buy <b>${bull ? "CE (call)" : "PE (put)"}</b> if it ${bull ? "goes above" : "falls below"} <b>${fmt(bull ? r.buy_ce_above : r.buy_pe_below)}</b>`,
-    chips: [trendChip(r.trend), rsiChip(r.rsi), isNum(r.pcr) ? `<span class="chip b">PCR ${fmt(r.pcr)}</span>` : "",
-      r.futures_buildup ? `<span class="chip ${/Long buildup|Short covering/.test(r.futures_buildup) ? "g" : "r"}">${esc(r.futures_buildup)}</span>` : "",
-      isNum(r.est_lot_cost) ? `<span class="chip">1 lot ≈ ${rupee(r.est_lot_cost)}</span>` : ""],
+    head: noEdge ? `No clear direction. Watch <b>${fmt(r.buy_ce_above)}</b> and <b>${fmt(r.buy_pe_below)}</b>` :
+      `Buy a <b class="${bull ? "up" : "down"}">${bull ? "call (CE)" : "put (PE)"}</b> if it ${bull ? "goes above" : "falls below"} <b>${fmt(bull ? r.buy_ce_above : r.buy_pe_below)}</b>`,
+    chips: [isNum(r.est_lot_cost) ? `<span class="chip">1 lot costs about ${rupee(r.est_lot_cost)}</span>` : ""],
     reasons: r.reasons, spark: r.spark, watch: noEdge, raw: r,
   };
 }
@@ -231,13 +250,12 @@ function shareItem(r) {
     kind: "share", sym: r.symbol, type: r.type === "ETF" ? "ETF" : r.sme ? "SME stock" : "Stock", bull, grade: r.grade, score: r.score, close: r.close,
     entry: r.entry, stop: r.stop_loss, target: r.target, liquid,
     head: `${watch ? "Watch: " : ""}<b>${verb}</b> ${bull ? "above" : "below"} <b>${fmt(r.entry)}</b>${r.t2t && !bull ? "" : ` · ${fmt0(r.qty)} shares`}`,
-    chips: [trendChip(r.trend), rsiChip(r.rsi), r.type === "ETF" ? `<span class="chip p">ETF</span>` : "",
+    chips: [`<span class="chip">Risks ${rupee(r.risk_rupees)}</span>`, r.type === "ETF" ? `<span class="chip p">ETF</span>` : "",
       r.in_fno === "yes" ? `<span class="chip b">F&O</span>` : "",
-      r.low_liquidity ? `<span class="chip a" title="Average daily traded value is low: orders may fill at worse prices">💧 Thin ${isNum(r.turnover_cr) ? "₹" + fmt(r.turnover_cr, 1) + " cr/day" : ""}</span>` : "",
+      r.low_liquidity ? `<span class="chip a" title="Average daily traded value is low: orders may fill at worse prices">Thinly traded ${isNum(r.turnover_cr) ? "₹" + fmt(r.turnover_cr, 1) + " cr/day" : ""}</span>` : "",
       r.penny ? `<span class="chip a" title="Price under ₹${esc((S.plan && S.plan.settings.min_price) || 20)}: erratic moves">Penny</span>` : "",
       r.t2t ? `<span class="chip a" title="Trade-for-trade (series ${esc(r.series)}): delivery only, no intraday selling or shorting">T2T · delivery only</span>` : "",
-      r.sme ? `<span class="chip p" title="NSE Emerge SME stock: trades in lots of ${esc(r.lot)}">SME · lot ${fmt0(r.lot)}</span>` : "",
-      `<span class="chip">Risk ${rupee(r.risk_rupees)}</span>`],
+      r.sme ? `<span class="chip p" title="NSE Emerge SME stock: trades in lots of ${esc(r.lot)}">SME · lot ${fmt0(r.lot)}</span>` : ""],
     reasons: r.reasons, spark: r.spark, watch, raw: r,
   };
 }
@@ -248,13 +266,10 @@ function comItem(r) {
     kind: "com", sym: r.commodity, type: "MCX", bull, grade: r.grade, score: r.score, close: r.close,
     entry: bull ? r.buy_above : r.sell_below, stop: bull ? r.buy_exit_below : r.sell_exit_above, target: bull ? r.buy_target : r.sell_target,
     head: `${r.bias === "No clear edge" ? "Watch: " : ""}<b>${bull ? "Buy" : "Sell"}</b> ${esc(r.contract)} ${bull ? "above" : "below"} <b>${fmt(bull ? r.buy_above : r.sell_below)}</b>`,
-    chips: [trendChip(r.trend), rsiChip(r.rsi), r.oi_buildup ? `<span class="chip">${esc(r.oi_buildup)}</span>` : "", `<span class="chip">Lot ${esc(r.lot_size)}</span>`],
+    chips: [`<span class="chip">Lot ${esc(r.lot_size)}</span>`],
     reasons: r.reasons, spark: [], watch: r.bias === "No clear edge", raw: r,
   };
 }
-
-const trendChip = (t) => { if (!t) return ""; const d = String(t).split(" ")[0]; return `<span class="chip ${d === "UP" ? "g" : d === "DOWN" ? "r" : ""}">Trend ${esc(String(t).replace(" / wk ", " · wk "))}</span>`; };
-const rsiChip = (v) => (isNum(v) ? `<span class="chip ${v >= 70 ? "a" : v <= 30 ? "a" : ""}">RSI ${fmt0(v)}</span>` : "");
 
 function splitReasons(text, bull) {
   const plus = [], minus = [], notes = [];
@@ -275,33 +290,17 @@ function sparkSVG(vals, w = 120, h = 34) {
   return `<svg class="spark" width="${w}" height="${h}" viewBox="0 0 ${w} ${h}"><polyline fill="none" stroke="${col}" stroke-width="1.6" points="${pts}"/></svg>`;
 }
 
-function ladder(it) {
-  const xs = [it.stop, it.entry, it.target, it.close].filter(isNum).map(Number);
-  if (xs.length < 3) return "";
-  const lo = Math.min(...xs), hi = Math.max(...xs), span = hi - lo || 1;
-  const pos = (v) => (((v - lo) / span) * 100).toFixed(1) + "%";
-  const grad = it.bull ? "" : "style=\"background:linear-gradient(90deg,var(--green),var(--panel2) 40%,var(--panel2) 60%,var(--red))\"";
-  return `<div class="ladder" title="stop · entry · target · last close">
-    <div class="track" ${grad}></div>
-    <div class="mk" style="left:${pos(it.stop)}"></div><div class="mk e" style="left:${pos(it.entry)}"></div>
-    <div class="mk" style="left:${pos(it.target)}"></div>${isNum(it.close) ? `<div class="mk c" style="left:${pos(it.close)}" title="last close ${fmt(it.close)}"></div>` : ""}</div>`;
-}
-
 function cardHTML(it) {
   const r = splitReasons(it.reasons, it.bull);
-  const sc = Math.min(100, Math.abs(it.score || 0));
   return `<div class="card ${it.watch ? "" : it.bull ? "bull" : "bear"}" data-sym="${esc(it.sym)}" data-kind="${it.kind}" tabindex="0">
-    <div class="card-head"><div><div class="sym">${esc(it.sym)}</div><div class="sub">${esc(it.type)} · closed ${fmt(it.close)}</div></div>
-      <div style="text-align:right">${gradeBadge(it.grade)}<div style="margin-top:6px">${sparkSVG(it.spark)}</div></div></div>
-    <div class="action">${it.bull ? "📈" : "📉"} ${it.head}</div>
+    <div class="card-head"><div><div class="sym">${esc(it.sym)}</div><div class="sub">${esc(it.type)} · last close ${fmt(it.close)}</div></div>
+      <div class="card-side">${gradeBadge(it.grade)}${sparkSVG(it.spark, 90, 26)}</div></div>
+    <div class="action">${it.head}</div>
     <div class="levels"><div class="lv e"><div class="k">Entry</div><div class="v num">${fmt(it.entry)}</div></div>
       <div class="lv s"><div class="k">Stop-loss</div><div class="v num">${fmt(it.stop)}</div></div>
       <div class="lv t"><div class="k">Target</div><div class="v num">${fmt(it.target)}</div></div></div>
-    ${ladder(it)}
     <div class="chips">${it.chips.filter(Boolean).join("")}</div>
-    ${r.why.length ? `<ul class="why">${r.why.slice(0, 2).map((x) => `<li>${esc(x)}</li>`).join("")}</ul>` : ""}
-    <div class="card-foot"><div class="score">Score <div class="bar"><i style="width:${sc}%;background:${it.bull ? "var(--green)" : "var(--red)"}"></i></div> ${isNum(it.score) ? (it.score > 0 ? "+" : "") + fmt0(it.score) : ""}</div>
-      <span>Details →</span></div></div>`;
+    ${r.why.length ? `<div class="small muted">Why: ${esc(r.why.slice(0, 2).join(". "))}.</div>` : ""}</div>`;
 }
 
 // ---------- plan view ----------
@@ -341,9 +340,9 @@ function trackHeadline(track) {
 const EXTRAS = [["include_etfs", "ETFs"], ["include_sme", "SME stocks"], ["include_bse_indices", "SENSEX & BANKEX options"], ["commodities", "MCX commodities"]];
 
 function renderPlanHero() {
-  const el = $("#plan-hero-right");
+  const el = $("#plan-head");
   if (!el || !S.plan) return;
-  const P = S.plan, st = (S.status && S.status.plan) || {}, stats = (P.mood && P.mood.stats) || {}, u = P.universe || {};
+  const P = S.plan, st = (S.status && S.status.plan) || {}, m = P.mood || {}, stats = m.stats || {}, u = P.universe || {};
   const th = trackHeadline(P.track);
   const stocks = P.shares.filter((r) => r.type !== "ETF");
   const setups = P.shares.filter((r) => !String(r.action).startsWith("Watch")).length;
@@ -351,30 +350,28 @@ function renderPlanHero() {
   const hid = P.hidden || {};
   const inListRaw = stats.stocks_in_list ?? stats.shares_in_list;
   const inList = isNum(inListRaw) ? inListRaw - (hid.stocks || 0) : inListRaw;     // minus what Settings now hides
-  const fnoAll = isNum(stats.fno_underlyings) ? stats.fno_underlyings - (hid.fno || 0) : null;
   const on = EXTRAS.filter(([k]) => u[k]).map(([, l]) => l), off = EXTRAS.filter(([k]) => !u[k]).map(([, l]) => l);
-  const skipGroups = stats.skips_by_reason || [];
-  el.innerHTML = `<div class="panel-title"><h3>${P.plan_date ? `Plan for <b>${esc(P.plan_date)}</b>` : "No plan built yet"}</h3>
-      <button class="btn primary" id="btn-build" ${st.running ? "disabled" : ""}>${st.running ? "Building…" : "↻ Build / refresh now"}</button></div>
-    ${st.running ? `<div class="small">${esc(st.message || "")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>` : ""}
-    ${!st.running && (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin-bottom:8px">⚠️ ${esc(st.message)}</div>` : ""}
-    <div class="stats" style="margin-top:10px">
-      <div class="stat" title="Every NSE index and stock that has options"><div class="k">F&O underlyings</div><div class="v">${P.fno.length}${fnoAll && fnoAll > P.fno.length ? ` <span class="muted small">of ${fmt0(fnoAll)}</span>` : ""}</div></div>
-      <div class="stat" title="Every NSE stock in Groww's list gets a rating; illiquid and penny stocks are flagged, not dropped"><div class="k">NSE stocks rated</div><div class="v">${fmt0(stocks.length)}${isNum(inList) && inList > stocks.length ? ` <span class="muted small">of ${fmt0(inList)}</span>` : ""}</div></div>
-      <div class="stat"><div class="k">With a setup</div><div class="v">${fmt0(setups)}</div></div>
-      <div class="stat"><div class="k">Risk per trade</div><div class="v">${rupee(P.settings.risk_per_trade)}</div></div>
-      ${th ? `<div class="stat" title="Same setups on the last ${P.backtest_days} trading days"><div class="k">Past win rate</div><div class="v">${fmt0(th.win)}%</div></div>
-      <div class="stat"><div class="k">Avg per trade</div><div class="v ${th.r >= 0 ? "up" : "down"}">${th.r >= 0 ? "+" : ""}${fmt(th.r)}R</div></div>` : ""}
-    </div>
-    <div class="small" style="margin-top:10px">Covers <b>every NSE stock</b>${isNum(inList) ? ` (${fmt0(inList)} in Groww's list)` : ""} and <b>every NSE index and stock option</b>.
-      ${stats.low_liquidity || stats.penny ? `Flagged, still listed: <b>${fmt0(stats.low_liquidity || 0)}</b> thinly traded, <b>${fmt0(stats.penny || 0)}</b> penny stocks (kept out of Top picks).` : ""}
-      ${notRated ? `<b>${fmt0(notRated)}</b> can't be rated yet (recent listings or suspended).` : ""}
-      ${on.length ? `Also included: ${on.join(", ")}.` : ""} ${off.length ? `<span class="muted">Off: ${off.join(", ")} (switch on in <a href="#" data-open="settings">⚙ Settings</a>).</span>` : ""}</div>
-    ${skipGroups.length ? `<details style="margin-top:8px"><summary class="small" style="cursor:pointer">Which symbols aren't rated, and why?</summary>
-      <div class="small" style="margin-top:6px">${skipGroups.slice(0, 10).map((g) => `<div style="margin:3px 0"><b>${fmt0(g.count)}</b> ${esc(g.reason)}${g.fno ? ` <span class="chip b">${g.fno} F&O</span>` : ""} <span class="muted">e.g. ${esc(g.examples.join(", "))}</span></div>`).join("")}
-      <div class="muted" style="margin-top:4px">Search any symbol above the list to see its reason. More detail: 🩺 Health check → Create report.</div></div></details>` : ""}
-    <div class="muted small" style="margin-top:10px">${P.built_at ? "Built " + esc(String(P.built_at).slice(0, 16).replace("T", " ")) + " IST · " : ""}${stats.downloaded ? `${fmt0(stats.downloaded)} symbols downloaded, ${fmt0(stats.analysed)} analysed` : ""}${stats.failed_download ? `, ${fmt0(stats.failed_download)} failed` : ""}.
-      Levels are conditional: act only if price crosses the entry after 9:30 AM.</div>`;
+  const skipGroups = stats.skips_by_reason || [], old = P.plan_date && P.plan_date < todayIST();
+  const built = P.built_at ? `Built ${esc(niceDate(P.built_at))}, ${timeIST(P.built_at)}.` : "";
+  const v = Number(m.value), moodCol = v < 45 ? "down" : v <= 55 ? "" : "up";
+  const covers = `<div class="small"><p>Covers <b>every NSE stock</b>${isNum(inList) ? ` (${fmt0(inList)} in Groww's list)` : ""} and <b>every NSE index and stock option</b> (${fmt0(P.fno.length)}).
+      ${stats.low_liquidity || stats.penny ? `${fmt0(stats.low_liquidity || 0)} thinly traded and ${fmt0(stats.penny || 0)} penny stocks are listed with a warning and kept out of Top ideas.` : ""}
+      ${notRated ? `${fmt0(notRated)} can't be rated yet (recent listings or suspended).` : ""} ${on.length ? `Also included: ${on.join(", ")}.` : ""}
+      ${off.length ? `Off: ${off.join(", ")}. Switch them on in <a href="#" data-open="settings">Settings</a>.` : ""}</p>
+      ${skipGroups.length ? `<p><b>Not rated, and why</b></p>${skipGroups.slice(0, 10).map((g) => `<div>${fmt0(g.count)} ${esc(g.reason)}${g.fno ? ` (${g.fno} F&O)` : ""} <span class="muted">such as ${esc(g.examples.join(", "))}</span></div>`).join("")}<p class="muted">Search any symbol above the list to see its reason.</p>` : ""}
+      <p class="muted">${stats.downloaded ? `${fmt0(stats.downloaded)} symbols downloaded, ${fmt0(stats.analysed)} analysed` : ""}${stats.failed_download ? `, ${fmt0(stats.failed_download)} failed` : ""}</p></div>`;
+  el.innerHTML = `<div class="page-head"><div><h2>${P.plan_date ? `Plan for ${esc(dayWord(P.plan_date))}${Math.abs(dayDiff(P.plan_date)) < 2 && dayDiff(P.plan_date) >= 0 ? `, ${esc(niceDate(P.plan_date))}` : ""}` : "No plan yet"}</h2>
+        <div class="muted">${P.plan_date ? `Act only if a price crosses its entry after 9:30 AM. No cross, no trade. ${built}` : "It is built by itself after 3:35 PM on trading days while live data is on."}</div></div>
+      <button class="btn" id="btn-build" ${st.running ? "disabled" : ""}>${st.running ? "Building…" : P.plan_date ? "Rebuild" : "Build it now"}</button></div>
+    ${old && !st.running ? `<div class="notice">This plan is from an earlier session. Rebuild it after the market closes to get the next one.</div>` : ""}
+    ${st.running ? `<div class="panel small" style="margin-bottom:12px">${esc(st.message || "")}<div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div></div>` : ""}
+    ${!st.running && (st.state === "failed" || st.state === "stopped") ? `<div class="notice bad">${esc(st.message)}</div>` : ""}
+    ${P.plan_date ? `<div class="stats four">
+      <div class="stat"><div class="k">Market mood</div><div class="v ${isNum(m.value) ? moodCol : ""}">${isNum(m.value) ? `${esc(m.zone)} <span class="of">${fmt0(v)} of 100</span>` : "–"}</div><div class="sub">${esc(m.advice || "")}</div></div>
+      <div class="stat minor"><div class="k">Stocks with a trade idea</div><div class="v">${fmt0(setups)} <span class="of">of ${fmt0(stocks.length)}</span></div><div class="sub">Plus ${fmt0(P.fno.length)} with options</div></div>
+      <div class="stat minor"><div class="k">Most you lose per trade</div><div class="v">${rupee(P.settings.risk_per_trade)}</div><div class="sub">Share quantities are sized to this</div></div>
+      ${th ? `<div class="stat"><div class="k">Past ideas like these</div><div class="v ${th.r >= 0 ? "up" : "down"}">${fmt0(th.win)}% won</div><div class="sub">On average each ${th.r >= 0 ? "made" : "lost"} ${fmt0(Math.abs(th.r) * 100)}% of the money risked. <a href="#track/plan" data-goto="track/plan">See the test</a></div></div>` : ""}
+    </div>${more("plan-info", "What the plan covers and how the mood is worked out", `<div class="two">${covers}<div>${moodGauge(m)}</div></div>`)}` : ""}`;
   $("#btn-build").onclick = buildPlan;
 }
 
@@ -382,7 +379,7 @@ async function buildPlan() {
   try {
     const r = await api("/api/plan/build", { method: "POST" });
     toast(r.started ? "Plan build started. This page updates by itself." : esc(r.message));
-    await pollStatus(); renderPlanHero();
+    await pollStatus(); renderPlanHero(); if (S.tab === "today") renderToday();
   } catch (e) { toast("Could not start: " + esc(e.message), "err"); }
 }
 
@@ -409,24 +406,25 @@ function renderPlan() {
   const P = S.plan;
   if (!P) return;
   if (!P.plan_date) {
-    el.innerHTML = `<div class="hero"><div class="panel">${moodGauge(null)}</div><div class="panel" id="plan-hero-right"></div></div>
-      <div class="panel empty"><div class="big">🗓</div><p>No plan yet. It builds by itself after 3:35 PM when the collector is running, or click <b>Build / refresh now</b>.</p>
-      <p class="small">The first build downloads data for every NSE stock and takes 15–25 minutes; later builds take a few minutes.</p></div>`;
+    el.innerHTML = `<div id="plan-head"></div><div class="panel empty">The first build downloads data for every NSE stock and takes 15 to 25 minutes. Later ones take a few minutes.</div>`;
     renderPlanHero(); return;
   }
   const items = planItems(), f = S.f;
   const showEtfs = items.etfs.length > 0;
   if (f.seg === "etfs" && !showEtfs) f.seg = "top";
   const segBtn = (k, label, n) => `<button data-seg="${k}" class="${f.seg === k ? "on" : ""}">${label}${n !== undefined ? `<span class="count">${fmt0(n)}</span>` : ""}</button>`;
-  el.innerHTML = `<div class="hero"><div class="panel">${moodGauge(P.mood)}</div><div class="panel" id="plan-hero-right"></div></div>
-    <div class="filters">
-      <div class="seg" id="seg">${segBtn("top", "⭐ Top picks")}${segBtn("fno", "Options (F&O)", items.fno.length)}${segBtn("stocks", "Stocks", items.stocks.length)}${showEtfs ? segBtn("etfs", "ETFs", items.etfs.length) : ""}</div>
-      <div class="seg" id="dir">${["both", "bull", "bear"].map((k) => `<button data-dir="${k}" class="${f.dir === k ? "on" : ""}">${{ both: "Both", bull: "📈 Bullish", bear: "📉 Bearish" }[k]}</button>`).join("")}</div>
-      <span id="grades">${["A", "B", "C", "-"].map((g) => `<span class="chip toggle ${f.grades.has(g) ? "" : "off"}" data-g="${g}" title="${g === "-" ? "Weak: not enough evidence to trade" : esc(GRADE[g]) + " evidence"}">${g === "-" ? "Weak" : g + " " + GRADE[g]}</span>`).join(" ")}
-        <span class="chip toggle ${f.liquid ? "" : "off"}" id="liq" title="Hide thinly traded and penny stocks">💧 Liquid only</span></span>
-      <input type="search" id="q" placeholder="Search any NSE symbol…" value="${esc(f.q)}" autocomplete="off">
-      <select id="sort"><option value="strength">Strongest first</option><option value="score">Most bullish first</option><option value="name">A → Z</option><option value="rsi">Highest RSI</option></select>
-      <div class="seg" id="viewmode"><button data-v="cards" class="${f.view === "cards" ? "on" : ""}">▦ Cards</button><button data-v="table" class="${f.view === "table" ? "on" : ""}">☰ Table</button></div>
+  const changed = (f.dir !== "both" ? 1 : 0) + (f.liquid ? 1 : 0) + (["A", "B", "C"].every((g) => f.grades.has(g)) && !f.grades.has("-") ? 0 : 1) + (f.sort !== "strength" ? 1 : 0);
+  el.innerHTML = `<div id="plan-head"></div>
+    <div class="filters"><div class="seg" id="seg">${segBtn("top", "Top ideas")}${segBtn("fno", "Options", items.fno.length)}${segBtn("stocks", "Stocks", items.stocks.length)}${showEtfs ? segBtn("etfs", "ETFs", items.etfs.length) : ""}</div>
+      <input type="search" id="q" placeholder="Search any NSE symbol" value="${esc(f.q)}" autocomplete="off">
+      <button class="btn" id="f-more" aria-expanded="${!!f.more}">Filters${changed ? ` (${changed} on)` : ""}</button>
+      ${f.seg === "top" ? "" : `<div class="seg" id="viewmode"><button data-v="cards" class="${f.view === "cards" ? "on" : ""}">Cards</button><button data-v="table" class="${f.view === "table" ? "on" : ""}">Table</button></div>`}
+    </div>
+    <div class="filters extra ${f.more ? "" : "hidden"}">
+      <div class="seg" id="dir">${["both", "bull", "bear"].map((k) => `<button data-dir="${k}" class="${f.dir === k ? "on" : ""}">${{ both: "Up and down", bull: "Only up", bear: "Only down" }[k]}</button>`).join("")}</div>
+      <span id="grades">${["A", "B", "C", "-"].map((g) => `<span class="chip toggle ${f.grades.has(g) ? "" : "off"}" data-g="${g}" title="${g === "-" ? "Weak: not enough evidence to trade" : esc(GRADE[g]) + " evidence"}">${g === "-" ? "Weak" : GRADE[g]}</span>`).join(" ")}
+        <span class="chip toggle ${f.liquid ? "" : "off"}" id="liq" title="Hide thinly traded and penny stocks">Easy to trade only</span></span>
+      <select id="sort" aria-label="Order"><option value="strength">Strongest first</option><option value="score">Most bullish first</option><option value="name">A to Z</option><option value="rsi">Highest RSI</option></select>
     </div><div id="plan-list"></div>`;
   $("#sort").value = f.sort;
   renderPlanHero();
@@ -437,8 +435,9 @@ function renderPlan() {
     const c = e.target.closest(".chip"); if (c) { f.grades.has(c.dataset.g) ? f.grades.delete(c.dataset.g) : f.grades.add(c.dataset.g); renderPlan(); }
   };
   $("#q").oninput = (e) => { f.q = e.target.value; renderPlanList(); };
-  $("#sort").onchange = (e) => { f.sort = e.target.value; renderPlanList(); };
-  $("#viewmode").onclick = (e) => { const b = e.target.closest("button"); if (b) { f.view = b.dataset.v; renderPlan(); } };
+  $("#sort").onchange = (e) => { f.sort = e.target.value; renderPlan(); };
+  $("#f-more").onclick = () => { f.more = !f.more; renderPlan(); };
+  if ($("#viewmode")) $("#viewmode").onclick = (e) => { const b = e.target.closest("button"); if (b) { f.view = b.dataset.v; renderPlan(); } };
   renderPlanList();
 }
 
@@ -471,11 +470,11 @@ function renderPlanList() {
   }
   if (f.seg === "top") {
     const pick = (arr, n) => { const v = applyFilters(arr).filter((it) => !it.watch); const s = v.filter((it) => it.grade === "A" || it.grade === "B"); return (s.length ? s : v).slice(0, n); };
-    const sec = (title, sub, arr) => (arr.length ? `<h3 style="margin:18px 0 4px">${title}</h3><div class="muted small" style="margin-bottom:10px">${sub}</div><div class="grid">${arr.map(cardHTML).join("")}</div>` : "");
+    const sec = (title, sub, arr) => (arr.length ? `<div class="list-head"><h3>${title}</h3><span class="muted small">${sub}</span></div><div class="grid">${arr.map(cardHTML).join("")}</div>` : "");
     const liquidStocks = items.stocks.filter((it) => it.liquid && !it.raw.t2t && !it.raw.sme);
-    const html = sec("🎯 Options (F&O)", "Strongest index and stock option ideas. Click a card for the full plan, chart, OI and reasons.", pick(items.fno, 6)) +
-      sec("🏦 Stocks", "Strongest ideas among liquid NSE stocks priced ₹" + esc(S.plan.settings.min_price ?? 20) + " and up, sized to your risk per trade.", pick(liquidStocks, 9)) +
-      (items.etfs.length ? sec("🧺 ETFs", "Index, sector, gold and silver funds, listed separately so they don't crowd out stocks.", pick(items.etfs, 3)) : "");
+    const html = sec("Options", "The strongest index and stock option ideas. Open a card for the steps, the chart and the reasons.", pick(items.fno, 6)) +
+      sec("Stocks", "The strongest ideas among easily traded NSE stocks priced ₹" + esc(S.plan.settings.min_price ?? 20) + " and up.", pick(liquidStocks, 9)) +
+      (items.etfs.length ? sec("ETFs", "Index, sector, gold and silver funds.", pick(items.etfs, 3)) : "");
     el.innerHTML = html || `<div class="panel empty">Nothing matches these filters.</div>`;
     return;
   }
@@ -535,10 +534,9 @@ function renderCommodities() {
   const c = (P.commodities || []).map(comItem);
   el.innerHTML = `<div class="panel" style="margin-bottom:14px"><b>MCX commodity futures</b> (crude oil, gold, silver, natural gas, metals). Guidance only:
       Groww's API doesn't support MCX trading, so place these in the Groww app.</div>
-    ${c.length ? `<div class="grid">${c.map(cardHTML).join("")}</div>` : `<div class="panel empty"><div class="big">🛢</div>No commodity data in this plan. Groww didn't return MCX data; the 📜 Logs tab says why.</div>`}`;
+    ${c.length ? `<div class="grid">${c.map(cardHTML).join("")}</div>` : `<div class="panel empty">No commodity data in this plan: Groww didn't return MCX data. <a href="#logs" data-goto="logs">The logs</a> say why.</div>`}`;
 }
 
-// ---------- track record ----------
 // ---------- track record: live alerts on past data + next-day plan setups ----------
 const LEVEL_NAME = { ORB: "Opening range (9:15–9:30)", PDH: "Yesterday's high", PDL: "Yesterday's low", RANGE: "Tight 1-hour range", MOVE: "Fast move (% from yesterday's close)" };
 let atChart = null, atTimer = null;
@@ -553,7 +551,7 @@ async function loadAlertTest() {
 
 function groupTable(title, rows, keyName, nameOf) {
   if (!rows || !rows.length) return "";
-  return `<div class="panel"><div class="panel-title"><h3>${title}</h3></div><div class="table-wrap"><table><thead><tr><th>${keyName}</th><th>Alerts</th><th>Win rate</th><th>Avg</th><th>Total</th>${rows.some((r) => r.pnl) ? "<th>₹ after costs</th>" : ""}</tr></thead><tbody>
+  return `<div class="panel"><div class="panel-title"><h3>${title}</h3></div><div class="table-wrap"><table><thead><tr><th>${keyName}</th><th class="n">Alerts</th><th>Win rate</th><th class="n">Avg</th><th class="n">Total</th>${rows.some((r) => r.pnl) ? `<th class="n">₹ after costs</th>` : ""}</tr></thead><tbody>
     ${rows.map((r) => `<tr><td><b>${esc(nameOf ? nameOf(r.key) : r.key)}</b></td><td class="n">${fmt0(r.alerts)}</td>
       <td><div class="row"><div class="bar" style="width:80px"><i style="width:${r.win_rate}%;background:${r.win_rate >= 34 ? "var(--green)" : "var(--amber)"}"></i></div>${fmt0(r.win_rate)}%</div></td>
       <td class="n ${r.avg_r >= 0 ? "up" : "down"}">${r.avg_r >= 0 ? "+" : ""}${fmt(r.avg_r)}R</td><td class="n ${r.total_r >= 0 ? "up" : "down"}">${fmt(r.total_r, 1)}R</td>
@@ -566,17 +564,17 @@ function alertTestHTML() {
   if (A.error) return `<div class="panel empty">Could not load the alert test: ${esc(A.error)}</div>`;
   const st = A.status || {}, m = A.meta, x = A.summary || {}, set = A.settings || {};
   const runBtn = `<button class="btn primary" id="at-run" ${st.running ? "disabled" : ""}>${st.running ? "Testing…" : m ? "↻ Run again" : "▶ Test the live alerts"}</button>`;
-  const head = `<div class="panel-title"><h3>⚡ Live alerts, tested on past data</h3><div class="row">
+  const head = `<div class="page-head"><div><h2>Live alerts, tested on past days</h2><div class="muted">What would have happened if you had taken every alert, after costs.</div></div><div class="row">
       <label class="small muted">Days <select id="at-days">${[20, 40, 60, 120, 250].map((d) => `<option ${d === (set.days || 60) ? "selected" : ""}>${d}</option>`).join("")}</select></label>
       <label class="small muted">Stocks <select id="at-stocks">${[0, 10, 20, 50, 100].map((d) => `<option ${d === (set.stocks ?? 20) ? "selected" : ""}>${d}</option>`).join("")}</select></label>${runBtn}</div></div>`;
   const prog = st.running ? `<div class="small">${esc(st.message || "Starting…")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>
       ${A.plan_running ? `<div class="small muted">Paused while the next-day plan builds (it has priority on Groww's rate limit).</div>` : ""}` :
     (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin:6px 0">⚠️ ${esc(st.message)}</div>` : "";
-  const how = `<div class="small muted" style="margin-top:8px">How it works: every past trading day is replayed through the same rules the collector uses live, one 5-minute candle at a time.
-      Each alert “buys” the at-the-money CE or PE of the expiry the collector would pick, at that option's real price when the alert fired (Groww's past option candles, expired contracts included),
+  const how = more("at-how", "How this test works", `<div class="small muted">Every past trading day is replayed through the same rules the app uses live, one 5-minute candle at a time.
+      Each alert “buys” the at-the-money CE or PE of the expiry the app would pick, at that option's real price when the alert fired (Groww's past option candles, expired contracts included),
       with the live stop-loss and 2× target. The option's later candles decide the result: stop, target, or the ${esc((m && m.exit_by) || "15:10")} exit. If a candle touches both, the stop counts.
       Costs: ${fmt(set.slippage_pct ?? 0.5, 1)}% slippage each way, ₹${fmt0(set.brokerage_per_order ?? 20)} brokerage per order, STT, exchange charges, stamp duty and GST.
-      <b>R</b> = multiples of the planned risk; with a 2R target you need a win rate above about 34% (before costs) to come out ahead. Past results don't guarantee future ones.</div>`;
+      <b>R</b> = multiples of the planned risk; with a 2R target you need a win rate above about 34% (before costs) to come out ahead. Past results don't guarantee future ones.</div>`);
   if (!m) return `<div class="panel" style="margin-bottom:16px">${head}${prog}
       <div class="small" style="margin-top:6px">See how the breakout alerts (opening range, yesterday's high/low, tight 1-hour range) would have done on every index and the most-traded F&O stocks.
       It downloads past 5-minute candles and option prices from Groww: roughly 10–20 minutes for 60 days, in the background. You can keep using the dashboard.</div>${how}</div>`;
@@ -591,8 +589,8 @@ function alertTestHTML() {
       `<div class="stat"><div class="k">Worst drawdown</div><div class="v down">−${fmt(x.max_drawdown_r, 1)}R</div></div>`}
       ${x.profit_factor != null ? `<div class="stat" title="Total won ÷ total lost; above 1 makes money"><div class="k">Profit factor</div><div class="v ${x.profit_factor >= 1 ? "up" : "down"}">${fmt(x.profit_factor)}</div></div>` : ""}</div>`;
   const verdict = x.alerts ? `<div class="panel ${x.avg_r > 0 ? "" : "warn"}" style="margin-bottom:12px">${x.avg_r > 0 ?
-      `✅ Over these ${fmt0(m.days)} days, taking every alert would have made money after costs (${x.avg_r >= 0 ? "+" : ""}${fmt(x.avg_r)}R per alert). The tables below show which levels and times did best.` :
-      `⚠️ Over these ${fmt0(m.days)} days, taking every alert would have <b>lost</b> money after costs (${fmt(x.avg_r)}R per alert). Look at the tables below: some levels, times or symbols may do better than others. Be selective, and keep to the stop-loss.`}
+      `Over these ${fmt0(m.days)} days, taking every alert would have made money after costs (${x.avg_r >= 0 ? "+" : ""}${fmt(x.avg_r)}R per alert). The tables below show which levels and times did best.` :
+      `Over these ${fmt0(m.days)} days, taking every alert would have <b>lost</b> money after costs (${fmt(x.avg_r)}R per alert). Look at the tables below: some levels, times or symbols may do better than others. Be selective, and keep to the stop-loss.`}
       ${est ? `<div class="small muted" style="margin-top:6px">Groww returned no past option prices, so these are estimates from the index/stock move (delta 0.5, no time decay, before costs). Rupee results need option prices.</div>` :
         x.estimated ? `<div class="small muted" style="margin-top:6px">${fmt0(x.estimated)} alert${x.estimated === 1 ? "" : "s"} had no past option prices and ${x.estimated === 1 ? "is" : "are"} left out of these numbers.</div>` : ""}</div>` :
     `<div class="panel empty">No alerts fired in this period.</div>`;
@@ -602,10 +600,9 @@ function alertTestHTML() {
       <td class="n">${t.entry != null ? fmt(t.entry) : "–"}</td><td class="n">${t.stop_loss != null ? fmt(t.stop_loss) : "–"}</td><td class="n">${t.target != null ? fmt(t.target) : "–"}</td><td class="n">${t.exit != null ? fmt(t.exit) : "–"}</td>
       <td class="small ${t.result === "target" ? "up" : String(t.result).startsWith("stop") ? "down" : "muted"}">${esc(t.result)}${t.priced_with === "estimate" ? " · est." : ""}</td>
       <td class="n ${t.r_net >= 0 ? "up" : "down"}">${t.r_net != null ? (t.r_net >= 0 ? "+" : "") + fmt(t.r_net) + "R" : "–"}</td><td class="n ${t.pnl >= 0 ? "up" : "down"}">${t.pnl != null ? rupee(t.pnl) : "–"}</td></tr>`).join("");
-  return `<div class="panel" style="margin-bottom:16px">${head}${prog}
-      <div class="small muted">Tested ${esc(m.from)} to ${esc(m.to)} (${fmt0(m.days)} trading days) on ${fmt0((m.symbols || []).length)} symbols · ran ${esc(String(m.ran_at).slice(0, 16).replace("T", " "))} IST.
+  return `<div>${head}${prog}
+      ${verdict}${tiles}<div class="small muted" style="margin-bottom:12px">Tested ${esc(niceDate(m.from))} to ${esc(niceDate(m.to))} (${fmt0(m.days)} trading days) on ${fmt0((m.symbols || []).length)} symbols · run on ${esc(niceDate(m.ran_at))}, ${timeIST(m.ran_at)}.
         Rupee figures use your current risk per trade (${rupee(x.risk_per_trade)}) and today's lot sizes.</div>
-      ${tiles}${verdict}
       ${(x.equity || []).length > 1 ? `<div class="panel" style="margin-bottom:12px"><div class="panel-title"><h3>Running total, taking every alert</h3><span class="muted small">${est ? "in R (estimate)" : "₹ after costs"}</span></div><div id="at-chart" style="height:240px"></div></div>` : ""}
       <div class="grid2">${groupTable("By level", x.by_level, "Level", (k) => LEVEL_NAME[k] || k)}${groupTable("Calls vs puts", x.by_side, "Alert")}
         ${groupTable("By time of day", x.by_hour, "Hour (IST)")}${groupTable("How trades ended", x.by_result, "Exit")}</div>
@@ -661,16 +658,16 @@ function earlyTestHTML() {
   const st = A.status || {}, m = A.meta, x = (m && m.summary) || {}, rule = A.rule || {};
   const runBtn = `<button class="btn primary" id="et-run" ${st.running ? "disabled" : ""}>${st.running ? "Testing…" : m ? "↻ Run again" : "▶ Test the early mover score"}</button>`
     + (A.has_download && m && !st.running ? ` <button class="btn" id="et-rescore" title="Score the candles already downloaded again with the current version of the score: a minute or two, no Groww calls">⟳ Re-score last download</button>` : "");
-  const head = `<div class="panel-title"><h3>🚀 Early mover score, tested on past days</h3><div class="row">
+  const head = `<div class="page-head"><div><h2>Early movers, tested on past days</h2><div class="muted">Whether the score finds the day's big movers, and whether they keep going.</div></div><div class="row">
       <label class="small muted">Days <select id="et-days">${[30, 60, 90, 120].map((d) => `<option ${d === ([30, 60, 90, 120].includes(m && m.days) ? m.days : 60) ? "selected" : ""}>${d}</option>`).join("")}</select></label>${runBtn}</div></div>`;
   const prog = st.running ? `<div class="small">${esc(st.message || "Starting…")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>
       ${A.plan_running ? `<div class="small muted">Paused while the next-day plan builds.</div>` : ""}` :
     (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin:6px 0">⚠️ ${esc(st.message)}</div>` : "";
-  const how = `<div class="small muted" style="margin-top:8px">How it works: for every past trading day and every F&amp;O stock, the score is worked out at ${esc(((m && m.checkpoints) || ["09:30", "09:45", "10:00", "10:30", "11:00"]).join(", "))}
+  const how = more("et-how", "How this test works", `<div class="small muted">For every past trading day and every F&amp;O stock, the score is worked out at ${esc(((m && m.checkpoints) || ["09:30", "09:45", "10:00", "10:30", "11:00"]).join(", "))}
       from only what was known at that moment (the day's 5-minute candles and volume, the stock's usual volume pace over its previous 10 sessions, NIFTY, futures open interest,
-      sector peers and the daily chart), with exactly the code the live view uses. Then it checks what happened next. 🚀 flag = score ${fmt0(rule.score ?? 70)}+ while ${fmt0(rule.min_move ?? 1)}–${fmt0(rule.max_move ?? 6)}% from yesterday's close.
+      sector peers and the daily chart), with exactly the code the live view uses. Then it checks what happened next. Flagged = score ${fmt0(rule.score ?? 70)}+ while ${fmt0(rule.min_move ?? 1)}–${fmt0(rule.max_move ?? 6)}% from yesterday's close.
       <b>Kept going</b> = the price at 3:10 PM was further in the flagged direction than at the flag (for a fall: lower). Moves are on the share price, before costs unless marked (about 0.1% for an intraday round trip).
-      News and option IV are not in the score: Groww has no news feed and no past IV. Past results don't guarantee future ones.</div>`;
+      News and option IV are not in the score: Groww has no news feed and no past IV. Past results don't guarantee future ones.</div>`);
   if (!m) return `<div class="panel" style="margin-bottom:16px">${head}${prog}
       <div class="small" style="margin-top:6px">See how often the early mover score picked stocks that kept going, how many of the days' big movers (5%+) it flagged, and how early.
       It downloads past 5-minute candles and futures data for every F&amp;O stock from Groww: roughly 10–30 minutes for 60 days, in the background.</div>${how}</div>`;
@@ -702,7 +699,7 @@ function earlyTestHTML() {
   const cps = (x.by_checkpoint || []).length ? `<div class="panel"><div class="panel-title"><h3>By time of the check</h3></div><div class="table-wrap"><table>${thead("Flagged at")}<tbody>
       ${x.by_checkpoint.map((c) => statRow(c.checkpoint, c.flagged || {}, ` <span class="muted small">(any mover: ${c.moving && c.moving.n ? fmt0(c.moving.kept_going) + "%" : "–"})</span>`)).join("")}</tbody></table></div></div>` : "";
   const sides = `<div class="panel"><div class="panel-title"><h3>Flagged at ${main}</h3></div><div class="table-wrap"><table>${thead("Group")}<tbody>
-      ${statRow("🚀 Flagged", f)}${statRow("▲ Flagged up", x.flagged_up || {})}${statRow("▼ Flagged down", x.flagged_down || {})}${statRow("Top 3 scores each morning", x.top3 || {})}${x.top3_move ? statRow("Top 3 % moves each morning", x.top3_move) : ""}
+      ${statRow("Flagged", f)}${statRow("▲ Flagged up", x.flagged_up || {})}${statRow("▼ Flagged down", x.flagged_down || {})}${statRow("Top 3 scores each morning", x.top3 || {})}${x.top3_move ? statRow("Top 3 % moves each morning", x.top3_move) : ""}
       ${statRow("Any stock moving 1–6%", mv)}${statRow("Every stock", x.all || {})}${(x.halves || []).map((h) => statRow(`Flagged, ${h.from} to ${h.to}`, h)).join("")}</tbody></table></div></div>`;
   const PART = { volume: "Volume pace", vs_nifty: "vs NIFTY", vwap: "VWAP", breakout: "Breakout", gap: "Gap", oi: "Futures OI", sector: "Sector peers", squeeze: "Squeeze before" };
   const parts = (x.parts || []).length ? `<div class="panel"><div class="panel-title"><h3>Which signs mattered</h3><span class="muted small">stocks moving 1–6% at ${main}, split at each sign's median</span></div><div class="table-wrap"><table>
@@ -716,7 +713,7 @@ function earlyTestHTML() {
   const bigT = big.length ? `<div class="panel"><div class="panel-title"><h3>The days' big movers (5%+)</h3><span class="muted small">newest first · ${fmt0(Math.min(60, (bm.list || []).length))} of ${fmt0((bm.list || []).length)}</span></div>
       <div class="table-wrap" style="max-height:420px"><table class="free"><thead><tr><th>Date</th><th>Symbol</th><th>Day</th><th>Flagged at</th><th>Move then</th></tr></thead><tbody>
       ${big.map((b) => `<tr data-sym="${esc(b.symbol)}"><td>${esc(b.date)}</td><td><b>${esc(b.symbol)}</b></td><td class="n ${b.day_chg >= 0 ? "up" : "down"}">${pct(b.day_chg, 1)}</td>
-        <td>${b.flagged_at ? "🚀 " + esc(b.flagged_at) : `<span class="muted">not flagged</span>`}</td><td class="n">${isNum(b.chg_then) ? pct(b.chg_then, 1) : "–"}</td></tr>`).join("")}</tbody></table></div></div>` : "";
+        <td>${b.flagged_at ? esc(hm12(b.flagged_at)) : `<span class="muted">not flagged</span>`}</td><td class="n">${isNum(b.chg_then) ? pct(b.chg_then, 1) : "–"}</td></tr>`).join("")}</tbody></table></div></div>` : "";
   const fl = (A.flags || []).slice(0, S.etShown || 100);
   const flT = fl.length ? `<div class="panel" style="margin-top:12px"><div class="panel-title"><h3>Every past flag</h3><span class="muted small">first flag of each stock and day · newest first · ${fmt0(fl.length)} of ${fmt0((A.flags || []).length)}</span></div>
       <div class="table-wrap" style="max-height:520px"><table class="free"><thead><tr><th>Date</th><th>At</th><th>Symbol</th><th>Score</th><th>Move then</th><th>Then to 3:10</th><th>Best</th><th>Day</th><th>Why</th></tr></thead><tbody>
@@ -724,9 +721,9 @@ function earlyTestHTML() {
         <td class="n">${pct(r.chg, 1)}</td><td class="n ${r.ret_exit >= 0 ? "up" : "down"}">${pct(r.ret_exit, 2)}</td><td class="n up">${pct(r.mfe, 2)}</td><td class="n ${r.day_chg >= 0 ? "up" : "down"}">${pct(r.day_chg, 1)}</td>
         <td class="small muted" style="white-space:normal;min-width:240px">${esc(r.why)}</td></tr>`).join("")}</tbody></table></div>
       ${(A.flags || []).length > fl.length ? `<div class="more"><button class="btn" id="et-more">Show more</button></div>` : ""}</div>` : "";
-  return `<div class="panel" style="margin-bottom:16px">${head}${prog}
-      <div class="small muted">Tested ${esc(m.from)} to ${esc(m.to)} (${fmt0(m.days)} trading days) on ${fmt0(m.stocks)} F&amp;O stocks${m.with_oi != null ? ` (${fmt0(m.with_oi)} with futures OI)` : ""} · ran ${esc(String(m.ran_at).slice(0, 16).replace("T", " "))} IST.</div>
-      ${tiles}${verdict}<div class="grid2">${sides}${bands}</div><div class="grid2" style="margin-top:12px">${cps}${parts}</div>${vwapT ? `<div style="margin-top:12px">${vwapT}</div>` : ""}
+  return `<div>${head}${prog}
+      ${verdict}${tiles}<div class="small muted" style="margin-bottom:12px">Tested ${esc(niceDate(m.from))} to ${esc(niceDate(m.to))} (${fmt0(m.days)} trading days) on ${fmt0(m.stocks)} F&amp;O stocks${m.with_oi != null ? ` (${fmt0(m.with_oi)} with futures OI)` : ""} · run on ${esc(niceDate(m.ran_at))}, ${timeIST(m.ran_at)}.</div>
+      <div class="grid2">${sides}${bands}</div><div class="grid2" style="margin-top:12px">${cps}${parts}</div>${vwapT ? `<div style="margin-top:12px">${vwapT}</div>` : ""}
       <div style="margin-top:12px">${bigT}</div>${flT}${how}</div>`;
 }
 
@@ -737,7 +734,7 @@ function renderTrack() {
   const rows = t.map((r) => `<tr><td><b>${esc(r.setup)}</b></td><td class="${r.side === "LONG" ? "up" : "down"}">${esc(r.side)}</td><td>${gradeBadge(r.grade)}</td>
       <td class="n">${fmt0(r.signals)}</td><td class="n">${fmt0(r.triggered)}</td><td><div class="row"><div class="bar" style="width:110px"><i style="width:${r["win_rate_%"]}%;background:${r["win_rate_%"] >= 40 ? "var(--green)" : "var(--amber)"}"></i></div>${fmt0(r["win_rate_%"])}%</div></td>
       <td class="n ${r.avg_R >= 0 ? "up" : "down"}">${r.avg_R >= 0 ? "+" : ""}${fmt(r.avg_R)}R</td><td class="n ${r.total_R >= 0 ? "up" : "down"}">${fmt(r.total_R, 1)}R</td></tr>`).join("");
-  const plan = !t.length ? `<div class="panel empty"><div class="big">🧪</div>No track record for the next-day plan yet. It's measured when the plan is built.</div>` :
+  const plan = !t.length ? `<div class="panel empty">No results yet. They are worked out when the plan is built.</div>` :
     `<div class="stats" style="margin-bottom:14px">
       <div class="stat"><div class="k">Setups that triggered</div><div class="v">${th ? th.n : 0}</div></div>
       <div class="stat"><div class="k">Win rate</div><div class="v">${th ? fmt0(th.win) + "%" : "–"}</div></div>
@@ -747,8 +744,8 @@ function renderTrack() {
       stop assumed hit first if both are touched; otherwise exit at the close; ~0.1% costs). <b>R</b> = multiples of the planned risk. With a 2R target, a win rate above ~34% is profitable.
       This is the share/index move, not option P&L. Past results don't guarantee future ones.</div>
     <div class="table-wrap"><table><thead><tr><th>Setup</th><th>Side</th><th>Grade</th><th>Signals</th><th>Triggered</th><th>Win rate</th><th>Avg</th><th>Total</th></tr></thead><tbody>${rows}</tbody></table></div>`;
-  const keep = el.querySelector(".table-wrap[style*='560px']"), scroll = keep ? keep.scrollTop : 0;
-  el.innerHTML = earlyTestHTML() + alertTestHTML() + `<h3 style="margin:22px 0 10px">🗓 Next-day plan setups, tested on past data</h3>` + plan;
+  const keep = el.querySelector(".table-wrap[style*='560px']"), scroll = keep ? keep.scrollTop : 0, which = S.sub.track;
+  el.innerHTML = which === "early" ? earlyTestHTML() : which === "plan" ? `<div class="page-head"><div><h2>Next-day plan, tested on past days</h2><div class="muted">How ideas like tomorrow's did when a price crossed its entry.</div></div></div>${plan}` : alertTestHTML();
   const kept = el.querySelector(".table-wrap[style*='560px']"); if (kept) kept.scrollTop = scroll;
   drawAlertEquity();
   const b = $("#at-run");
@@ -760,7 +757,7 @@ function renderTrack() {
     } catch (e) { toast("Could not start the test: " + esc(e.message), "err"); }
     loadAlertTest();
   };
-  const more = $("#at-more"); if (more) more.onclick = () => { S.atShown = (S.atShown || 100) + 200; renderTrack(); };
+  const am = $("#at-more"); if (am) am.onclick = () => { S.atShown = (S.atShown || 100) + 200; renderTrack(); };
   const startEarly = async (btn, reuse) => {
     btn.disabled = true;
     try {
@@ -805,31 +802,31 @@ function renderPrices() {
   rows = rows.slice(0, cap);
   const big = (p) => Math.abs(p.change_pct) >= (p.is_index ? 1 : 3);
   const maxAbs = Math.max(1, ...rows.map((p) => Math.abs(p.change_pct)));
-  const last = $("#px-last"); if (last) last.textContent = mode === "early" ? "Early mover score · why" : "Day low – high";
+  const last = $("#px-last"); if (last) last.textContent = mode === "early" ? "Score and why" : "Day low to high";
   const lastCell = (p) => {
     const e = p.early;
     if (mode !== "early") return `<td class="n muted small">${isNum(p.low) && isNum(p.high) ? `${fmt(p.low)} – ${fmt(p.high)}` : "–"}</td>`;
     const up = e.dir === "UP";
-    return `<td style="text-align:left;min-width:230px;white-space:normal"><div class="row" style="gap:8px;flex-wrap:nowrap"><b class="${e.flag ? (up ? "up" : "down") : ""}">${e.flag ? "🚀 " : ""}${e.score}</b>
+    return `<td style="text-align:left;min-width:230px;white-space:normal"><div class="row" style="gap:8px;flex-wrap:nowrap"><b class="${e.flag ? (up ? "up" : "down") : ""}">${e.score}</b>${e.flag ? ` <span class="chip tinychip ${up ? "g" : "r"}">flagged</span>` : ""}
         <div class="bar" style="width:70px"><i style="width:${e.score}%;background:${up ? "var(--green)" : "var(--red)"}"></i></div>
         <span class="muted small">${up ? "▲ up" : "▼ down"}${e.flagged_at ? ` · flagged ${timeIST(e.flagged_at)}` : ""}</span>${vwapChip(e, true)}</div>
       <div class="small muted" style="margin-top:2px">${esc((e.why || []).slice(0, 4).join(" · "))}</div></td>`;
   };
   const badge = (p) => {
     const e = p.early;
-    if (mode === "early" || !e || !isNum(e.score) || e.score < showAt) return "";
+    if (mode === "early" || !e || !e.flag) return "";
     const up = e.dir === "UP";
-    return ` <span class="chip ${e.flag ? (up ? "g" : "r") : ""}" style="padding:1px 6px;font-size:10px" title="Early mover score ${e.score}/100 (${up ? "up" : "down"}${e.vwap_side === "lost" ? ", lost VWAP" : ""}): ${esc((e.why || []).join("; "))}">${e.flag ? "🚀 " : ""}${e.score}${e.vwap_side === "lost" ? " ↩" : ""}</span>`;
+    return ` <span class="chip tinychip ${up ? "g" : "r"}" title="Early mover score ${e.score} of 100: ${esc((e.why || []).join("; "))}">early mover${e.vwap_side === "lost" ? " ↩" : ""}</span>`;
   };
   const empty = q ? `No watched symbol matches “${esc(q)}”. Live prices cover the indices and NSE F&amp;O stocks.`
     : mode === "early" ? (E.updated ? `No stock scores ${showAt} or more right now. Scores are worked out every 5 minutes for F&amp;O stocks at least 0.6% away from yesterday's close (${esc(E.status || "")}).`
       : !L.market_open ? "Early mover scores appear during market hours, from 9:20 AM."
-      : L.early == null ? "The collector isn't sending early mover scores. If you updated the app while it was running, restart it: press Ctrl+C in the Terminal, then run ./start.sh."
+      : L.early == null ? "Live data isn't sending early mover scores. If you updated the app while it was running, restart it: press Ctrl+C in the Terminal, then run ./start.sh."
       : E.status && E.status !== "starting" ? `Working on it: ${esc(E.status)}. Scores show up here as they come in, and are refreshed every 5 minutes.`
       : "Early mover scores appear from 9:20 AM, once the first 5-minute candles close, and are refreshed every 5 minutes.")
-    : "Prices appear here once the market opens and the collector is running.";
+    : "Prices appear here once the market opens and live data is on.";
   body.innerHTML = rows.length ? rows.map((p) => `<tr data-sym="${esc(p.symbol)}" class="${p.age_s > 60 ? "muted" : ""}">
-      <td><b>${esc(p.symbol)}</b>${p.is_index ? ` <span class="chip" style="padding:1px 6px;font-size:10px">Index</span>` : ""}${big(p) ? ` <span title="Big move today">⚡</span>` : ""}${badge(p)}</td>
+      <td><b>${esc(p.symbol)}</b>${p.is_index ? ` <span class="chip tinychip">Index</span>` : ""}${big(p) ? ` <span class="chip a tinychip" title="Big move today">big move</span>` : ""}${badge(p)}</td>
       <td class="n num">${fmt(p.ltp)}</td>
       <td class="n"><div class="row" style="justify-content:flex-end;gap:8px"><div class="bar" style="width:60px"><i style="width:${Math.min(100, (Math.abs(p.change_pct) / maxAbs) * 100)}%;background:${p.change_pct >= 0 ? "var(--green)" : "var(--red)"}"></i></div><b class="${p.change_pct >= 0 ? "up" : "down"}">${pct(p.change_pct, 2)}</b></div></td>
       ${lastCell(p)}</tr>`).join("")
@@ -839,76 +836,51 @@ function renderPrices() {
     const basis = L.prices_basis === "prev_close" ? "Change from yesterday's close" : "Change since the first price recorded today";
     const upd = L.prices_updated ? ` · updated ${timeIST(L.prices_updated)} IST` : "";
     note.textContent = mode === "early"
-      ? `Early mover score 0–100: how much a stock is in play today, not which way it goes next · worked out every 5 minutes${E.updated ? ` (last ${timeIST(E.updated)} IST)` : ""} · 🚀 = score ${E.flag_score ?? 70}+ while ${fmt((E.flag_move || [1, 6])[0], 0)}–${fmt((E.flag_move || [1, 6])[1], 0)}% from yesterday's close · ${fmt0(rows.length)} stock${rows.length === 1 ? "" : "s"} scoring ${showAt}+`
-      : `${basis}${upd} · showing ${fmt0(rows.length)} of ${fmt0(total)}${L.market_open ? " · refreshes every 2 s" : ""}`;
+      ? `Early mover score 0–100: how much a stock is in play today, not which way it goes next · worked out every 5 minutes${E.updated ? ` (last ${timeIST(E.updated)} IST)` : ""} · flagged = score ${E.flag_score ?? 70}+ while ${fmt((E.flag_move || [1, 6])[0], 0)}–${fmt((E.flag_move || [1, 6])[1], 0)}% from yesterday's close · ${fmt0(rows.length)} stock${rows.length === 1 ? "" : "s"} scoring ${showAt}+`
+      : `${basis}${upd} · showing ${fmt0(rows.length)} of ${fmt0(total)}`;
   }
 }
 
 function earlyHowHTML(E) {
   const M = S.earlyTest && S.earlyTest.meta, T = M && M.summary, f = T && T.flagged, mv = T && T.moving;
   const vs = ((T && T.vwap_side) || []).find((x) => x.when === "10:00 to 11:00");
-  const past = f && f.n ? `<div style="margin-top:6px">On past days (${esc(M.from)} to ${esc(M.to)}): <b>${fmt0(f.ended_big)}%</b> of the stocks flagged 🚀 at 9:45 ended the day 5%+ that way,
+  const past = f && f.n ? `<div style="margin-top:6px">On past days (${esc(M.from)} to ${esc(M.to)}): <b>${fmt0(f.ended_big)}%</b> of the stocks flagged at 9:45 ended the day 5%+ that way,
       against ${fmt0(mv.ended_big)}% of any stock moving 1–6%. So it does find stocks in play. But they kept going in the same direction until 3:10 PM only <b>${fmt0(f.kept_going)}%</b> of the time
       (${pct(f.avg_ret, 2)} on average, before costs): <b>it does not tell you which way a stock goes next.</b>${vs && vs.lost.n && vs.holding.n ? ` After 10:00, movers that had lost VWAP kept going ${fmt0(vs.lost.kept_going)}% of the time, against ${fmt0(vs.holding.kept_going)}% for those holding it.` : ""}
-      <a href="#" data-goto="track">Details in Track record</a>.</div>`
-    : `<div style="margin-top:6px">See how often it was right on past days in <a href="#" data-goto="track">Track record</a>.</div>`;
-  return `<div class="small muted" style="margin-top:10px">What it is for: a short list of the stocks that are <b>in play</b> today, early. It is not a buy or sell signal.
+      <a href="#" data-goto="track/early">See the full test</a>.</div>`
+    : `<div style="margin-top:6px">See how often it was right on past days in <a href="#" data-goto="track/early">Past results</a>.</div>`;
+  return `<div class="small muted">What it is for: a short list of the stocks that are <b>in play</b> today, early. It is not a buy or sell signal.
     The score adds up the signs big intraday moves usually come with: volume running ahead of its usual pace for the time of day (25 points), beating or trailing NIFTY (15), holding above or below VWAP (15),
     breaking the opening range, yesterday's high/low or a 20-day high/low (15), a gap that is holding (10), futures open interest rising with the price (10),
     sector peers moving the same way (5), and a tight squeeze before today (5). <b>↩ Lost VWAP</b> (from 9:40) = the stock is back on the wrong side of the day's average traded price for its move: don't chase it.${past}</div>`;
 }
 
-function alertHTML(a) {
-  const isNew = Date.now() - new Date(a.time).getTime() < 15 * 60000;
-  const ce = String(a.action).includes("CE");
-  const kind = a.kind === "MOVE" ? `<span class="chip a" title="Fired on the live price, without waiting for a candle to close">⚡ Fast move</span>`
-    : a.kind ? `<span class="chip" title="Fired when a 5-minute candle closed beyond the level">Breakout · ${esc(LEVEL_NAME[a.kind] || a.kind)}</span>` : "";
-  return `<div class="alert ${isNew ? "new" : ""}" data-sym="${esc(a.underlying)}">
-    <div class="row"><span class="chip ${ce ? "g" : "r"}">${esc(a.action)}</span>${kind}<span class="muted small">${timeIST(a.time)} IST · ${ago(a.time)}</span>${isNew ? `<span class="chip g">NEW</span>` : ""}</div>
-    <div class="row" style="margin:8px 0 4px;flex-wrap:nowrap"><div class="big grow">${esc(a.trading_symbol)}</div>
-      <button class="btn small" data-copy="${esc(a.trading_symbol)}" title="Copy the option symbol to search it in Groww">⧉ Copy</button></div>
-    <div class="levels"><div class="lv e"><div class="k">Buy near</div><div class="v num">₹${fmt(a.entry)}</div></div>
-      <div class="lv s"><div class="k">Stop-loss</div><div class="v num">₹${fmt(a.stop_loss)}</div></div>
-      <div class="lv t"><div class="k">Target</div><div class="v num">₹${fmt(a.target)}</div></div></div>
-    <div class="chips"><span class="chip">${fmt0(a.lots)} lot × ${fmt0(a.lot_size)}</span><span class="chip">Cost ≈ ${rupee(a.entry * a.lots * a.lot_size)}</span>
-      <span class="chip r">Max loss ≈ ${rupee(a.risk_rupees)}</span><span class="chip a">Exit by ${esc(a.exit_by)}</span></div>
-    <div class="small" style="color:#c9d1e6">${esc(a.reason)}</div></div>`;
-}
-
 function renderLive() {
   const el = $("#view-live"), L = S.live, st = S.status || {}, c = st.collector || {};
   if (!L) return;
-  const sigs = L.signals || [];
-  const past = L.is_today === false;
-  const dayName = L.session ? new Date(L.session + "T12:00:00+05:30").toLocaleDateString("en-IN", { weekday: "short", day: "numeric", month: "short", timeZone: "Asia/Kolkata" }) : "";
-  const source = !c.running ? `<span class="down">Collector stopped</span> <button class="btn small" id="btn-start">Start</button>` :
-    !L.market_open ? `Market closed. Opens 9:15 AM IST on trading days.${past ? ` Showing the last session (${esc(dayName)}).` : ""}` :
-    c.updated ? `${c.symbols_live ?? 0} of ${c.symbols ?? "?"} symbols have fresh prices · source: ${c.feed_ok ? "streaming feed" : "polling every 5 s"}${c.chain_ok === false ? " · <span class='down'>option chain blocked by your plan</span>" : ""}` : "Starting…";
+  const sigs = L.signals || [], past = L.is_today === false, day = esc(niceDate(L.session));
+  const problem = !c.running ? `<div class="notice bad">Live data is off, so prices and alerts are not updating. <button class="btn small" data-live-on>Turn on live data</button></div>`
+    : c.chain_ok === false ? `<div class="notice bad">Groww is blocking option prices on your plan, so alerts can't show an option to buy. <a href="#health" data-goto="health">Open the health check</a></div>`
+    : L.market_open && !c.updated ? `<div class="notice">Live data is starting. Prices appear in a minute or two.</div>`
+    : past ? `<div class="notice">The market is closed. This is the last session, ${day}.</div>` : "";
   const focusQ = document.activeElement && document.activeElement.id === "scan-q";
   const focusPx = document.activeElement && document.activeElement.id === "px-q";
   const pxSeg = (k, label) => `<button data-px="${k}" class="${(S.pxMode || "moves") === k ? "on" : ""}">${label}</button>`;
-  const canNotify = CAN_NOTIFY;
-  const deskOn = canNotify && Notification.permission === "granted" && pref("alertDesktop");
-  el.innerHTML = `<div class="live-grid">
-    <div><div class="panel-title"><h3>🔔 ${past ? "Last session's alerts" : "Alerts today"}</h3><div class="row"><span class="muted small">${sigs.length} alert${sigs.length === 1 ? "" : "s"}${past ? ` · ${esc(dayName)}` : ""}</span>
-      <button class="btn small" id="btn-sound" title="Play a sound when a new alert arrives">${pref("alertSound") ? "🔊 Sound on" : "🔇 Sound off"}</button>
-      ${canNotify ? `<button class="btn small" id="btn-desk" title="Show a desktop notification when a new alert arrives, even if this tab is in the background">${deskOn ? "🖥 Desktop alerts on" : "🖥 Desktop alerts off"}</button>` : ""}</div></div>
-      ${sigs.length ? sigs.map(alertHTML).join("") : `<div class="panel empty"><div class="big">🔕</div>${L.market_open ? "No alert yet today. Alerts appear here automatically between 9:30 AM and 2:45 PM, with the exact option, premium, stop-loss and target. Watch the live prices meanwhile." :
-        past ? `No breakout alerts in the last session (${esc(dayName)}). Alerts appear here on trading days between 9:30 AM and 2:45 PM.` :
-        "The market is closed. Alerts appear here on trading days between 9:30 AM and 2:45 PM."}<div style="margin-top:12px"><button class="btn" data-goto="plan">See tomorrow's plan →</button></div></div>`}
-      <div class="panel small muted" style="margin-top:10px">How alerts work: <b>⚡ Fast move</b> fires the moment an F&O stock is 3%, 5% or 7% away from yesterday's close (an index 1% or 2%), straight from the live price.
-        <b>Breakout</b> fires when a 5-minute candle closes beyond the opening range (9:15–9:30), yesterday's high/low, or a tight 1-hour range.
-        Both give the CE (up) or PE (down) to buy, with a premium stop-loss and a 2× target. Place the order yourself in Groww.</div></div>
-    <div><div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>Status</h3></div><div>${source}</div></div>
-      <div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>⚡ ${past ? "Prices · last session" : "Live prices"}</h3>
-          <div class="row"><div class="seg" id="px-mode">${pxSeg("early", "🚀 Early movers")}${pxSeg("moves", "Biggest moves")}${pxSeg("up", "Gainers")}${pxSeg("down", "Losers")}${pxSeg("all", "All")}</div>
-          <input type="search" id="px-q" placeholder="Find a symbol…" style="min-width:130px" value="${esc(S.pxQ || "")}"></div></div>
-        <div class="muted small" id="px-note" style="margin-bottom:8px"></div>
-        <div class="table-wrap" style="max-height:430px"><table class="rows px-table"><thead><tr><th>Symbol</th><th class="n">Price</th><th class="n">Change</th><th class="n" id="px-last">Day low – high</th></tr></thead><tbody id="px-body"></tbody></table></div>
-        ${(S.pxMode || "moves") === "early" ? earlyHowHTML(L.early) : ""}</div>
-      <div class="panel"><div class="panel-title"><h3>Option-chain scanner</h3><input type="search" id="scan-q" placeholder="Filter…" style="min-width:140px" value="${esc(S.scanQ)}"></div>
-        ${(L.scanner || []).length ? `<div class="table-wrap" style="max-height:520px"><table><thead><tr><th>Symbol</th><th>Spot</th><th>PCR</th><th>Max pain</th><th>Put OI wall</th><th>Call OI wall</th><th>Updated</th></tr></thead>
-          <tbody id="scan-body">${scannerRows(L.scanner, S.scanQ)}</tbody></table></div>` : `<div class="empty">Option data appears here during market hours.</div>`}</div></div></div>`;
+  el.innerHTML = `${problem}<div class="live-grid">
+    <div><div class="block-head"><h3>${past ? `Alerts on ${day}` : "Today's alerts"} <span class="count">${fmt0(sigs.length)}</span></h3></div>
+      ${sigs.length ? alertList(sigs) : `<div class="panel empty small">${L.market_open ? "No alert yet today. They come between 9:30 AM and 2:45 PM, with the option to buy, the stop-loss and the target."
+        : "No alerts in this session."}</div>`}
+      ${more("alerts-how", "How alerts work", `<div class="small muted"><p><b>Fast move</b> fires the moment an F&amp;O stock is 3%, 5% or 7% away from yesterday's close (an index 1% or 2%).</p>
+        <p><b>Breakout</b> fires when a 5-minute candle closes beyond the opening range (9:15 to 9:30), yesterday's high or low, or a tight 1-hour range.</p>
+        <p>Up means buy a call (CE), down means buy a put (PE). The target is twice the risk. You place the order yourself in Groww.</p></div>`)}</div>
+    <div><div class="block-head"><h3>${past ? `Prices on ${day}` : "Live prices"}</h3></div>
+      <div class="row px-tools"><div class="seg" id="px-mode">${pxSeg("moves", "Biggest moves")}${pxSeg("up", "Up")}${pxSeg("down", "Down")}${pxSeg("early", "Early movers")}${pxSeg("all", "All")}</div>
+        <input type="search" id="px-q" placeholder="Find a symbol" value="${esc(S.pxQ || "")}"></div>
+      <div class="table-wrap" style="max-height:560px"><table class="rows px-table"><thead><tr><th>Symbol</th><th class="n">Price</th><th class="n">Change</th><th class="n" id="px-last">Day low to high</th></tr></thead><tbody id="px-body"></tbody></table></div>
+      <div class="muted small" id="px-note" style="margin-top:8px"></div>
+      ${(S.pxMode || "moves") === "early" ? more("early-how", "What the early mover score means", earlyHowHTML(L.early)) : ""}
+      ${more("scanner", "Option-chain numbers", (L.scanner || []).length ? `<input type="search" id="scan-q" placeholder="Find a symbol" style="margin-bottom:8px" value="${esc(S.scanQ)}"><div class="table-wrap" style="max-height:520px"><table><thead><tr><th>Symbol</th><th>Price</th><th>Put-call ratio</th><th>Max pain</th><th>Put wall (support)</th><th>Call wall (resistance)</th><th>Updated</th></tr></thead>
+          <tbody id="scan-body">${scannerRows(L.scanner, S.scanQ)}</tbody></table></div>` : `<div class="muted small">Option data appears here during market hours.</div>`, "put-call ratio, support and resistance")}</div></div>`;
   renderPrices();
   const pq = $("#px-q");
   if (pq) {
@@ -927,9 +899,6 @@ function renderLive() {
     sq.oninput = (e) => { S.scanQ = e.target.value; const b = $("#scan-body"); if (b) b.innerHTML = scannerRows(L.scanner, S.scanQ); };
     if (focusQ) { sq.focus(); sq.setSelectionRange(sq.value.length, sq.value.length); }
   }
-  const bs = $("#btn-start"); if (bs) bs.onclick = () => collectorAction("start");
-  const snd = $("#btn-sound"); if (snd) snd.onclick = () => { toggleSound(); renderLive(); };
-  const dk = $("#btn-desk"); if (dk) dk.onclick = async () => { await toggleDesktop(); renderLive(); };
 }
 
 function scannerRows(rows, q) {
@@ -959,10 +928,10 @@ async function openSymbol(sym) {
   const chg = last && prev ? (last.close / prev.close - 1) * 100 : null;
   const lp = S.live && S.live.is_today && S.live.prices_basis === "prev_close" ? (S.live.prices || []).find((p) => p.symbol === sym && isNum(p.change_pct)) : null;
   $("#drawer-title").innerHTML = `<div class="row"><span class="sym">${esc(sym)}</span>${gradeBadge(main.grade || a.grade)}
-    ${lp ? `<span class="num" style="font-size:16px">${fmt(lp.ltp)}</span><span class="${lp.change_pct >= 0 ? "up" : "down"}">${pct(lp.change_pct, 2)}</span><span class="chip g" style="padding:1px 6px;font-size:10px">LIVE</span>`
+    ${lp ? `<span class="num" style="font-size:16px">${fmt(lp.ltp)}</span><span class="${lp.change_pct >= 0 ? "up" : "down"}">${pct(lp.change_pct, 2)}</span><span class="chip g tinychip">Live</span>`
       : last ? `<span class="num" style="font-size:16px">${fmt(last.close)}</span><span class="${chg >= 0 ? "up" : "down"}">${pct(chg, 2)}</span>` : ""}
     ${s && s.type ? `<span class="chip ${s.type === "ETF" ? "p" : ""}">${esc(s.sme ? "SME stock" : s.type)}</span>` : ""}${f ? `<span class="chip b">F&O</span>` : ""}
-    ${s && s.low_liquidity ? `<span class="chip a">💧 Thinly traded</span>` : ""}${s && s.penny ? `<span class="chip a">Penny</span>` : ""}${s && s.t2t ? `<span class="chip a">T2T · delivery only</span>` : ""}</div>`;
+    ${s && s.low_liquidity ? `<span class="chip a">Thinly traded</span>` : ""}${s && s.penny ? `<span class="chip a">Penny</span>` : ""}${s && s.t2t ? `<span class="chip a">T2T · delivery only</span>` : ""}</div>`;
   const reasonsText = (f && f.reasons) || (s && s.reasons) || (cm && cm.reasons) || a.reasons;
   const R = splitReasons(reasonsText, bull);
   const html = [];
@@ -972,7 +941,7 @@ async function openSymbol(sym) {
   if (em && isNum(em.score)) {
     const PART = { volume: "Volume pace", vs_nifty: "vs NIFTY", vwap: "VWAP", breakout: "Breakout", gap: "Gap", oi: "Futures OI", sector: "Sector peers", squeeze: "Squeeze before" };
     const up = em.dir === "UP";
-    html.push(`<section class="panel" style="${em.flag ? `border-color:${up ? "var(--green)" : "var(--red)"}` : ""}"><h4>🚀 Early mover score: <span class="${up ? "up" : "down"}">${fmt0(em.score)}/100 ${up ? "▲ up" : "▼ down"}</span>
+    html.push(`<section class="panel" style="${em.flag ? `border-color:${up ? "var(--green)" : "var(--red)"}` : ""}"><h4>Early mover score: <span class="${up ? "up" : "down"}">${fmt0(em.score)}/100 ${up ? "▲ up" : "▼ down"}</span>
         ${em.flag ? `<span class="chip ${up ? "g" : "r"}">Early mover${em.flagged_at ? " since " + timeIST(em.flagged_at) : ""}</span>` : ""} ${vwapChip(em)}</h4>
       <div class="small muted" style="margin-bottom:6px">Worked out at ${timeIST(em.at)} IST from today's 5-minute candles. Higher = more of the signs big moves usually come with, so the stock is in play.
         It does not say which way it goes next: on past days flagged stocks kept going only about half the time. Not a buy or sell signal.</div>
@@ -982,15 +951,15 @@ async function openSymbol(sym) {
   if (f) html.push(fnoPlanBox(f));
   if (s) html.push(sharePlanBox(s));
   if (cm) html.push(comPlanBox(cm));
-  if (d.signals && d.signals.length) html.push(`<section><h4>🔔 Alerts for ${esc(sym)}</h4>${d.signals.slice(0, 3).map(alertHTML).join("")}</section>`);
-  html.push(`<section><div class="row"><h4 class="grow" style="margin:0">📈 Chart</h4><div class="seg" id="tf"><button data-tf="d" class="on">Daily</button>${d.intraday.length ? `<button data-tf="i">${d.intraday_is_today === false ? "Last session (1 min)" : "Today (1 min)"}</button>` : ""}</div></div>
+  if (d.signals && d.signals.length) html.push(`<section><h4>Alerts for ${esc(sym)}</h4>${d.signals.slice(0, 3).map(alertHTML).join("")}</section>`);
+  html.push(`<section class="two"><div class="panel"><h4>Why</h4><ul class="why">${(R.why.length ? R.why : ["Few supporting signals"]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
+    <div class="panel"><h4>What could go wrong</h4><ul class="why">${(R.risk.length || R.notes.length ? [...R.risk, ...R.notes] : ["No major warning signs"]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div></section>`);
+  html.push(`<section><div class="row"><h4 class="grow" style="margin:0">Chart</h4><div class="seg" id="tf"><button data-tf="d" class="on">Daily</button>${d.intraday.length ? `<button data-tf="i">${d.intraday_is_today === false ? "Last session (1 min)" : "Today (1 min)"}</button>` : ""}</div></div>
     <div class="legend"><span><i style="background:#f5a524"></i>EMA 20</span><span><i style="background:#a78bfa"></i>EMA 50</span><span><i style="background:#93b7ff"></i>Entry</span><span><i style="background:#f05252"></i>Stop-loss</span><span><i style="background:#22c55e"></i>Target</span><span><i style="background:#64748b"></i>Support / resistance</span></div>
     <div class="chart" id="chart-main"></div></section>`);
-  html.push(`<section class="two"><div class="panel"><h4>✅ Why it's recommended</h4><ul class="why">${(R.why.length ? R.why : ["Few supporting signals"]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div>
-    <div class="panel"><h4>⚠️ What could go wrong</h4><ul class="why">${(R.risk.length || R.notes.length ? [...R.risk, ...R.notes] : ["No major warning signs"]).map((x) => `<li>${esc(x)}</li>`).join("")}</ul></div></section>`);
-  if (d.strategies && d.strategies.length) html.push(strategySection(sym, d.strategies, d.strategies_meta || {}));
-  if (f || d.chain.length || d.chain_summary) html.push(oiSection(f, d));
-  if (d.daily.length) html.push(indicatorSection(a));
+  if (d.strategies && d.strategies.length) html.push(more("d-strat", "Classic strategies on this symbol", strategySection(sym, d.strategies, d.strategies_meta || {}), `${d.strategies.filter((r) => r.position === 1).length} of ${d.strategies.length} hold it now`));
+  if (f || d.chain.length || d.chain_summary) html.push(more("d-oi", "Options and open interest", oiSection(f, d)));
+  if (d.daily.length) html.push(more("d-ind", "All indicators", indicatorSection(a)));
   $("#drawer-body").innerHTML = html.join("");
   const lv = levelsFor(f, s, cm, a, bull);
   drawDaily($("#chart-main"), d.daily, lv);
@@ -1007,45 +976,41 @@ async function loadStrategies() {
 }
 const fr = (v, d = 1) => (isNum(v) ? pct(Number(v) * 100, d) : "–");          // fraction -> "+12.3%"
 const frCell = (v, d = 1) => `<td class="n ${isNum(v) ? (v >= 0 ? "up" : "down") : ""}">${fr(v, d)}</td>`;
-const sigChip = (v) => (v === 1 ? `<span class="chip g">▲ Buy</span>` : v === -1 ? `<span class="chip r">▼ Sell / exit</span>` : "");
+const sigChip = (v) => (v === 1 ? `<span class="chip g">▲ Buy</span>` : v === -1 ? `<span class="chip r">▼ Sell</span>` : "");
 const shortDate = (iso) => (iso ? new Date(iso + "T00:00:00").toLocaleDateString("en-IN", { day: "numeric", month: "short" }) : "");
 function costText(m) { const c = (Number(m.commission_bps) || 0) + (Number(m.slippage_bps) || 0); return `${fmt(c / 100, 2)}% a side`; }
 
 function renderStrategies() {
   const el = $("#view-strategies"), D = S.strat;
   if (!el || !D) return;
-  if (D.error) { el.innerHTML = `<div class="panel empty"><div class="big">📐</div>${esc(D.error)}</div>`; return; }
+  if (D.error) { el.innerHTML = `<div class="panel empty">${esc(D.error)}</div>`; return; }
   const m = D.meta || {}, f = S.sf;
-  if (!D.enabled) { el.innerHTML = `<div class="panel empty"><div class="big">📐</div>The classic strategies are switched off (<code>strategies: enabled: false</code> in config.yaml).</div>`; return; }
+  if (!D.enabled) { el.innerHTML = `<div class="panel empty">The classic strategies are switched off (<code>strategies: enabled: false</code> in config.yaml).</div>`; return; }
   if (!m.symbols) {
-    el.innerHTML = `<div class="panel empty"><div class="big">📐</div><p>No strategy results yet. They are worked out at the end of each plan build
-      (by itself after 3:35 PM, or <a href="#" data-goto="plan">🗓 Tomorrow's plan</a> → <b>Build / refresh now</b>).</p></div>`;
+    el.innerHTML = `<div class="panel empty"><p>No strategy results yet. They are worked out at the end of each plan build
+      (by itself after 3:35 PM, or <a href="#plan" data-goto="plan">Plan</a>, then <b>Rebuild</b>).</p></div>`;
     return;
   }
   const fresh = D.fresh || [], summ = D.summary || [];
   const buys = fresh.filter((r) => r.signal === 1).length, sells = fresh.length - buys;
-  const head = `<div class="panel" style="margin-bottom:14px">
-      <div class="panel-title"><h3>📐 The 23 classic strategies on your ${m.universe === "all" ? "stocks and indices" : "F&O stocks and indices"}</h3>
-        <span class="muted small">${D.built_at ? "Worked out " + esc(String(D.built_at).slice(0, 16).replace("T", " ")) + " IST with the plan for " + esc(D.plan_date) : ""}</span></div>
-      <div class="stats">
-        <div class="stat"><div class="k">Symbols tested</div><div class="v">${fmt0(m.symbols)}</div></div>
-        <div class="stat" title="Signals at the last daily close"><div class="k">New buy signals</div><div class="v up">${fmt0(buys)}</div></div>
-        <div class="stat"><div class="k">New sell / exit signals</div><div class="v down">${fmt0(sells)}</div></div>
-        <div class="stat" title="The test starts after ${fmt0(m.warmup_bars)} days of indicator warm-up"><div class="k">Tested on</div><div class="v" style="font-size:15px">${esc(shortDate(m.from_date))} → ${esc(shortDate(m.to_date))}</div></div>
-        <div class="stat" title="Brokerage, STT, fees and slippage, charged when buying and again when selling"><div class="k">Costs</div><div class="v" style="font-size:15px">${costText(m)}</div></div>
-      </div>
-      <div class="small" style="margin-top:10px">Classic indicator rules (RSI, MACD, Bollinger Bands, SuperTrend …) run on each symbol's daily candles at the last close.
-        A <b>buy</b> means the rule turned bullish today; <b>sell / exit</b> means it turned bearish, so get out or stay out: these rules only ever hold the stock or stay in cash, they never go short.
-        Each signal shows how that same rule did on that same symbol since ${esc(shortDate(m.from_date))}, buying at the <b>next day's open</b>, after costs, next to simply holding it.</div>
-      <div class="muted small" style="margin-top:6px">About ${fmt0(m.median_bars)} trading days per symbol is a short test, so treat these as a second opinion next to the plan, not proof. Guidance only: you place every trade yourself.</div>
-    </div>`;
+  const head = `<div class="page-head"><div><h2>The 23 classic strategies on your ${m.universe === "all" ? "stocks and indices" : "F&O stocks and indices"}</h2>
+        <div class="muted">A second opinion next to the plan. ${D.built_at ? `Worked out ${esc(niceDate(D.built_at))}, ${timeIST(D.built_at)}, with the plan for ${esc(niceDate(D.plan_date))}.` : ""}</div></div></div>
+      <div class="stats four">
+        <div class="stat"><div class="k">New buy signals</div><div class="v up">${fmt0(buys)}</div><div class="sub">At the last close</div></div>
+        <div class="stat"><div class="k">New sell signals</div><div class="v down">${fmt0(sells)}</div><div class="sub">Get out, or stay out</div></div>
+        <div class="stat"><div class="k">Symbols tested</div><div class="v">${fmt0(m.symbols)}</div><div class="sub">${esc(shortDate(m.from_date))} to ${esc(shortDate(m.to_date))}</div></div>
+        <div class="stat"><div class="k">Costs counted</div><div class="v">${costText(m).replace(" a side", "")}</div><div class="sub">When buying and again when selling</div></div></div>
+      ${more("strat-how", "How to read these signals", `<div class="small"><p>Classic indicator rules (RSI, MACD, Bollinger Bands, SuperTrend and others) run on each symbol's daily candles at the last close.
+        A <b>buy</b> means the rule turned bullish. <b>Sell</b> means it turned bearish, so get out or stay out: these rules hold the stock or stay in cash, they never go short.</p>
+        <p>Each signal shows how that rule did on that symbol since ${esc(shortDate(m.from_date))}, buying at the next day's open, after costs, next to simply holding it.
+        About ${fmt0(m.median_bars)} trading days per symbol is a short test, so it is not proof. The test starts after ${fmt0(m.warmup_bars)} days of indicator warm-up. You place every trade yourself.</p></div>`)}`;
   const strats = summ.map((r) => `<option value="${esc(r.strategy)}" ${f.strat === r.strategy ? "selected" : ""}>${esc(r.number + ". " + r.title)}</option>`).join("");
   const filters = `<div class="filters" style="position:static">
-      <div class="seg" id="sf-side">${[["all", "All", fresh.length], ["buy", "▲ Buys", buys], ["sell", "▼ Sells / exits", sells]].map(([k, l, n]) => `<button data-s="${k}" class="${f.side === k ? "on" : ""}">${l}<span class="count">${fmt0(n)}</span></button>`).join("")}</div>
+      <div class="seg" id="sf-side">${[["all", "All", fresh.length], ["buy", "▲ Buys", buys], ["sell", "▼ Sells", sells]].map(([k, l, n]) => `<button data-s="${k}" class="${f.side === k ? "on" : ""}">${l}<span class="count">${fmt0(n)}</span></button>`).join("")}</div>
       <select id="sf-strat"><option value="">Every strategy</option>${strats}</select>
       <input type="search" id="sf-q" placeholder="Symbol…" value="${esc(f.q)}" autocomplete="off">
     </div>`;
-  el.innerHTML = head + `<h3 style="margin:4px 0 8px">New signals at the last close</h3>` + filters + `<div id="sf-list"></div>` +
+  el.innerHTML = head + `<h3 style="margin:18px 0 8px">New signals at the last close</h3>` + filters + `<div id="sf-list"></div>` +
     `<h3 style="margin:22px 0 8px">Which strategies have worked on these symbols</h3><div id="sf-summary"></div>`;
   $("#sf-side").onclick = (e) => { const b = e.target.closest("button"); if (b) { f.side = b.dataset.s; renderStrategies(); } };
   $("#sf-strat").onchange = (e) => { f.strat = e.target.value; renderStrategyList(); };
@@ -1101,13 +1066,13 @@ function strategySection(sym, rows, m) {
     return r.position === 1 ? `<span class="up">Long</span> ${when}${isNum(r.open_trade_return) ? ` <span class="${r.open_trade_return >= 0 ? "up" : "down"}">(${fr(r.open_trade_return)})</span>` : ""}`
       : `<span class="muted">Out</span> ${when}`;
   };
-  return `<section><h4>📐 Classic strategies: <b>${long} of ${rows.length}</b> long now${today.length ? ` · ${today.filter((r) => r.signal === 1).length} buy, ${today.filter((r) => r.signal === -1).length} sell today` : ""}</h4>
+  return `<section><h4><b>${long} of ${rows.length}</b> long now${today.length ? ` · ${today.filter((r) => r.signal === 1).length} buy, ${today.filter((r) => r.signal === -1).length} sell today` : ""}</h4>
     <div class="small muted" style="margin-bottom:6px">Where each classic indicator rule stands on ${esc(sym)} at the last close, and how it did on ${esc(sym)} since ${esc(shortDate(m.from_date || (rows[0] && rows[0].from_date)))}:
       bought at the next day's open, ${costText(m)} costs, next to holding ${esc(sym)} (${fr(rows[0] && rows[0].bh_return)}). These rules hold the stock or cash, never short. A short test: a second opinion, not proof.</div>
     <div class="table-wrap" style="max-height:420px"><table><thead><tr><th>Strategy</th><th>Now</th><th>Today</th><th>Trades</th><th>Win rate</th><th>Return</th></tr></thead><tbody>
     ${rows.map((r) => `<tr style="cursor:default"><td>${esc(r.title)}</td><td class="small">${now(r)}</td><td>${sigChip(r.signal)}</td><td class="n">${fmt0(r.trades)}</td>
       <td class="n">${isNum(r.win_rate) ? fmt0(r.win_rate * 100) + "%" : "–"}</td>${frCell(r.total_return)}</tr>`).join("")}</tbody></table></div>
-    <div class="muted small" style="margin-top:6px">All signals on every stock: the <a href="#" data-goto="strategies">📐 Strategies</a> tab.</div></section>`;
+    <div class="muted small" style="margin-top:6px"><a href="#strategies" data-goto="strategies">See the signals on every stock</a>.</div></section>`;
 }
 
 function levelsFor(f, s, cm, a, bull) {
@@ -1130,7 +1095,8 @@ function chartBase(el) {
   return C;
 }
 function addLevels(series, levels) {
-  levels.forEach((l) => series.createPriceLine({ price: l.price, color: l.color, lineWidth: 1, lineStyle: l.dashed ? 2 : 0, axisLabelVisible: true, title: l.title }));
+  const narrow = innerWidth < 760;            // on a phone the names cover each other: colours only, the legend explains them
+  levels.forEach((l) => series.createPriceLine({ price: l.price, color: l.color, lineWidth: 1, lineStyle: l.dashed ? 2 : 0, axisLabelVisible: !narrow || !/Support|Resistance/.test(l.title), title: narrow ? "" : l.title }));
 }
 function drawDaily(el, rows, levels) {
   if (!rows.length) { el.innerHTML = `<div class="empty">No daily data yet.</div>`; return; }
@@ -1163,7 +1129,7 @@ function fnoPlanBox(f) {
   const bull = f.score >= 0, side = bull ? "CE (call)" : "PE (put)";
   const e = bull ? f.buy_ce_above : f.buy_pe_below, st = bull ? f.ce_exit_if_below : f.pe_exit_if_above, t = bull ? f.ce_spot_target : f.pe_spot_target;
   const none = f.bias === "No clear edge";
-  return `<section class="plan-box"><h4 style="margin:0 0 6px">🎯 Options plan for the next session ${none ? `<span class="chip">No clear edge: watch only</span>` : ""}</h4>
+  return `<section class="plan-box"><h4 style="margin:0 0 6px">What to do with options ${none ? `<span class="chip">No clear direction: only watch</span>` : ""}</h4>
     ${steps([`Wait until <b>9:30 AM</b> (let the opening noise settle).`,
       `If <b>${esc(f.underlying)}</b> trades <b>${bull ? "above" : "below"} ${fmt(e)}</b>, buy the at-the-money <b>${side}</b>${f.lot_size ? ` (1 lot = ${fmt0(f.lot_size)} units${isNum(f.est_lot_cost) ? `, about ${rupee(f.est_lot_cost)}` : ""})` : ""}.`,
       `<b>Exit</b> if ${esc(f.underlying)} goes ${bull ? "back below" : "back above"} <b>${fmt(st)}</b>: the idea is wrong.`,
@@ -1191,7 +1157,7 @@ function sharePlanBox(s) {
       `Stop-loss at <b>${fmt(s.stop_loss)}</b>: if hit, you lose about <b>${rupee(s.risk_rupees)}</b> (your risk per trade).`,
       `Target <b>${fmt(s.target)}</b>: about <b>${rupee(Math.abs(s.target - s.entry) * s.qty)}</b> profit (2× the risk).`];
   }
-  return `<section class="plan-box" style="margin-top:12px"><h4 style="margin:0 0 6px">🏦 Share plan ${watch ? `<span class="chip">${s.t2t && !bull ? "Watch: can't be shorted (delivery only)" : "Watch: weaker evidence"}</span>` : ""}</h4>
+  return `<section class="plan-box" style="margin-top:12px"><h4 style="margin:0 0 6px">What to do with shares ${watch ? `<span class="chip">${s.t2t && !bull ? "Watch: can't be shorted (delivery only)" : "Watch: weaker evidence"}</span>` : ""}</h4>
     ${steps(stepsList)}
     ${warn.length ? `<div class="chip a" style="white-space:normal;margin-top:6px">⚠️ ${warn.map(esc).join(" · ")}</div>` : ""}
     <div class="kv" style="margin-top:10px"><div><span>Quantity</span><b>${fmt0(s.qty)}</b></div><div><span>Money needed</span><b>${rupee(s.capital_used)}</b></div>
@@ -1200,7 +1166,7 @@ function sharePlanBox(s) {
 }
 function comPlanBox(c) {
   const bull = c.score >= 0;
-  return `<section class="plan-box"><h4 style="margin:0 0 6px">🛢 ${esc(c.contract)} (expiry ${esc(c.expiry)}, lot ${esc(c.lot_size)})</h4>
+  return `<section class="plan-box"><h4 style="margin:0 0 6px">${esc(c.contract)} (expiry ${esc(c.expiry)}, lot ${esc(c.lot_size)})</h4>
     ${steps([`${bull ? "Buy" : "Sell"} if it ${bull ? "goes above" : "falls below"} <b>${fmt(bull ? c.buy_above : c.sell_below)}</b>.`,
       `Exit if it goes ${bull ? "back below" : "back above"} <b>${fmt(bull ? c.buy_exit_below : c.sell_exit_above)}</b>.`,
       `Target <b>${fmt(bull ? c.buy_target : c.sell_target)}</b>. Place the order in the Groww app (MCX isn't available in the API).`])}</section>`;
@@ -1230,7 +1196,7 @@ function oiSection(f, d) {
         return `<div class="c" style="width:${((c.oi || 0) / mx) * 100}%" title="CE ${fmt0(c.oi)} OI · ₹${fmt(c.ltp)}"></div><div class="k ${s === atm ? "atm" : ""}">${fmt0(s)}</div><div class="p" style="width:${((p.oi || 0) / mx) * 100}%" title="PE ${fmt0(p.oi)} OI · ₹${fmt(p.ltp)}"></div>`; }).join("")}</div>
       <div class="muted small" style="margin-top:6px">Option chain snapshot ${esc(String(d.chain[0].ts).slice(0, 16).replace("T", " "))} · expiry ${esc(d.chain[0].expiry)}. ${TOUCH ? "Tap" : "Hover"} a bar for OI and premium.</div>`;
   }
-  return `<section class="panel"><h4>📊 Options & open interest</h4>${f && f.oi_view ? `<div class="small" style="margin-bottom:8px">${esc(cap(f.oi_view))}</div>` : ""}<div class="kv">${kv.join("")}</div>${bars}</section>`;
+  return `<section>${f && f.oi_view ? `<div class="small" style="margin-bottom:8px">${esc(cap(f.oi_view))}</div>` : ""}<div class="kv">${kv.join("")}</div>${bars}</section>`;
 }
 
 function indicatorSection(a) {
@@ -1242,7 +1208,7 @@ function indicatorSection(a) {
     ["Volume vs average", isNum(a.vol_ratio) ? fmt(a.vol_ratio, 1) + "×" : "–"], ["vs NIFTY 20 d / 60 d", `${pct(a.rs20)} / ${pct(a.rs60)}`],
     ["EMA 20 / 50", `${fmt(a.ema20)} / ${fmt(a.ema50)}`], ["20-day VWAP", fmt(a.vwap20)], ["52-week high", fmt(a.high_52w)], ["52-week low", fmt(a.low_52w)],
     ["Support", fmt(a.support)], ["Resistance", fmt(a.resistance)], ["Candle patterns", esc(a.patterns || "none")], ["Score", (a.score > 0 ? "+" : "") + fmt0(a.score) + " / 100"]];
-  return `<section class="panel"><h4>🔬 All indicators</h4><div class="kv">${it.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join("")}</div></section>`;
+  return `<section><div class="kv">${it.map(([k, v]) => `<div><span>${k}</span><b>${v}</b></div>`).join("")}</div></section>`;
 }
 
 // ---------- logs ----------
@@ -1286,13 +1252,17 @@ async function renderHealth(poll) {
   if (!poll) { try { S.health = await api("/api/health"); } catch (e) { S.health = { results: [] }; } }
   const H = S.health || { results: [] };
   const ic = { ok: "✅", warn: "🟡", fail: "❌" };
-  el.innerHTML = `<div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>🩺 Health check</h3>
+  const c = (S.status && S.status.collector) || {};
+  el.innerHTML = `<div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>Live data is ${c.running ? "on" : "off"}</h3>
+      ${c.running ? `<button class="btn" data-live-restart>Restart live data</button>` : `<button class="btn primary" data-live-on>Turn on live data</button>`}</div>
+      <div class="muted">It runs in the background and brings prices, alerts, paper trades and the next-day plan. Restart it if prices stop moving during market hours.</div></div>
+    <div class="panel" style="margin-bottom:14px"><div class="panel-title"><h3>Health check</h3>
       <button class="btn primary" id="hc-run" ${H.running ? "disabled" : ""}>${H.running ? "Checking… (about 15 s)" : "Run health check"}</button></div>
       <div class="muted">Tests every Groww feature this tool needs on <b>your</b> account (login, instrument list, live prices, daily candles, option chain,
-      streaming feed, background collector) and tells you in plain words what to fix. Nothing is traded.</div>
+      streaming feed, live data) and tells you in plain words what to fix. Nothing is traded.</div>
       ${H.finished ? `<div class="muted small" style="margin-top:6px">Last run ${esc(String(H.finished).slice(0, 16).replace("T", " "))} IST</div>` : ""}</div>
     ${(H.results || []).length ? `<div class="panel" style="padding:0">${H.results.map((r) => `<div class="hc"><div class="ic">${ic[r.status] || "•"}</div><div><b>${esc(r.name)}</b><div class="muted">${esc(r.detail)}</div>${r.fix && r.status !== "ok" ? `<div class="fix">→ ${esc(r.fix)}</div>` : ""}</div></div>`).join("")}</div>` : H.running ? `<div class="skeleton"></div>` : ""}`;
-  el.insertAdjacentHTML("beforeend", `<div class="panel" style="margin-top:14px"><div class="panel-title"><h3>🧾 Diagnostic report</h3>
+  el.insertAdjacentHTML("beforeend", `<div class="panel" style="margin-top:14px"><div class="panel-title"><h3>Diagnostic report</h3>
       <div class="row"><button class="btn" id="dg-copy" ${S.diag ? "" : "disabled"}>⧉ Copy report</button><button class="btn primary" id="dg-run">Create report</button></div></div>
       <div class="muted">Explains why symbols are missing from the plan, what Groww's data looks like on your account and which trades drive the track record.
       It contains no keys or account details, so you can copy it and send it to support.</div>
@@ -1313,7 +1283,7 @@ function waitHealth() {
 let ptTimer = null, paperCharts = [];
 const PLEVELS = [["ORB", "Opening range"], ["PDH", "Yesterday's high"], ["PDL", "Yesterday's low"], ["RANGE", "Tight 1-hour range"], ["MOVE", "Fast move"]];
 const pnlCls = (v) => (Number(v) > 0.5 ? "up" : Number(v) < -0.5 ? "down" : "");
-const rText = (v) => (isNum(v) ? (v >= 0 ? "+" : "") + fmt(v) + "R" : "–");
+const rText = (v) => { if (!isNum(v)) return "–"; const r = Math.round(v * 100) / 100 || 0; return (r > 0 ? "+" : "") + fmt(r) + "R"; };      // never "+-0.00R"
 
 async function loadPaper() {
   try { S.paper = await api("/api/paper"); } catch (e) { S.paper = { error: e.message }; }
@@ -1381,7 +1351,7 @@ const sellLabel = (p) => (sellByRupees(p) ? `Sell at ${esc(p.sell_why)}` : "Targ
 const protectHTML = (p) => (p.protect_at != null ? `🔒 At ₹${fmt(p.protect_at)} (${esc(p.protect_words)}): ${p.books_half ? "sell half and " : ""}move the stop-loss to break-even` : "");
 function tradeText(e) {
   const lots = (n) => `${fmt0(n)} lot${n === 1 ? "" : "s"}`;
-  if (e.type === "open") return { title: `🧾 Paper trade taken: ${e.underlying}`,
+  if (e.type === "open") return { title: `Paper trade taken: ${e.underlying}`,
     body: `${e.action} ${e.option} · buy near ₹${fmt(e.entry)} · stop-loss ₹${fmt(e.stop)} · ${sellByRupees(e) ? `sell at ₹${fmt(e.sell_at)} (${e.sell_why})` : `target ₹${fmt(e.target)}`} · ${lots(e.lots)}` };
   if (e.type === "booked") return { title: `🔒 Half booked: ${e.underlying}`,
     body: `Sold ${fmt0(e.lots_sold)} of ${lots(e.lots)} of ${e.option} at ₹${fmt(e.price)}. Stop-loss for the other ${lots(e.lots_left)} is now ₹${fmt(e.stop)}.` };
@@ -1405,8 +1375,8 @@ function tradePopup(e, sample = false) {
   let cls = "info", body = "";
   if (e.type === "open") {
     cls = "open";
-    body = `<div class="tpop-opt"><span class="chip ${ce ? "g" : "r"}">${esc(e.action)}</span><b class="num">${opt}</b><button class="btn tiny" data-copy="${opt}" title="Copy the option's name">⧉</button></div>
-      <div class="small muted">${esc(e.level_name)} alert${e.expiry ? ` · expiry ${esc(e.expiry)}` : ""}</div>
+    body = `<div class="tpop-opt">${sideChip(e.action)}<b class="num">${opt}</b><button class="btn tiny" data-copy="${opt}" title="Copy the option's name">Copy name</button></div>
+      <div class="small muted">${esc(e.level_name)} alert${e.expiry ? ` · expires ${esc(niceDate(e.expiry))}` : ""}</div>
       <div class="levels"><div class="lv e"><div class="k">Buy near</div><div class="v num">₹${fmt(e.entry)}</div></div>
         <div class="lv s"><div class="k">Stop-loss</div><div class="v num">₹${fmt(e.stop)}</div></div>
         <div class="lv t"><div class="k">${sellLabel(e)}</div><div class="v num">₹${fmt(sellAt(e))}</div></div></div>
@@ -1427,7 +1397,7 @@ function tradePopup(e, sample = false) {
   const k = paperKeyOf({ id: e.trade_id, opened_at: e.opened_at, option: e.option });
   const el = document.createElement("div");
   el.className = `tpop ${cls} ${ce ? "ce" : "pe"}`;
-  el.innerHTML = `<div class="tpop-head"><b>${esc(t.title)}</b><span class="grow"></span><span class="muted small tpop-time">${timeIST(e.time)} IST</span>
+  el.innerHTML = `<div class="tpop-head"><b>${esc(t.title)}</b><span class="grow"></span><span class="muted small tpop-time">${timeIST(e.time)}</span>
       <button class="tpop-x" data-tpop-close title="Close">✕</button></div>${body}
     <div class="row" style="margin-top:8px">${e.trade_id != null ? `<button class="btn small" data-tpop-open="${esc(k)}">Open the trade</button>` : ""}<span class="grow"></span>
       ${sample ? `<span class="chip a">Sample</span>` : ""}<span class="muted small">Practice trade · no order sent</span></div>`;
@@ -1444,11 +1414,13 @@ function popClearAll() {
   b.textContent = `Close all ${n}`;
 }
 async function openPaperTrade(k) {
-  (S.paperOpen || (S.paperOpen = new Set())).add(k);
-  if (S.tab !== "paper") switchTab("paper");
+  S.paperOpen.add(k);
+  if (!S.paper || S.paper.error) await loadPaper();
+  const D = (S.paper && S.paper.day) || {}, here = [...(D.open || []), ...(D.closed || [])].some((p) => paperKeyOf(p) === k);
+  switchTab(here ? "paper" : "paper/all");
   S.paperKey = null; await loadPaper();
   const row = $$("[data-ptoggle]").find((x) => x.dataset.ptoggle === k);
-  if (row) row.scrollIntoView({ behavior: "smooth", block: "center" });
+  if (row) (row.closest(".trade") || row).scrollIntoView({ behavior: "smooth", block: "center" });
 }
 function sampleTrade() {
   const p = ((S.paper && S.paper.history && S.paper.history.trades_list) || [])[0], at = (S.status && S.status.now) || new Date().toISOString();
@@ -1460,50 +1432,26 @@ function sampleTrade() {
     stop: p.stop0, target: p.target, premium: p.premium, lot_cost: p.lot_cost, lot_loss: p.lot_loss,
     sell_at: p.sell_at, sell_why: p.sell_why, protect_at: p.protect_at, protect_words: p.protect_words, books_half: p.books_half };
 }
-function popupControlsHTML() {
-  const canNotify = CAN_NOTIFY, deskOn = canNotify && Notification.permission === "granted" && pref("alertDesktop");
-  return `<div class="panel pop-controls" style="margin-bottom:16px"><div class="panel-title"><h3>🔔 Trade popups</h3></div>
-    <div class="small muted">When a paper trade is taken, half booked, moved to break-even or closed, a popup appears on whichever tab you're on and stays until you close it, with a sound${canNotify ? " and a desktop notification that shows even when this window is in the background" : ""}.
-      After opening the dashboard, ${TOUCH ? "tap" : "click"} anywhere on it once so the browser allows the sound.</div>
-    <div class="row" style="margin-top:10px">
-      <button class="btn small" data-psound title="Play a sound for new alerts and paper trades">${pref("alertSound") ? "🔊 Sound on" : "🔇 Sound off"}</button>
-      ${canNotify ? `<button class="btn small" data-pdesk title="Show a desktop notification for new alerts and paper trades, even when this window is in the background">${deskOn ? "🖥 Desktop alerts on" : "🖥 Desktop alerts off: turn on"}</button>` : ""}
-      <button class="btn small" data-psample>Show a sample popup</button></div></div>`;
+function openNotify() { renderNotify(); $("#dlg-notify").showModal(); }
+function renderNotify() {
+  const deskOn = CAN_NOTIFY && Notification.permission === "granted" && pref("alertDesktop");
+  const line = (attr, on, name, note) => `<label class="switch"><input type="checkbox" ${attr} ${on ? "checked" : ""}> <span><b>${name}</b><br><span class="muted">${note}</span></span></label>`;
+  $("#notify-body").innerHTML = `${line("data-psound", pref("alertSound"), "Sound", `For every new alert and paper trade. ${TOUCH ? "Tap" : "Click"} anywhere on the page once after opening it, so the browser allows sound.`)}
+    ${CAN_NOTIFY ? line("data-pdesk", deskOn, "Desktop notifications", "Shown even when this window is in the background.") : ""}
+    <p class="muted small">Paper trades also pop up on the page when they are taken, half sold, moved to break-even or closed. A pop-up stays until you close it.</p>
+    <button class="btn small" type="button" data-psample>Show a sample pop-up</button>`;
 }
 
-function paperPosHTML(p) {
-  const ce = String(p.action).includes("CE");
-  const stopChip = p.stop_kind === "stop-loss" ? `<span class="chip r">Stop-loss ₹${fmt(p.stop)}</span>`
-    : `<span class="chip g" title="${p.stop_kind === "break-even stop" ? "Moved to entry plus charges: the rest of this trade can't lose unless the price jumps past it" : "Following the best price " + fmt(p.trail_r, 1) + "R behind"}">${p.stop_kind === "break-even stop" ? "🔒 Break-even stop" : "📈 Trailing stop"} ₹${fmt(p.stop)}</span>`;
-  return `<div class="alert" data-sym="${esc(p.underlying)}">
-    <div class="row"><span class="chip ${ce ? "g" : "r"}">${esc(p.action)}</span><span class="chip">${esc(p.level_name)}</span><span class="chip b">PAPER</span>
-      <span class="muted small">since ${timeIST(p.opened_at)} IST</span>${p.stale === "price" ? `<span class="chip a" title="No new option price for over a minute: the stop-loss and target are checked again when prices come back">price not updating</span>`
-        : p.stale === "unclosed" ? `<span class="chip a" title="The collector wasn't running at the exit time. It sells this paper trade at its last seen price when it starts.">not closed: collector was off at exit time</span>` : ""}<span class="grow"></span>
-      <b class="${pnlCls(p.net)}" style="font-size:18px">${rupee(p.net)}</b><span class="muted small">${rText(p.r)}</span></div>
-    <div class="big" style="margin:8px 0 4px">${esc(p.option)}</div>
-    <div class="levels"><div class="lv e"><div class="k">Bought at</div><div class="v num">₹${fmt(p.entry)}</div></div>
-      <div class="lv"><div class="k">Now</div><div class="v num">₹${fmt(p.last_price)}</div></div>
-      <div class="lv t"><div class="k">${sellLabel(p)}</div><div class="v num">₹${fmt(sellAt(p))}</div></div></div>
-    <div class="chips">${stopChip}${!p.be_done && p.protect_at != null ? `<span class="chip" title="An exact price, worked out with the same slippage and charges as the result">${protectHTML(p)}</span>` : ""}<span class="chip">${fmt0(p.lots)} lot${p.lots === 1 ? "" : "s"} × ${fmt0(p.lot_size)} = ${fmt0(p.qty)} qty${p.qty_open !== p.qty ? ` · ${fmt0(p.qty_open)} still open` : ""}</span>
-      <span class="chip" title="Quantity × the price with slippage">Paid ${rupee(p.premium)}</span>${p.expiry ? `<span class="chip">Expiry ${esc(String(p.expiry).slice(0, 10))}</span>` : ""}
-      <span class="chip ${p.worst_case < 0 ? "r" : "g"}" title="If the stop is hit now (gaps aside), after slippage and charges">If stopped now: ${rupee(p.worst_case)}</span></div>
-    ${(p.legs || []).length ? `<div class="small muted">${p.legs.map((l) => `${timeIST(l.time)} sold ${fmt0(l.qty)} at ₹${fmt(l.price)} (${esc(l.why)})`).join(" · ")}</div>` : ""}
-    <div class="small" style="color:#c9d1e6">${esc(p.note)}</div>
-    <button class="btn tiny" style="margin-top:8px" data-ptoggle="${esc(paperKeyOf(p))}">${(S.paperOpen || new Set()).has(paperKeyOf(p)) ? "▾ Hide details" : "▸ Every detail"}</button>
-    ${(S.paperOpen || new Set()).has(paperKeyOf(p)) ? paperTradeDetail(p) : ""}</div>`;
-}
-
-const paperKeyOf = (p) => `${p.id ?? ""}|${p.opened_at}|${p.option}`;
 function paperTradeDetail(p) {
   const ce = String(p.action).includes("CE"), open = p.status === "open";
   const kv = (k, v, cls = "") => `<div class="ptkv"><div class="k">${k}</div><div class="v ${cls}">${v}</div></div>`;
-  const legs = (p.legs || []).map((l) => `<tr><td>${esc(String(l.time).slice(0, 10))} ${timeIST(l.time)}</td><td class="n">${fmt0(l.qty)}</td><td class="n">₹${fmt(l.price)}</td><td class="n">${rupee(l.qty * l.price)}</td><td class="small">${esc(l.why)}</td></tr>`).join("");
+  const legs = (p.legs || []).map((l) => `<tr><td>${esc(niceDate(l.time))}, ${timeIST(l.time)}</td><td class="n">${fmt0(l.qty)}</td><td class="n">₹${fmt(l.price)}</td><td class="n">${rupee(l.qty * l.price)}</td><td class="small">${esc(l.why)}</td></tr>`).join("");
   const moves = (p.stop_moves || []).map((m) => `<li>${timeIST(m.time)}: stop moved to ₹${fmt(m.stop)} (${esc(m.why)})</li>`).join("");
   return `<div class="pt-detail">
     <div class="ptkvs">
-      ${kv("Option", `<b class="${ce ? "up" : "down"}">${esc(p.action)}</b> <span class="num">${esc(p.option)}</span> <button class="btn tiny" data-copy="${esc(p.option)}" title="Copy the option's name">⧉</button>`)}
-      ${kv("Expiry", esc(p.expiry ? String(p.expiry).slice(0, 10) : "–"))}
-      ${kv("Alert", `${esc(p.level_name)} on <b>${esc(p.underlying)}</b> · ${esc(String(p.opened_at).slice(0, 10))} ${timeIST(p.opened_at)} IST`)}
+      ${kv("Option", `<b class="${ce ? "up" : "down"}">${sideText(p.action)}</b> <span class="num">${esc(p.option)}</span> <button class="btn tiny" data-copy="${esc(p.option)}" title="Copy the option's name">Copy name</button>`)}
+      ${kv("Expiry", esc(p.expiry ? niceDate(p.expiry) : "–"))}
+      ${kv("Alert", `${esc(p.level_name)} on <b>${esc(p.underlying)}</b> · ${esc(niceDate(p.opened_at))}, ${timeIST(p.opened_at)}`)}
       ${kv("Size", `<b>${fmt0(p.lots)} lot${p.lots === 1 ? "" : "s"}</b> × ${fmt0(p.lot_size)} = <b>${fmt0(p.qty)}</b> qty`)}
       ${kv("Bought at", `₹${fmt(p.entry)} <span class="muted small">alert price · ₹${fmt(p.fill)} with slippage</span>`)}
       ${kv("Money paid", `<b>${rupee(p.premium)}</b> <span class="muted small">${fmt0(p.qty)} × ₹${fmt(p.fill)}</span>`)}
@@ -1525,42 +1473,41 @@ function paperTradeDetail(p) {
 
 function paperTradesTable(list, max = 400) {
   if (!list || !list.length) return `<div class="muted small" style="padding:10px">None yet.</div>`;
-  const openSet = S.paperOpen || (S.paperOpen = new Set());
-  return `<div class="table-wrap" style="max-height:560px"><table class="rows pt-table"><thead><tr><th></th><th>Date</th><th>Time</th><th>Symbol</th><th>Option</th><th>Expiry</th><th title="Lots × lot size = quantity">Lots × size</th><th>Paid</th><th>Entry</th><th>Stop</th><th>Target</th><th>Sold at</th><th>How it ended</th><th>₹ net</th><th>R</th></tr></thead><tbody>
-    ${list.slice(0, max).map((p) => { const k = paperKeyOf(p), on = openSet.has(k); return `<tr class="pt-row" data-ptoggle="${esc(k)}" title="Click for every detail of this trade"><td class="muted pc-x">${on ? "▾" : "▸"}</td><td class="pc-day">${esc(p.day)}</td><td class="pc-time">${timeIST(p.opened_at)}</td><td class="pc-sym"><b data-sym="${esc(p.underlying)}" data-sym-link="1" class="link" title="Open the chart">${esc(p.underlying)}</b><div class="muted small">${esc(p.level_name)}</div></td>
-      <td class="small pc-opt ${String(p.action).includes("CE") ? "up" : "down"}">${esc(p.action)}<div class="num" style="color:#c9d1e6">${esc(p.option)}</div></td><td class="small pc-x">${esc(p.expiry ? String(p.expiry).slice(0, 10) : "–")}</td>
-      <td class="n pc-x">${fmt0(p.lots)} × ${fmt0(p.lot_size)}<div class="muted small">${fmt0(p.qty)} qty</div></td><td class="n pc-x">${rupee(p.premium)}</td><td class="n pc-x">${fmt(p.entry)}</td><td class="n pc-x">${fmt(p.stop0)}</td><td class="n pc-x">${fmt(p.target)}</td>
-      <td class="n pc-x">${p.status === "open" ? `<span class="muted">now ${fmt(p.last_price)}</span>` : p.exit_avg != null ? fmt(p.exit_avg) + `<div class="muted small">${timeIST(p.closed_at)}</div>` : "–"}</td>
-      <td class="small pc-end ${p.status === "open" ? "muted" : p.net >= 0 ? "up" : "down"}">${p.status === "open" ? "open" : esc(p.reason)}${(p.legs || []).length > 1 ? " · half booked" : ""}</td>
-      <td class="n pc-net ${pnlCls(p.net)}">${rupee(p.net)}</td><td class="n pc-r ${pnlCls(p.r)}">${rText(p.r)}</td></tr>${on ? `<tr class="pt-open"><td colspan="15">${paperTradeDetail(p)}</td></tr>` : ""}`; }).join("")}</tbody></table></div>`;
+  const openSet = S.paperOpen;
+  return `<div class="table-wrap" style="max-height:640px"><table class="rows pt-table"><thead><tr><th>When</th><th>Trade</th><th class="n">Size</th><th class="n">Bought at</th><th class="n">Sold at</th><th>How it ended</th><th class="n">Result</th></tr></thead><tbody>
+    ${list.slice(0, max).map((p) => { const k = paperKeyOf(p), on = openSet.has(k); return `<tr class="pt-row" data-ptoggle="${esc(k)}" title="Show every detail of this trade"><td class="pc-time"><span class="caret">${on ? "▾" : "▸"}</span> ${esc(niceDate(p.day))}, ${timeIST(p.opened_at)}</td>
+      <td class="pc-sym"><b data-sym="${esc(p.underlying)}" data-sym-link="1" class="link" title="Open the chart">${esc(p.underlying)}</b> <span class="${isCall(p.action) ? "up" : "down"}">${isCall(p.action) ? "Call" : "Put"}</span><div class="muted small">${esc(p.level_name)}</div></td>
+      <td class="n pc-x">${plural(p.lots, "lot")}</td><td class="n pc-x">₹${fmt(p.entry)}</td>
+      <td class="n pc-x">${p.status === "open" ? `<span class="muted">now ₹${fmt(p.last_price)}</span>` : p.exit_avg != null ? "₹" + fmt(p.exit_avg) : "–"}</td>
+      <td class="pc-end">${p.status === "open" ? "Still open" : esc(cap(reasonText(p.reason)))}${(p.legs || []).length > 1 ? `<div class="muted small">half sold earlier</div>` : ""}</td>
+      <td class="n pc-net"><b class="${pnlCls(p.net)}">${signedRupee(p.net)}</b><div class="muted small" title="In multiples of the planned loss">${rText(p.r)}</div></td></tr>${on ? `<tr class="pt-open"><td colspan="7">${paperTradeDetail(p)}</td></tr>` : ""}`; }).join("")}</tbody></table></div>`;
 }
 function togglePaperTrade(k) {
-  const s = S.paperOpen || (S.paperOpen = new Set());
+  const s = S.paperOpen;
   s.has(k) ? s.delete(k) : s.add(k);
-  S.paperKey = null; renderPaper();
+  S.paperKey = null; if (S.tab === "today") renderToday(); else renderPaper();
 }
 function skippedTable(list, max = 300) {
   if (!list || !list.length) return `<div class="muted small" style="padding:10px">None.</div>`;
-  return `<div class="table-wrap" style="max-height:360px"><table class="rows sk-table"><thead><tr><th>Date</th><th>Time</th><th>Symbol</th><th>Alert</th><th>Why it was skipped</th></tr></thead><tbody>
-    ${list.slice(0, max).map((s) => `<tr data-sym="${esc(s.underlying)}"><td>${esc(s.day)}</td><td>${timeIST(s.time)}</td><td><b>${esc(s.underlying)}</b></td><td class="small">${esc(s.action)} ${esc(s.option || "")} · ${esc(LEVEL_NAME[s.kind] || s.kind)}</td>
-      <td class="small" style="white-space:normal;min-width:300px">${esc(s.reason)}</td></tr>`).join("")}</tbody></table></div>`;
+  return `<div class="table-wrap" style="max-height:360px"><table class="rows sk-table"><thead><tr><th>When</th><th>Alert</th><th>Why your rules skipped it</th></tr></thead><tbody>
+    ${list.slice(0, max).map((s) => `<tr data-sym="${esc(s.underlying)}"><td class="muted">${esc(niceDate(s.day))}, ${timeIST(s.time)}</td><td><b>${esc(s.underlying)}</b> <span class="${isCall(s.action) ? "up" : "down"}">${isCall(s.action) ? "Call" : "Put"}</span> <span class="muted small">${esc(LEVEL_SHORT[s.kind] || s.kind)}</span></td>
+      <td class="small" style="white-space:normal;min-width:260px">${esc(s.reason)}</td></tr>`).join("")}</tbody></table></div>`;
 }
-function paperTiles(x) {
-  return `<div class="stats" style="margin:10px 0">
-    <div class="stat"><div class="k">Trades</div><div class="v">${fmt0(x.trades)}</div></div>
-    <div class="stat" title="Trades that made money after slippage and charges"><div class="k">Won / lost</div><div class="v"><span class="up">${fmt0(x.wins)}</span> / <span class="down">${fmt0(x.losses)}</span></div></div>
-    <div class="stat"><div class="k">Win rate</div><div class="v">${fmt0(x.win_rate)}%</div></div>
-    <div class="stat" title="After slippage and charges"><div class="k">Net result</div><div class="v ${pnlCls(x.net)}">${rupee(x.net)}</div></div>
-    <div class="stat" title="Average per trade in multiples of its planned risk"><div class="k">Average</div><div class="v ${pnlCls(x.avg_r)}">${rText(x.avg_r)}</div></div>
-    <div class="stat" title="Total won ÷ total lost; above 1 makes money"><div class="k">Profit factor</div><div class="v ${x.profit_factor >= 1 ? "up" : x.profit_factor != null ? "down" : ""}">${x.profit_factor != null ? fmt(x.profit_factor) : "–"}</div></div>
-    <div class="stat"><div class="k">Biggest loss</div><div class="v ${pnlCls(x.largest_loss)}">${rupee(x.largest_loss)}</div></div>
-    <div class="stat"><div class="k">Worst day</div><div class="v ${pnlCls(x.worst_day)}">${rupee(x.worst_day)}</div></div>
-    <div class="stat" title="Largest fall from a high point of the running total"><div class="k">Worst drawdown</div><div class="v ${x.max_drawdown > 0.5 ? "down" : ""}">${rupee(-x.max_drawdown)}</div></div>
-    <div class="stat"><div class="k">Losing days</div><div class="v">${fmt0(x.losing_days)} of ${fmt0(x.days)}</div></div></div>`;
+function paperTiles(x, key = "pt") {
+  const stat = (k, v, cls = "", sub = "", tip = "") => `<div class="stat" ${tip ? `title="${tip}"` : ""}><div class="k">${k}</div><div class="v ${cls}">${v}</div>${sub ? `<div class="sub">${sub}</div>` : ""}</div>`;
+  return `<div class="stats four">
+    ${stat("Net result", signedRupee(x.net), pnlCls(x.net), `${plural(x.trades, "trade")}, after charges`)}
+    ${stat("Won", `${fmt0(x.win_rate)}%`, "", `${fmt0(x.wins)} won, ${fmt0(x.losses)} lost`)}
+    ${stat("Biggest loss", rupee(x.largest_loss), pnlCls(x.largest_loss), `Worst day ${rupee(x.worst_day)}`)}
+    ${stat("Losing days", `${fmt0(x.losing_days)} <span class="of">of ${fmt0(x.days)}</span>`)}</div>
+    ${more(key + "-more", "More numbers", `<div class="stats four">
+      ${stat("Average per trade", rText(x.avg_r), pnlCls(x.avg_r), "R = the planned loss of a trade")}
+      ${stat("Won ÷ lost (₹)", x.profit_factor != null ? fmt(x.profit_factor) : "–", x.profit_factor >= 1 ? "up" : x.profit_factor != null ? "down" : "", "Above 1 makes money")}
+      ${stat("Deepest fall", rupee(-x.max_drawdown), x.max_drawdown > 0.5 ? "down" : "", "From a high point of the running total")}</div>`)}`;
 }
 function smallTable(title, head, rows) {
   if (!rows.length) return "";
-  return `<div class="panel"><div class="panel-title"><h3>${title}</h3></div><div class="table-wrap"><table><thead><tr>${head.map((h) => `<th>${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div></div>`;
+  return `<div class="panel"><div class="panel-title"><h3>${title}</h3></div><div class="table-wrap"><table><thead><tr>${head.map((h, i) => `<th class="${i ? "n" : ""}">${h}</th>`).join("")}</tr></thead><tbody>${rows.join("")}</tbody></table></div></div>`;
 }
 function drawPaperEquity(id, eq) {
   const el = $("#" + id);
@@ -1610,7 +1557,7 @@ async function cancelPending() {
 }
 function paperWarnings(list) {
   return (list || []).length ? `<div class="panel" style="margin-bottom:12px;border-color:var(--red)">${list.map((w) => `<div class="small" style="margin:3px 0">⚠️ ${esc(w)}</div>`).join("")}
-    <button class="btn tiny" style="margin-top:6px" data-open="settings">⚙ Change capital and limits</button></div>` : "";
+    <button class="btn tiny" style="margin-top:6px" data-open="settings">Change capital and limits</button></div>` : "";
 }
 function whatIfHTML(T) {
   const W = T.what_ifs || [];
@@ -1632,18 +1579,18 @@ function paperTestHTML() {
   if (T.error) return `<div class="panel empty">Could not load the paper test: ${esc(T.error)}</div>`;
   const st = T.status || {};
   const runBtn = `<button class="btn primary" id="pt-run" ${st.running ? "disabled" : ""}>${st.running ? "Testing…" : T.state === "done" ? "↻ Run the alert test again" : "▶ Run the alert test"}</button>`;
-  const head = `<div class="panel-title"><h3>🧪 Your paper rules on past alerts</h3><div class="row">${runBtn}</div></div>`;
+  const head = `<div class="page-head"><div><h2>Your paper rules on past alerts</h2><div class="muted">What the same rules would have made on every past alert.</div></div>${runBtn}</div>`;
   const prog = st.running ? `<div class="small">${esc(st.message || "Starting…")}</div><div class="progress"><i style="width:${st.total ? (100 * (st.done || 0)) / st.total : 3}%"></i></div>` :
     (st.state === "failed" || st.state === "stopped") ? `<div class="chip r" style="white-space:normal;margin:6px 0">⚠️ ${esc(st.message)}</div>` : "";
-  const how = `<div class="small muted" style="margin-top:8px">How it works: it takes the alerts from the ⚡ live alert test (every past alert, priced with the real option's past 5-minute prices from Groww)
+  const how = more("pt-how", "How this test works", `<div class="small muted">It takes the alerts from the live alert test (every past alert, priced with the real option's past 5-minute prices from Groww)
     and replays them day by day in the order they fired, with exactly the rules above: the same skips, sizes, daily limit and stop moves the live paper trader uses.
     A level is judged only on alerts from <b>earlier</b> days (no peeking at the future). Where a 5-minute candle can't tell the order, it assumes the worse case: a stop touched in the same candle as the target counts first.
-    Slippage and charges are taken off every trade. Past results don't guarantee future ones, and no rules can promise zero losses.</div>`;
-  if (T.state === "no_alert_test") return `<div class="panel" style="margin-top:16px">${head}${prog}<div class="small">This needs the ⚡ live alert test first: it downloads past 5-minute candles and option prices from Groww (about 10–20 minutes, in the background), then these rules are replayed on them in a second.</div>${how}</div>`;
-  if (T.state === "no_paths") return `<div class="panel" style="margin-top:16px">${head}${prog}<div class="small">Your last alert test was run before paper trading existed, so it didn't keep each option's prices after the alert. Run it again (about 10–20 minutes) and these results fill in.</div>${how}</div>`;
+    Slippage and charges are taken off every trade. Past results don't guarantee future ones, and no rules can promise zero losses.</div>`);
+  if (T.state === "no_alert_test") return `<div>${head}${prog}<div class="small">This needs the live alert test first: it downloads past 5-minute candles and option prices from Groww (about 10–20 minutes, in the background), then these rules are replayed on them in a second.</div>${how}</div>`;
+  if (T.state === "no_paths") return `<div>${head}${prog}<div class="small">Your last alert test was run before paper trading existed, so it didn't keep each option's prices after the alert. Run it again (about 10–20 minutes) and these results fill in.</div>${how}</div>`;
   const m = T.meta || {}, x = T.main || {}, V = T.variants || [], over = x.over_limit || [];
   const verdict = !x.trades ? `<div class="panel warn">No alert passed the rules in this period (${fmt0(x.skipped)} skipped, reasons below). With your risk per trade of ${rupee(T.risk_per_trade)}, check whether 1 lot fits: that is the most common reason.</div>` :
-    `<div class="panel ${x.net > 0 ? "" : "warn"}" style="margin-bottom:12px">${x.net > 0 ? "✅" : "⚠️"} Over ${fmt0(T.days)} past trading days these rules took <b>${fmt0(x.trades)}</b> of ${fmt0(T.alerts)} alerts:
+    `<div class="panel ${x.net > 0 ? "" : "warn"}" style="margin-bottom:12px">Over ${fmt0(T.days)} past trading days these rules took <b>${fmt0(x.trades)}</b> of ${fmt0(T.alerts)} alerts:
       <b class="up">${fmt0(x.wins)} won</b> and <b class="down">${fmt0(x.losses)} lost</b>, <b class="${pnlCls(x.net)}">${rupee(x.net)}</b> in total after costs.
       The biggest single loss was ${rupee(x.largest_loss)} and the worst day ${rupee(x.worst_day)} (your limits: ${rupee(T.risk_per_trade)} a trade, ${rupee(T.daily_max_loss)} a day).
       ${x.net > 0 ? "" : over.length ? " <b>These rules did not make money on these days.</b> Keep it on paper." : " <b>The rules kept the losses small, but they did not make money on these days.</b> Keep it on paper."} ${x.days_limit_hit ? `The kill switch stopped trading on ${fmt0(x.days_limit_hit)} day${x.days_limit_hit === 1 ? "" : "s"}.` : ""}
@@ -1656,9 +1603,9 @@ function paperTestHTML() {
   const exits = smallTable("How trades ended", ["Exit", "Trades", "₹ net"], (x.by_exit || []).map((r) => `<tr><td>${esc(r.exit)}</td><td class="n">${fmt0(r.trades)}</td><td class="n ${pnlCls(r.net)}">${rupee(r.net)}</td></tr>`));
   const levels = smallTable("By level", ["Level", "Trades", "Win rate", "Avg", "₹ net"], (x.by_level || []).map((r) => `<tr><td>${esc(r.name)}</td><td class="n">${fmt0(r.trades)}</td><td class="n">${fmt0(r.win_rate)}%</td><td class="n ${pnlCls(r.avg_r)}">${rText(r.avg_r)}</td><td class="n ${pnlCls(r.net)}">${rupee(r.net)}</td></tr>`));
   const byDay = smallTable("By day", ["Day", "Trades", "Won", "Lost", "₹ net"], (x.by_day || []).map((d) => `<tr><td>${esc(d.day)}</td><td class="n">${fmt0(d.trades)}</td><td class="n up">${fmt0(d.wins)}</td><td class="n down">${fmt0(d.losses)}</td><td class="n ${pnlCls(d.net)}">${rupee(d.net)}</td></tr>`));
-  return `<div class="panel" style="margin-top:16px">${head}${prog}
-    <div class="small muted">Alerts ${esc(m.from)} to ${esc(m.to)} (${fmt0(T.days)} days with priced alerts) on ${fmt0((m.symbols || []).length)} symbols · alert test ran ${esc(String(m.ran_at || "").slice(0, 16).replace("T", " "))} IST.</div>
-    ${paperWarnings(T.warnings)}${paperTiles(x)}${verdict}${lotFitHTML(T)}
+  return `<div>${head}${prog}
+    <div class="small muted">Alerts from ${esc(niceDate(m.from))} to ${esc(niceDate(m.to))} (${fmt0(T.days)} days with priced alerts) on ${fmt0((m.symbols || []).length)} symbols · alert test run on ${esc(niceDate(m.ran_at))}.</div>
+    ${paperWarnings(T.warnings)}${verdict}${paperTiles(x, "ptest")}${lotFitHTML(T)}
     ${(x.equity || []).length > 1 ? `<div class="panel" style="margin-bottom:12px"><div class="panel-title"><h3>Running total of the paper trades</h3><span class="muted small">₹ after costs</span></div><div id="pt-chart" style="height:220px"></div></div>` : ""}
     ${comp}${whatIfHTML(T)}<div class="grid2" style="margin-top:12px">${skips}${exits}${levels}${byDay}</div>
     <div class="panel"><div class="panel-title"><h3>Every paper trade on past alerts</h3><span class="muted small">newest first · losing trades included</span></div>${paperTradesTable(x.trades_list, 600)}</div>
@@ -1668,7 +1615,7 @@ function paperTestHTML() {
 
 function paperRulesForm(P) {
   const s = P.settings || {}, L = P.limits || {}, lv = new Set(s.levels || []);
-  return `<details class="panel" style="margin-top:16px" ${S.paperEdit ? "open" : ""} id="pr-box"><summary style="cursor:pointer"><b>⚙ Change the paper rules</b> <span class="muted small">risk per trade and daily loss limit are in Settings</span></summary>
+  return `<details class="panel" style="margin-top:16px" ${S.paperEdit ? "open" : ""} id="pr-box"><summary style="cursor:pointer"><b>Change the paper rules</b> <span class="muted small">risk per trade and daily loss limit are in Settings</span></summary>
     <form id="pr-form" style="margin-top:12px">
       <div class="row" style="align-items:flex-start;gap:26px">
         <div><div class="small muted" style="margin-bottom:4px">Alerts to take</div>${PLEVELS.map(([k, n]) => { const t = (P.track || {})[k]; return `<label class="row small" style="gap:6px;margin:3px 0"><input type="checkbox" name="lv_${k}" ${lv.has(k) ? "checked" : ""}> ${esc(n)}${k === "MOVE" ? ` <span class="muted">(riskier)</span>` : ""}${t ? ` <span class="${t.avg_r > 0 ? "up" : "down"}" title="Average result per alert after costs in the alert test, counting only alerts cheap enough to take (${fmt0(t.n)} alerts)">${rText(t.avg_r)}</span>${t.skipped ? ` <span class="muted">· skipped by the track record</span>` : ""}` : ""}</label>`; }).join("")}
@@ -1689,8 +1636,8 @@ function paperRulesForm(P) {
           <label class="row" style="justify-content:space-between" title="Each trade is sized so the loss stays within your risk per trade even if the price jumps this many R past the stop-loss before it sells">Allow for a jump past the stop (R) <input type="number" name="paper_gap_allowance_r" min="0" max="5" step="0.05" value="${esc(s.gap_allowance_r ?? 0.25)}" style="width:70px"></label></div>
       </div>
       <div class="row" style="margin-top:12px"><label class="row small" style="gap:6px"><input type="checkbox" name="paper_enabled" ${P.enabled ? "checked" : ""}> Paper trading on</label><span class="grow"></span>
-        <button class="btn" type="button" data-open="settings">⚙ Risk per trade and daily limit</button><button class="btn primary" type="submit">Save rules</button></div>
-      <div class="small muted" style="margin-top:6px">Saving restarts the collector (a few seconds). Open paper trades are kept. While the market is open, changes that add risk or trades wait until it closes; changes that lower risk apply at once.</div>
+        <button class="btn" type="button" data-open="settings">Risk per trade and daily limit</button><button class="btn primary" type="submit">Save rules</button></div>
+      <div class="small muted" style="margin-top:6px">Saving restarts live data (a few seconds). Open paper trades are kept. While the market is open, changes that add risk or trades wait until it closes; changes that lower risk apply at once.</div>
     </form></details>`;
 }
 
@@ -1700,36 +1647,33 @@ function renderPaper() {
   paperCharts.forEach((c) => { try { c.remove(); } catch (_) { /* gone */ } }); paperCharts = [];
   if (!P) { el.innerHTML = `<div class="skeleton"></div>`; return; }
   if (P.error) { el.innerHTML = `<div class="panel empty">Could not load paper trading: ${esc(P.error)}</div>`; return; }
-  const D = P.day || {}, H = P.history || {}, L = P.limits || {}, c = (S.status && S.status.collector) || {};
-  const used = Math.max(0, -Math.min(0, D.worst_case || 0)), usedPct = L.daily_max_loss ? Math.min(100, (100 * used) / L.daily_max_loss) : 0;
-  const state = !P.enabled ? `<span class="chip">Off</span>` : D.stopped ? `<span class="chip r" style="white-space:normal">⛔ ${esc(D.stopped)}</span>`
-    : !c.running ? `<span class="chip a">Collector not running: start it to paper trade</span>` : `<span class="chip g">Active: waiting for alerts</span>`;
-  const banner = `<div class="panel warn" style="margin-bottom:16px"><b>🧾 Paper trading: practice only.</b> These trades are simulated on live option prices. <b>No order is ever sent to Groww</b> and nothing here touches your money.
-    No rules can promise zero losses. These rules cap what one trade (<b>${rupee(L.risk_per_trade)}</b>) and one day (<b>${rupee(L.daily_max_loss)}</b>) can lose, and every losing trade is shown below.</div>`;
-  const today = `<div class="panel" style="margin-bottom:16px"><div class="panel-title"><h3>${D.is_today ? "Today" : "Last session"} · ${esc(D.day || "")}</h3>${state}</div>
-    <div class="stats">
-      <div class="stat" title="Closed trades plus open ones at their last price, after slippage and charges"><div class="k">Paper P&amp;L</div><div class="v ${pnlCls((D.realised || 0) + (D.open_pnl || 0))}">${rupee((D.realised || 0) + (D.open_pnl || 0))}</div></div>
-      <div class="stat"><div class="k">Trades</div><div class="v">${fmt0(D.trades)} of ${fmt0(L.max_trades)}</div></div>
-      <div class="stat" title="Closed losses plus open trades counted at their stop-loss"><div class="k">Daily loss limit used</div><div class="v">${rupee(used)} <span class="muted small">of ${rupee(L.daily_max_loss)}</span></div>
-        <div class="bar" style="margin-top:6px"><i style="width:${usedPct}%;background:${usedPct >= 80 ? "var(--red)" : usedPct >= 50 ? "var(--amber)" : "var(--green)"}"></i></div></div>
-      <div class="stat"><div class="k">Risk per trade</div><div class="v">${rupee(L.risk_per_trade)}</div></div></div>
-    <div style="margin-top:12px">${(D.open || []).length ? D.open.map(paperPosHTML).join("") : `<div class="muted small">No open paper trade.${P.enabled ? " When an alert passes the rules, it is bought here at the alert's price and managed on live prices." : ""}</div>`}</div>
-    ${(D.closed || []).length ? `<h4 style="margin:14px 0 6px">Closed</h4>${paperTradesTable(D.closed)}` : ""}
-    ${(D.skipped || []).length ? `<h4 style="margin:14px 0 6px">Alerts skipped (${fmt0(D.skipped.length)})</h4>${skippedTable(D.skipped)}` : ""}</div>`;
-  const hist = !H.trades && !(H.trades_list || []).length ? `<div class="panel empty" style="margin-bottom:16px"><div class="big">🧾</div>No paper trades yet. They start with the next live alert that passes the rules (market hours, with the collector running).</div>` :
-    `<div class="panel" style="margin-bottom:16px"><div class="panel-title"><h3>All paper trades so far</h3><span class="muted small">after slippage and charges</span></div>
-      ${paperTiles(H)}${(H.equity || []).length > 1 ? `<div id="pa-chart" style="height:200px;margin-bottom:12px"></div>` : ""}
-      <div class="grid2">${smallTable("By day", ["Day", "Trades", "Won", "Lost", "₹ net"], (H.by_day || []).map((d) => `<tr><td>${esc(d.day)}</td><td class="n">${fmt0(d.trades)}</td><td class="n up">${fmt0(d.wins)}</td><td class="n down">${fmt0(d.losses)}</td><td class="n ${pnlCls(d.net)}">${rupee(d.net)}</td></tr>`))}
-        ${smallTable("Why alerts were skipped", ["Reason", "Alerts"], (H.skip_reasons || []).map((r) => `<tr><td>${esc(r.label)}</td><td class="n">${fmt0(r.alerts)}</td></tr>`))}</div>
-      ${paperTradesTable(H.trades_list)}</div>`;
-  const rules = `<div class="panel"><div class="panel-title"><h3>The rules</h3><span class="muted small">same rules live and in the test below</span></div><ul class="why" style="font-size:13px">${(P.rules || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>`;
+  const D = P.day || {}, H = P.history || {}, L = P.limits || {}, c = (S.status && S.status.collector) || {}, sub = S.sub.paper;
+  const market = S.status && S.status.market_open;
+  const state = !P.enabled ? `<div class="notice">Paper trading is off. <a href="#paper/rules" data-goto="paper/rules">Turn it on in the rules</a>.</div>`
+    : !c.running ? `<div class="notice bad">Live data is off, so no paper trade can be taken or closed. <button class="btn small" data-live-on>Turn on live data</button></div>`
+    : D.is_today && D.stopped && market ? `<div class="notice">${esc(D.stopped)}</div>` : "";
+  const warn = (P.warnings || []).length ? `<a class="notice" href="#paper/rules" data-goto="paper/rules">${plural(P.warnings.length, "thing")} to check in your paper rules</a>` : "";
+  const head = (h, t) => `<div class="page-head"><div><h2>${h}</h2><div class="muted">${t}</div></div></div>`;
+  const today = () => `${head(D.is_today ? "Paper trades today" : `Paper trades on ${esc(niceDate(D.day))}`, "Practice with live prices. No order is ever sent to Groww.")}${state}${warn}${pendingHTML(P.pending)}${dayTiles(P)}
+    <div class="block"><div class="block-head"><h3>Open now <span class="count">${fmt0((D.open || []).length)}</span></h3></div>
+      ${(D.open || []).length ? D.open.map(paperPosHTML).join("") : `<div class="panel empty small">No open trade.${P.enabled && market ? " When an alert passes your rules, it is bought here at the alert's price." : ""}</div>`}</div>
+    ${(D.closed || []).length ? `<div class="block"><div class="block-head"><h3>Closed <span class="count">${fmt0(D.closed.length)}</span></h3></div>${paperTradesTable(D.closed)}</div>` : ""}
+    ${(D.skipped || []).length ? more("skipped", `Alerts your rules skipped (${fmt0(D.skipped.length)})`, skippedTable(D.skipped)) : ""}`;
+  const all = () => `${head("All paper trades", "Every trade since you started, losses included, after slippage and charges.")}${!(H.trades_list || []).length
+    ? `<div class="panel empty">No paper trades yet. They start with the next live alert that passes your rules.</div>`
+    : `${paperTiles(H, "pall")}${(H.equity || []).length > 1 ? `<div class="block"><div class="block-head"><h3>Running total</h3></div><div class="panel" style="padding:8px"><div id="pa-chart" style="height:200px"></div></div></div>` : ""}
+      <div class="block"><div class="block-head"><h3>Trades</h3></div>${paperTradesTable(H.trades_list)}</div>
+      <div class="grid2">${smallTable("By day", ["Day", "Trades", "Won", "Lost", "Result"], (H.by_day || []).map((d) => `<tr><td>${esc(niceDate(d.day))}</td><td class="n">${fmt0(d.trades)}</td><td class="n up">${fmt0(d.wins)}</td><td class="n down">${fmt0(d.losses)}</td><td class="n ${pnlCls(d.net)}">${signedRupee(d.net)}</td></tr>`))}
+        ${smallTable("Why alerts were skipped", ["Reason", "Alerts"], (H.skip_reasons || []).map((r) => `<tr><td>${esc(r.label)}</td><td class="n">${fmt0(r.alerts)}</td></tr>`))}</div>`}`;
+  const rules = () => `${head("Paper trading rules", `One trade can lose about ${rupee(L.risk_per_trade)} and one day ${rupee(L.daily_max_loss)}. No rules can promise zero losses.`)}${pendingHTML(P.pending)}${paperWarnings(P.warnings)}
+    <div class="panel"><ul class="why plain">${(P.rules || []).map((r) => `<li>${esc(r)}</li>`).join("")}</ul></div>${paperRulesForm(P)}`;
   const keep = $$(".table-wrap", el).map((w) => [w.scrollTop, w.scrollLeft]);
-  el.innerHTML = banner + pendingHTML(P.pending) + paperWarnings(P.warnings) + popupControlsHTML() + today + hist + rules + paperRulesForm(P) + paperTestHTML();
+  el.innerHTML = { all, rules, test: paperTestHTML }[sub]?.() ?? today();
   $$(".table-wrap", el).forEach((w, i) => { if (keep[i]) [w.scrollTop, w.scrollLeft] = keep[i]; });
   drawPaperEquity("pa-chart", H.equity);
   drawPaperEquity("pt-chart", S.paperTest && S.paperTest.main && S.paperTest.main.equity);
-  $("#pr-box").ontoggle = (e) => { S.paperEdit = e.target.open; };
-  $("#pr-form").onsubmit = savePaperRules;
+  if ($("#pr-box")) $("#pr-box").ontoggle = (e) => { S.paperEdit = e.target.open; };
+  if ($("#pr-form")) $("#pr-form").onsubmit = savePaperRules;
   const run = $("#pt-run");
   if (run) run.onclick = async () => {
     run.disabled = true;
@@ -1754,7 +1698,7 @@ async function savePaperRules(e) {
   try {
     const r = await api("/api/paper/settings", { method: "POST", body: JSON.stringify(body) });
     if ((r.held || []).length) toast(heldText(r), "ok", 10000);
-    else toast(`✅ Paper rules saved${r.restarted ? "; collector restarted" : ""}.`, "ok");
+    else toast(`✅ Paper rules saved${r.restarted ? "; live data restarted" : ""}.`, "ok");
     S.paperEdit = false; S.paperKey = null;
     await loadPaper(); loadPaperTest();
   } catch (err) { toast("Could not save: " + esc(err.message), "err"); }
@@ -1787,7 +1731,7 @@ async function saveSettings(e) {
     const r = await api("/api/settings", { method: "POST", body: JSON.stringify(body) });
     $("#dlg-settings").close();
     if ((r.held || []).length) toast(heldText(r), "ok", 10000);
-    else toast(`✅ Saved: ${rupee(r.settings.capital)} capital, ${rupee(r.settings.risk_per_trade)} risk per trade. Quantities updated${r.restarted ? "; collector restarted" : ""}.`, "ok");
+    else toast(`✅ Saved: ${rupee(r.settings.capital)} capital, ${rupee(r.settings.risk_per_trade)} risk per trade. Quantities updated${r.restarted ? "; live data restarted" : ""}.`, "ok");
     await pollStatus();
     if (r.needs_rebuild) {
       const st = (S.status && S.status.plan) || {};
@@ -1817,8 +1761,11 @@ async function copyText(text, done = "Copied " + text) {
   } catch (_) { toast("Could not copy. Press and hold the text to copy it.", "err"); }
 }
 async function collectorAction(action) {
-  try { await api("/api/collector/" + action, { method: "POST" }); toast(`Collector ${action === "stop" ? "stopped" : "started"}.`, "ok"); setTimeout(pollStatus, 800); }
-  catch (e) { toast(esc(e.message), "err"); }
+  try {
+    await api("/api/collector/" + action, { method: "POST" });
+    toast({ start: "Live data is on. Prices appear in a minute or two.", restart: "Live data is restarting. Prices are back in a minute or two.", stop: "Live data is off." }[action], "ok");
+    setTimeout(async () => { await pollStatus(); if (S.tab === "live") renderLive(); if (S.tab === "paper") { S.paperKey = null; renderPaper(); } if (S.tab === "health") renderHealth(true); }, 800);
+  } catch (e) { toast(esc(e.message), "err"); }
 }
 
 // ---------- 📱 phone access (webapp/phone.py; only on the computer the app runs on) ----------
@@ -1890,18 +1837,25 @@ document.addEventListener("click", (e) => {
   const tc = e.target.closest("[data-tpop-close]"); if (tc) { tc.closest(".tpop").remove(); popClearAll(); return; }
   const tca = e.target.closest("[data-tpop-clear]"); if (tca) { $$("#trade-pops .tpop").forEach((x) => x.remove()); popClearAll(); return; }
   const to = e.target.closest("[data-tpop-open]"); if (to) { to.closest(".tpop").remove(); popClearAll(); openPaperTrade(to.dataset.tpopOpen); return; }
-  if (e.target.closest("[data-psound]")) { toggleSound(); S.paperKey = null; renderPaper(); return; }
-  if (e.target.closest("[data-pdesk]")) { toggleDesktop().then(() => { S.paperKey = null; renderPaper(); }); return; }
-  if (e.target.closest("[data-psample]")) { announceTrade(sampleTrade(), true); return; }
+  if (e.target.matches("[data-psound]")) { toggleSound(); renderTop(); return; }
+  if (e.target.matches("[data-pdesk]")) { toggleDesktop().then(renderNotify); return; }
+  if (e.target.closest("[data-live-on]")) { e.target.closest("[data-live-on]").disabled = true; collectorAction("start"); return; }
+  if (e.target.closest("[data-live-restart]")) { e.target.closest("[data-live-restart]").disabled = true; collectorAction("restart"); return; }
+  if (e.target.closest("[data-build]")) { e.target.closest("[data-build]").disabled = true; buildPlan(); return; }
+  if (e.target.closest("[data-intro-close]")) { localStorage.setItem("introSeen", "1"); renderToday(); return; }
+  const al = e.target.closest("[data-alert]");
+  if (al) { const k = al.dataset.alert; S.alertOpen.has(k) ? S.alertOpen.delete(k) : S.alertOpen.add(k); if (S.tab === "today") renderToday(); else renderLive(); return; }
+  const ot = e.target.closest("[data-opentrade]"); if (ot) { openPaperTrade(ot.dataset.opentrade); return; }
+  if (e.target.closest("[data-psample]")) { $("#dlg-notify").close(); announceTrade(sampleTrade(), true); return; }
   const cp = e.target.closest("[data-copy]");
   if (cp) { e.stopPropagation(); copyText(cp.dataset.copy); return; }
   const go = e.target.closest("[data-goto]");
-  if (go) { e.preventDefault(); if (go.closest("#drawer")) { hideDrawer(); history.replaceState(null, ""); } switchTab(go.dataset.goto); return; }
+  if (go) { e.preventDefault(); if (go.closest("#drawer")) { hideDrawer(); history.replaceState(null, ""); } go.closest(".toast")?.remove(); switchTab(go.dataset.goto); return; }
   if (e.target.closest("#tab-more")) { $("#dlg-more").showModal(); return; }
   if (e.target.closest("[data-close-more]") || e.target.id === "dlg-more") { $("#dlg-more").close(); return; }
   const t = e.target.closest("[data-tab]"); if (t) { $("#dlg-more").close(); switchTab(t.dataset.tab); return; }
   const op = e.target.closest("[data-open]");
-  if (op) { e.preventDefault(); $("#dlg-more").close(); ({ settings: openSettings, glossary: openGlossary, phone: openPhone })[op.dataset.open](); return; }
+  if (op) { e.preventDefault(); $("#dlg-more").close(); ({ settings: openSettings, glossary: openGlossary, phone: openPhone, notify: openNotify })[op.dataset.open](); return; }
   const tip = TOUCH && e.target.closest(".stat[title], th[title], .oi-bars [title], .comp [title]");     // no hover on a phone: tap shows the explanation
   if (tip) { toast(esc(tip.title), "", 6000); return; }
   const pc = e.target.closest("[data-pending-cancel]"); if (pc) { e.preventDefault(); cancelPending(); return; }
@@ -1917,22 +1871,20 @@ document.addEventListener("keydown", (e) => {
 $("#drawer-close").onclick = closeDrawer;
 $("#scrim").onclick = closeDrawer;
 $("#settings-form").addEventListener("submit", saveSettings);
-$("#pill-collector").onclick = () => {
-  const running = S.status && S.status.collector && S.status.collector.running;
-  if (!running) return collectorAction("start");
-  if (confirm("Restart the background collector?")) collectorAction("restart");
-};
-if (!localStorage.getItem("introSeen")) $("#intro").classList.remove("hidden");
-$("#intro-close").onclick = () => { localStorage.setItem("introSeen", "1"); $("#intro").classList.add("hidden"); };
+document.addEventListener("toggle", (e) => { const k = e.target.dataset && e.target.dataset.more; if (k) S.more[k] = e.target.open; }, true);      // "more" sections stay as you left them
+$("#pill-collector").onclick = () => (S.status && S.status.collector && S.status.collector.running ? switchTab("health") : collectorAction("start"));
 
 (async function init() {
   if (history.state && history.state.drawer) history.replaceState(null, "");      // reloaded with the details open
   if (!ON_MAC) $$(".on-mac").forEach((b) => b.remove());
   await pollStatus();
+  loadPaper().then(renderTop);
   const want = location.hash.slice(1);
-  switchTab(["live", "paper", "plan", "strategies", "commodities", "track", "logs", "health"].includes(want) ? want : S.status && S.status.market_open ? "live" : "plan");
+  switchTab(VIEWS.includes(want.split("/")[0]) ? want : "today");
   setInterval(pollStatus, 3000);
   setInterval(() => { if (!document.hidden && S.tab === "live") loadLive(); }, 2000);
+  setInterval(() => { if (!document.hidden && S.tab === "today") loadToday(); }, 3000);
+  setInterval(() => { if (!document.hidden && !["today", "paper"].includes(S.tab)) loadPaper().then(() => { renderTop(); S.liveKey = ""; }); }, 15000);     // today's result at the top of every tab
   setInterval(() => { if (!document.hidden && S.tab === "logs") loadLogs(); }, 5000);
   setInterval(() => { if (!document.hidden && S.tab === "paper" && ((S.status && S.status.market_open) || (S.paper && S.paper.day && (S.paper.day.open || []).length))) loadPaper(); }, 3000);
 })();

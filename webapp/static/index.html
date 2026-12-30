@@ -16,46 +16,53 @@
 </head>
 <body>
 <header class="topbar">
-  <div class="brand">
+  <a class="brand" href="#today" data-goto="today" title="Go to Today">
     <svg viewBox="0 0 32 32" width="28" height="28"><rect width="32" height="32" rx="8" fill="#3b82f6"/><path d="M6 22l6-7 5 4 9-11" stroke="white" stroke-width="3" fill="none" stroke-linecap="round" stroke-linejoin="round"/></svg>
-    <div><b>AlgoTrade</b><small>Signals only · you place every trade</small></div>
-  </div>
+    <div><b>AlgoTrade</b><small>Guides you. You place every trade.</small></div>
+  </a>
   <div class="pills">
-    <span id="clock" class="pill"></span>
     <span id="pill-market" class="pill"></span>
-    <button id="pill-collector" class="pill clickable" title="Background collector"></button>
-    <span id="pill-plan" class="pill"></span>
+    <button id="pill-collector" class="pill clickable"></button>
+    <button id="pill-paper" class="pill clickable hidden" data-goto="paper" title="Paper trades today, after charges. Practice money."></button>
+    <button id="pill-plan" class="pill clickable hidden" data-goto="plan"></button>
   </div>
   <div class="actions">
-    <button class="btn ghost" data-open="glossary" title="What do these words mean?">? Help</button>
-    <button class="btn ghost on-mac" data-open="phone" title="Open the dashboard on your phone">📱 Phone</button>
-    <button class="btn ghost" data-open="settings">⚙ Settings</button>
+    <button class="btn ghost" data-open="notify" title="Sound and pop-ups for new alerts and paper trades"><svg class="ic"><use href="#i-bell"/></svg><span id="bell-text">Alerts</span></button>
+    <button class="btn ghost on-mac" data-open="phone" title="Open the dashboard on your phone"><svg class="ic"><use href="#i-phone"/></svg>Phone</button>
+    <button class="btn ghost" data-open="glossary" title="What do these words mean?"><svg class="ic"><use href="#i-help"/></svg>Help</button>
+    <button class="btn ghost" data-open="settings"><svg class="ic"><use href="#i-gear"/></svg>Settings</button>
   </div>
 </header>
 
+<svg width="0" height="0" style="position:absolute" aria-hidden="true"><defs>
+  <symbol id="i-home" viewBox="0 0 24 24"><path d="M4 11l8-7 8 7v8a1 1 0 0 1-1 1h-4v-6H9v6H5a1 1 0 0 1-1-1z"/></symbol>
+  <symbol id="i-live" viewBox="0 0 24 24"><path d="M3 12h4l3-7 4 14 3-7h4"/></symbol>
+  <symbol id="i-paper" viewBox="0 0 24 24"><path d="M6 3h12v18l-3-2-3 2-3-2-3 2zM9 8h6M9 12h6"/></symbol>
+  <symbol id="i-plan" viewBox="0 0 24 24"><path d="M4 6h16v14H4zM4 10h16M8 3v4M16 3v4"/></symbol>
+  <symbol id="i-results" viewBox="0 0 24 24"><path d="M4 20V10M10 20V4M16 20v-7M21 20H3"/></symbol>
+  <symbol id="i-system" viewBox="0 0 24 24"><path d="M3 5h18v11H3zM8 20h8M12 16v4"/></symbol>
+  <symbol id="i-more" viewBox="0 0 24 24"><path d="M4 7h16M4 12h16M4 17h16"/></symbol>
+  <symbol id="i-bell" viewBox="0 0 24 24"><path d="M6 16V11a6 6 0 0 1 12 0v5l2 2H4zM10 21h4"/></symbol>
+  <symbol id="i-phone" viewBox="0 0 24 24"><path d="M7 3h10v18H7zM11 18h2"/></symbol>
+  <symbol id="i-help" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M9.5 9.5a2.5 2.5 0 1 1 3.5 2.3c-.7.3-1 .8-1 1.7M12 17v.1"/></symbol>
+  <symbol id="i-gear" viewBox="0 0 24 24"><path d="M4 8h9M17 8h3M4 16h3M11 16h9"/><circle cx="15" cy="8" r="2"/><circle cx="9" cy="16" r="2"/></symbol>
+</defs></svg>
+
+<!-- "sec" tabs sit behind More on a phone: keep this, MORE_TABS in app.js and #dlg-more in step -->
 <nav class="tabs" id="tabs">
-  <button data-tab="live"><span class="ti">⚡</span> Live<span class="wide"> market</span></button>
-  <button data-tab="paper"><span class="ti">🧾</span> Paper<span class="wide"> trades</span></button>
-  <button data-tab="plan"><span class="ti">🗓</span> <span class="wide">Tomorrow's plan</span><span class="short">Plan</span></button>
-  <button data-tab="strategies"><span class="ti">📐</span> Strategies</button>
-  <button data-tab="commodities" class="sec">🛢 Commodities</button>
-  <button data-tab="track" class="sec">🧪 Track record</button>
-  <button data-tab="logs" class="sec">📜 Logs</button>
-  <button data-tab="health" class="sec">🩺 Health check</button>
-  <button id="tab-more" class="short" aria-haspopup="dialog"><span class="ti">☰</span> More</button>
+  <button data-tab="today"><svg class="ic"><use href="#i-home"/></svg>Today</button>
+  <button data-tab="live"><svg class="ic"><use href="#i-live"/></svg><span>Live<span class="wide"> market</span></span></button>
+  <button data-tab="paper"><svg class="ic"><use href="#i-paper"/></svg><span>Paper<span class="wide"> trades</span></span></button>
+  <button data-tab="plan"><svg class="ic"><use href="#i-plan"/></svg>Plan</button>
+  <button data-tab="track" data-group="results" class="sec"><svg class="ic"><use href="#i-results"/></svg>Past results</button>
+  <button data-tab="health" data-group="system" class="sec"><svg class="ic"><use href="#i-system"/></svg>System</button>
+  <button id="tab-more" class="short" aria-haspopup="dialog"><svg class="ic"><use href="#i-more"/></svg>More</button>
 </nav>
 <div id="offline" class="offline hidden" role="alert"></div>
 
 <main>
-  <div id="intro" class="intro hidden">
-    <div>
-      <b>New here?</b> In the evening, open <b>Tomorrow's plan</b> and click any card to see exactly what to do, where to exit
-      if wrong, where to take profit, and <i>why</i>. Next day, act only if the price actually crosses the entry after 9:30 AM.
-      During market hours, <b>Live market</b> shows breakout alerts with the exact option to buy.
-    </div>
-    <button class="btn small" id="intro-close">Got it</button>
-  </div>
-
+  <div id="subnav" class="subnav hidden"></div>
+  <section id="view-today" class="view"></section>
   <section id="view-live" class="view"></section>
   <section id="view-paper" class="view"></section>
   <section id="view-plan" class="view"></section>
@@ -84,7 +91,7 @@
     <label>Risk per trade (% of capital)<input name="risk_per_trade_pct" type="number" min="0.1" max="100" step="0.1" required></label>
     <label>Suggested daily stop (% of capital)<input name="daily_max_loss_pct" type="number" min="0.1" max="100" step="0.1" required></label>
     <p class="muted" id="settings-calc"></p>
-    <p class="muted small">Quantities are sized so a stop-loss costs about your risk per trade. Outside market hours, changes apply at once and the collector restarts by itself. While the market is open, a bigger capital, risk or daily limit waits until it closes; a smaller one applies at once.</p>
+    <p class="muted small">Quantities are sized so a stop-loss costs about your risk per trade. Outside market hours, changes apply at once and live data restarts by itself. While the market is open, a bigger capital, risk or daily limit waits until it closes; a smaller one applies at once.</p>
     <p class="small" id="settings-lock"></p>
     <fieldset class="switches">
       <legend>What the plan covers</legend>
@@ -111,20 +118,29 @@
   <form method="dialog" class="row end"><button class="btn primary">Close</button></form>
 </dialog>
 
+<dialog id="dlg-notify" class="modal">
+  <h3>Sound and pop-ups</h3>
+  <div id="notify-body"></div>
+  <form method="dialog" class="row end"><button class="btn primary">Done</button></form>
+</dialog>
+
 <!-- phone only: everything that isn't in the bottom menu -->
 <dialog id="dlg-more" class="modal sheet">
-  <button data-tab="commodities">🛢 Commodities</button>
-  <button data-tab="track">🧪 Track record</button>
-  <button data-tab="logs">📜 Logs</button>
-  <button data-tab="health">🩺 Health check</button>
-  <button data-open="settings">⚙ Settings</button>
-  <button data-open="glossary">❓ What do these words mean?</button>
+  <button data-tab="track">Past results</button>
+  <button data-tab="strategies">Classic strategies</button>
+  <button data-tab="commodities">Commodities</button>
+  <button data-tab="health">Health check</button>
+  <button data-tab="logs">Logs</button>
+  <button data-open="notify">Sound and pop-ups</button>
+  <button data-open="settings">Settings</button>
+  <button data-open="glossary">What do these words mean?</button>
   <button class="btn" data-close-more>Close</button>
 </dialog>
 
 <div id="trade-pops" class="trade-pops" aria-live="polite"></div>
 <div id="toasts" class="toasts"></div>
 <script src="/static/vendor/lightweight-charts.standalone.production.js"></script>
+<script src="/static/today.js"></script>
 <script src="/static/app.js"></script>
 </body>
 </html>

@@ -38,7 +38,14 @@ from datetime import datetime, time
 
 import pandas as pd
 
-from .risk import charges
+from .risk import (
+    SLIPPAGE_MIN_TICKS,
+    STOP_SLIP_PCT,
+    TICK,
+    charges,
+    slippage_for,
+    stop_sell_price,
+)
 from .timeutil import IST, is_market_open, now_ist, parse_hhmm
 
 log = logging.getLogger("algotrade.paper")
@@ -51,7 +58,6 @@ DEFAULTS = {"enabled": True, "levels": ["ORB", "PDH", "PDL", "RANGE"], "use_trac
             "stop_after_losses": 2,
             "max_cost_r": 0.5, "breakeven_at_r": 1.0, "book_half": True, "trail_r": 1.0, "target_r": 2.0,
             "protect_rupees": 0, "profit_rupees": 0, "max_lots": 10, "gap_allowance_r": 0.25, "poll_seconds": 3}
-TICK = 0.05                     # option price step on NSE
 
 
 def rupee(v: float) -> str:
@@ -90,9 +96,15 @@ class Rules:
     profit_rupees: float = 0.0             # ₹ up after costs that sells everything (0 = off: the R target only)
     slippage: float = 0.005                # fraction of the premium, each side
     brokerage: float = 20.0                # ₹ per order
+    slippage_floor_ticks: float = 0.0      # slippage is at least this many 0.05 ticks a side (1: a ₹2 option pays 2.5%)
+    stop_slip: float = 0.0                 # replays on candles: a stop hit inside a candle sells this share below it
     limits: bool = True                    # False: take every alert at 1+ lot (the "every alert" comparison)
     enabled: bool = True
     poll_seconds: float = 3.0
+
+    def slip_for(self, entry: float) -> float:
+        """Slippage for an option at `entry`: the share of the premium, or the tick floor if that is bigger."""
+        return slippage_for(entry, self.slippage, self.slippage_floor_ticks)
 
 
 def paper_settings(cfg: dict) -> dict:
@@ -121,6 +133,8 @@ def rules_from(cfg: dict) -> Rules:
         protect_rupees=max(0.0, float(p["protect_rupees"])), profit_rupees=max(0.0, float(p["profit_rupees"])),
         slippage=float(p.get("slippage_pct", at.get("slippage_pct", 0.5))) / 100,
         brokerage=float(p.get("brokerage_per_order", at.get("brokerage_per_order", 20))),
+        slippage_floor_ticks=max(0.0, float(p.get("slippage_min_ticks", at.get("slippage_min_ticks", SLIPPAGE_MIN_TICKS)))),
+        stop_slip=max(0.0, float(p.get("stop_slip_pct", at.get("stop_slip_pct", STOP_SLIP_PCT)))) / 100,
         enabled=bool(p["enabled"]), poll_seconds=max(1.0, float(p["poll_seconds"])))
 
 
@@ -209,8 +223,10 @@ def describe(r: Rules) -> list[str]:
             f"+{r.target_r:g}R, the target, if that comes first)" if r.profit_rupees > 0
             else f"Sells the rest at +{r.target_r:g}R (the target)")
     out.append(f"{sell}, or at {exit_label(r.exit_by)[:-5]}. No new trades after {exit_label(r.last_entry)[:-5]}.")
-    out.append(f"Costs: {r.slippage * 100:.1f}% slippage each way, ₹{r.brokerage:g} per order, STT, exchange charges, "
-               "stamp duty and GST.")
+    tick = (f" (at least {r.slippage_floor_ticks:g} tick{'s' if r.slippage_floor_ticks != 1 else ''} of ₹{TICK:g})"
+            if r.slippage_floor_ticks > 0 else "")
+    out.append(f"Costs: {r.slippage * 100:.1f}% slippage each way{tick}, ₹{r.brokerage:g} per order, STT, exchange "
+               "charges, stamp duty and GST.")
     return out
 
 
@@ -237,6 +253,7 @@ class Position:
     trail_r: float = 1.0
     protect_rs: float = 0.0          # ₹ up after costs that books half and moves the stop to break-even (0: +be_at_r R)
     profit_rs: float = 0.0           # ₹ up after costs that sells everything (0: the target only)
+    stop_slip: float = 0.0           # replays on candles: a stop hit inside a candle sells this share below it
     note: str = ""                   # why it was taken (sizing)
     id: int | None = None
     status: str = "open"
@@ -382,6 +399,10 @@ class Position:
         if self.status == "open":
             self._leg(t, self.qty_open, price, why)
 
+    def _stop_fill(self, low: float) -> float:
+        """Where a stop hit inside a candle sells (replays only: live prices are sold where they are seen)."""
+        return stop_sell_price(self.stop, self.stop_slip, low) if self.stop_slip > 0 else self.stop
+
     def step(self, t: str, o: float, h: float, lo: float, c: float, tick: bool = False) -> None:
         """One price update: a 5-minute option candle (backtest) or a live price (tick=True, o=h=l=c). Cautious
         where a candle can't tell the order: a stop touched in the same candle as the target counts first, and a
@@ -398,7 +419,7 @@ class Position:
         if o >= tgt:
             return self.close(t, tgt, why)
         if lo <= self.stop:
-            return self.close(t, self.stop, self.stop_kind())
+            return self.close(t, self._stop_fill(lo), self.stop_kind())
         before = self.stop
         R = self.r_unit
         trigger = None if self.be_done else self.be_trigger()
@@ -418,7 +439,7 @@ class Position:
         if self.stop > before and c <= self.stop:
             # the stop was raised when the candle reached its high, and the candle closed below it afterwards:
             # the price crossed the new stop after it was set, so it was hit there
-            return self.close(t, self.stop, self.stop_kind())
+            return self.close(t, self._stop_fill(lo), self.stop_kind())
 
     # -- storage --
     def to_row(self) -> dict:
@@ -532,7 +553,8 @@ class Day:
         if not (entry > 0 and 0 < stop < entry and lot > 0):
             return 0, "No valid stop-loss on this alert.", "no_stop"
         worst = max(0.0, stop - r.gap_allowance_r * (entry - stop))      # where a jumped stop-loss might sell
-        one = loss_at_stop(entry, worst, lot, r.slippage, r.brokerage)
+        slip = r.slip_for(entry)
+        one = loss_at_stop(entry, worst, lot, slip, r.brokerage)
         if not r.limits:      # "every alert": sized like the alert cards and the alert test (1 lot at least)
             return max(1, int(r.risk_per_trade // ((entry - stop) * lot))), "Every alert.", "taken"
         if at > r.last_entry:
@@ -572,15 +594,15 @@ class Day:
             return 0, (f"1 lot could lose {rupee(one)}, more than the {rupee(room)} left of today's {rupee(r.daily_max_loss)} "
                        "loss limit (open trades counted at their stop-loss" + (", with the gap allowance" if r.gap_allowance_r > 0 else "")
                        + ")."), "room"
-        cash, cost = r.capital - self.cash_in_use(), entry * (1 + r.slippage) * lot
+        cash, cost = r.capital - self.cash_in_use(), entry * (1 + slip) * lot
         if cost > cash:
             return 0, f"1 lot costs {rupee(cost)}, more than the {rupee(cash)} of your capital not already in a trade.", "cash"
         cap, lots, most = min(r.risk_per_trade, room), 1, r.max_lots or 500
-        while lots < most and loss_at_stop(entry, worst, (lots + 1) * lot, r.slippage, r.brokerage) <= cap \
+        while lots < most and loss_at_stop(entry, worst, (lots + 1) * lot, slip, r.brokerage) <= cap \
                 and (lots + 1) * cost <= cash:
             lots += 1
-        loss = loss_at_stop(entry, stop, lots * lot, r.slippage, r.brokerage)
-        worse = loss_at_stop(entry, worst, lots * lot, r.slippage, r.brokerage)
+        loss = loss_at_stop(entry, stop, lots * lot, slip, r.brokerage)
+        worse = loss_at_stop(entry, worst, lots * lot, slip, r.brokerage)
         return lots, (f"{lots} lot{'s' if lots > 1 else ''}: loses about {rupee(loss)} if the stop-loss is hit"
                       + (f", {rupee(worse)}{jump}" if r.gap_allowance_r > 0 else "")
                       + (f" (the {r.max_lots}-lot cap)" if r.max_lots and lots == r.max_lots else "") + "."), "taken"
@@ -593,17 +615,17 @@ class Day:
         p = Position(underlying=str(sig["underlying"]), kind=str(sig.get("kind") or ""), action=str(sig.get("action") or ""),
                      option=str(sig.get("trading_symbol") or sig.get("option") or ""), lot_size=int(sig["lot_size"]),
                      lots=int(lots), entry=entry, stop0=stop, target=round(entry + r.target_r * (entry - stop), 2),
-                     opened_at=opened_at, day=self.day, exchange=exchange, expiry=expiry, slippage=r.slippage,
+                     opened_at=opened_at, day=self.day, exchange=exchange, expiry=expiry, slippage=r.slip_for(entry),
                      brokerage=r.brokerage, be_at_r=r.breakeven_at_r, book_half=r.book_half and be_on,
                      trail_r=r.trail_r if be_on else 0.0, protect_rs=r.protect_rupees, profit_rs=r.profit_rupees,
-                     note=note)
+                     stop_slip=r.stop_slip, note=note)
         self.taken.append(p)
         return p
 
 
 def round_trip_cost(entry: float, lot: int, r: Rules) -> float:
     """Charges and slippage of buying and selling 1 lot at `entry` (the cost check compares it with 1R)."""
-    return charges(entry * lot, entry * lot, 2, r.brokerage) + 2 * r.slippage * entry * lot
+    return charges(entry * lot, entry * lot, 2, r.brokerage) + 2 * r.slip_for(entry) * entry * lot
 
 
 def takeable(alerts: pd.DataFrame, r: Rules) -> pd.Series:
@@ -1027,8 +1049,11 @@ def _replay(alerts: pd.DataFrame, paths: dict, rules: Rules, walk_forward: bool 
         return taken, skipped
     a = alerts.assign(t_epoch=pd.to_datetime(alerts["time"], utc=True).astype("int64") // 10**9).sort_values("t_epoch")
     days = sorted(a["date"].unique())
+    judged = None                         # the alerts these rules could take, worked out once (not once a day)
+    if walk_forward and rules.use_track_record:
+        judged = a[takeable(a, rules)] if {"entry", "stop_loss", "lot_size"} <= set(a.columns) else a
     for d in days:
-        edge = level_edge(a[a["date"] < d], rules) if (walk_forward and rules.use_track_record) else None
+        edge = level_edge(judged[judged["date"] < d]) if judged is not None else None
         day = Day(rules, d)
         bars: dict[int, list] = {}
         pos: dict[int, int] = {}
@@ -1118,8 +1143,8 @@ def lot_fit(alerts: pd.DataFrame, rules: Rules) -> dict:
     cost, loss = [], []
     for r in alerts.itertuples(index=False):
         lot, e, st = int(r.lot_size), float(r.entry), float(r.stop_loss)
-        cost.append(e * (1 + rules.slippage) * lot)
-        loss.append(loss_at_stop(e, max(0.0, st - rules.gap_allowance_r * (e - st)), lot, rules.slippage, rules.brokerage))
+        cost.append(e * (1 + rules.slip_for(e)) * lot)
+        loss.append(loss_at_stop(e, max(0.0, st - rules.gap_allowance_r * (e - st)), lot, rules.slip_for(e), rules.brokerage))
     c, lo = pd.Series(cost), pd.Series(loss)
     ok_risk, ok_cash = lo <= rules.risk_per_trade, c <= rules.capital
     return {"alerts": len(c), "fit_risk": int(ok_risk.sum()), "fit_cash": int(ok_cash.sum()),
@@ -1141,7 +1166,7 @@ def track_record(store, cfg: dict) -> dict:
     except Exception:
         ran = None
     key = (ran, rules.capital, rules.risk_per_trade, rules.gap_allowance_r, rules.max_cost_r, rules.slippage,
-           rules.brokerage, id(store))
+           rules.slippage_floor_ticks, rules.stop_slip, rules.brokerage, id(store))
     if key not in _track_cache:
         out = {"edge": {}, "lot_fit": {"alerts": 0}}
         if ran:
@@ -1203,7 +1228,7 @@ def paper_test(store, cfg: dict) -> dict:
            "alerts": int(len(alerts)), "days": int(alerts["date"].nunique()), "main": main, "variants": res,
            "what_ifs": tried, "split_day": split, "lot_fit": lot_fit(alerts, rules),
            "risk_per_trade": round(rules.risk_per_trade), "daily_max_loss": round(rules.daily_max_loss),
-           "capital": rules.capital}
+           "capital": rules.capital, "stop_slip_pct": round(rules.stop_slip * 100, 2)}
     _test_cache.clear()
     _test_cache[key] = out
     return out

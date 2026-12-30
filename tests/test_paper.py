@@ -112,6 +112,51 @@ def test_live_ticks_sell_at_the_price_seen():
     assert p.stop == pytest.approx(102.5)
 
 
+# ---- fills like live prices (replays) ----------------------------------------------------------------------
+def test_a_stop_hit_inside_a_candle_sells_below_it_in_replays():
+    """Live prices jump past a stop, so a replay sells 1.5% below it on the tick, but never below the candle's low.
+    A gap still sells at the open, and a live price is sold where it is seen."""
+    slip = replace(RULES, stop_slip=0.015)
+    _, p = take(slip, lots=1)
+    bar(p, 100, 101, 90, 91)                          # through the stop at 94 to 90
+    assert p.reason == "stop-loss" and p.legs[-1]["price"] == 92.55       # 94 less 1.5%, down to the tick
+    assert -p.net() > p.risk_rupees                   # a little more than planned, like live
+    _, p = take(slip, lots=1)
+    bar(p, 100, 101, 93.5, 95)                        # only just through: sold at the low, not below it
+    assert p.legs[-1]["price"] == 93.5
+    _, p = take(slip, lots=1)
+    bar(p, 90, 91, 89, 90)
+    assert p.reason == "stop-loss (gap)" and p.legs[-1]["price"] == 90
+    _, p = take(slip, lots=1)
+    p.step(T0, 93.9, 93.9, 93.9, 93.9, tick=True)
+    assert p.reason == "stop-loss" and p.legs[-1]["price"] == 93.9          # live: the price seen
+    _, p = take(slip, sig={"stop_loss": 97.0}, lots=1)
+    bar(p, 100, 103.1, 99.5, 102)                     # +1R: the stop moves to break-even ...
+    be = p.stop
+    bar(p, 102, 102.2, 99, 99.5, 2)                   # ... and the price falls through it
+    assert p.reason == "break-even stop" and p.legs[-1]["price"] == paper.stop_sell_price(be, 0.015, 99)
+    assert p.legs[-1]["price"] < be and p.net() < 0   # a break-even stop can lose a little, as it did live
+
+
+def test_slippage_is_at_least_one_tick():
+    r = replace(RULES, slippage_floor_ticks=1)
+    assert r.slip_for(100) == pytest.approx(0.005)    # 0.5% of ₹100 is more than a tick
+    assert r.slip_for(2) == pytest.approx(0.025)      # a ₹2 option: one ₹0.05 tick is 2.5%
+    p = Day(r, "2026-12-10").open_position({**SIG, "entry": 2.0, "stop_loss": 1.5}, 1, T0)
+    assert p.slippage == pytest.approx(0.025) and p.fill == pytest.approx(2.05)
+    assert paper.round_trip_cost(2.0, 65, r) > paper.round_trip_cost(2.0, 65, RULES)
+    assert RULES.slip_for(2) == pytest.approx(0.005)  # off unless asked for
+
+
+def test_replays_fill_like_live_by_default(home):  # noqa: F811
+    cfg = config.load_config()
+    r = paper.rules_from(cfg)
+    assert r.stop_slip == pytest.approx(0.015) and r.slippage_floor_ticks == 1
+    assert any("(at least 1 tick of ₹0.05)" in x for x in paper.describe(r))
+    off = paper.rules_from({**cfg, "alert_test": {"stop_slip_pct": 0, "slippage_min_ticks": 0}})
+    assert off.stop_slip == 0 and off.slippage_floor_ticks == 0
+
+
 def test_position_survives_a_round_trip_to_the_database():
     _, p = take(sig={"stop_loss": 97.0}, lots=2)
     bar(p, 100, 103.2, 99.5, 102.5)

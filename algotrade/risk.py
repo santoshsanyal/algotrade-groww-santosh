@@ -1,8 +1,28 @@
 """Position sizing and daily risk guard. Signals only: this project never places orders."""
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from datetime import date
+
+TICK = 0.05                 # option price step on NSE
+STOP_SLIP_PCT = 1.5         # replays: a stop-loss hit inside a 5-minute candle sells this % below the stop
+SLIPPAGE_MIN_TICKS = 1.0    # slippage is at least this many ticks a side (0.5% of a ₹2 option is less than a tick)
+
+
+def stop_sell_price(stop: float, slip: float, low: float | None = None) -> float:
+    """Where a stop-loss hit inside a candle sells in a replay: `slip` (a share) below the stop, on the 0.05 tick,
+    and never below the candle's low when it is known. Live prices jump past a stop: on the first 24 paper trades,
+    stop-losses sold a median 1.8% below the stop and break-even stops 0.9% below."""
+    if slip <= 0:
+        return round(float(stop), 2)
+    px = math.floor(float(stop) * (1 - slip) / TICK + 1e-6) * TICK
+    return round(px if low is None else max(float(low), px), 2)
+
+
+def slippage_for(entry: float, pct_share: float, min_ticks: float = 0.0) -> float:
+    """Slippage as a share of the premium, each side: `pct_share`, or `min_ticks` ticks if that is more."""
+    return max(pct_share, min_ticks * TICK / entry) if entry > 0 else pct_share
 
 
 def charges(buy_value: float, sell_value: float, orders: int = 2, brokerage: float = 20.0) -> float:

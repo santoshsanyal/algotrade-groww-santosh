@@ -1,6 +1,7 @@
 """The web dashboard's API, on demo data built from the fake Groww."""
 import json
 import os
+import re
 import sys
 from datetime import time as dtime
 from pathlib import Path
@@ -45,6 +46,43 @@ def test_pages_served(client):
     assert r.status_code == 200 and "AlgoTrade" in r.text and "app.js" in r.text
     assert client.get("/static/app.js").status_code == 200
     assert client.get("/static/vendor/lightweight-charts.standalone.production.js").status_code == 200
+
+
+def test_page_and_scripts_fit_together(client):
+    """Every tab button leads to a page, every script gets a version (so an update isn't hidden by the browser's
+    cache), and everything that sits behind "More" on a phone is in that menu."""
+    html = client.get("/").text
+    for f in ("app.js", "today.js", "style.css"):
+        assert re.search(rf"/static/{re.escape(f)}\?v=\d+", html), f
+        assert client.get(f"/static/{f}").status_code == 200
+    assert html.index("today.js?v=") < html.index("app.js?v=")               # app.js uses what today.js defines
+    pages = set(re.findall(r'<section id="view-(\w+)"', html))
+    buttons = set(re.findall(r'data-tab="(\w+)"', html))
+    assert buttons <= pages and "today" in buttons
+    js, today = client.get("/static/app.js").text, client.get("/static/today.js").text
+    assert set(re.findall(r'"(\w+)"', re.search(r"const VIEWS = \[(.*?)\]", js).group(1))) == pages
+    more = set(re.findall(r'"(\w+)"', re.search(r"const MORE_TABS = \[(.*?)\]", js).group(1)))
+    assert more == set(re.findall(r'data-tab="(\w+)"', html.split('id="dlg-more"')[1].split("</dialog>")[0]))
+    top = lambda t: set(re.findall(r"^(?:async )?(?:function|const|let) (\w+)", t, re.M))
+    assert not top(js) & top(today)                                         # two scripts, one shared namespace
+
+
+def test_session_times_for_the_today_page(client, monkeypatch):
+    """What "What to do now" is based on: is it a trading day, when does the next session start, and the day's times."""
+    from datetime import timedelta
+
+    from algotrade.timeutil import next_trading_day
+
+    d = client.demo_at
+    ss = client.get("/api/status").json()["session"]
+    assert ss == {"trading_day": True, "next": d.date().isoformat(), "open": "09:15", "alerts_from": "09:30",
+                  "alerts_until": "14:45", "exit_by": "15:10", "close": "15:30"}
+    _clock(monkeypatch, d.replace(hour=16, minute=0))                       # after the close it is the next trading day
+    assert client.get("/api/status").json()["session"]["next"] == next_trading_day(d.date()).isoformat()
+    sat = d + timedelta(days=(5 - d.weekday()) % 7)
+    _clock(monkeypatch, sat.replace(hour=11))
+    ss = client.get("/api/status").json()["session"]
+    assert ss["trading_day"] is False and ss["next"] == next_trading_day(sat.date()).isoformat()
 
 
 def test_status(client):

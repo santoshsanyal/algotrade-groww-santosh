@@ -28,7 +28,7 @@ from pydantic import BaseModel, Field
 from algotrade import backend, config, logview, rule_lock
 from algotrade.instruments import INDEX_NAMES
 from algotrade.storage import Store
-from algotrade.timeutil import is_market_open, now_ist
+from algotrade.timeutil import is_market_open, is_trading_day, next_trading_day, now_ist, parse_hhmm
 from webapp import phone
 
 STATIC = Path(__file__).parent / "static"
@@ -164,12 +164,22 @@ def fast_json(obj) -> Response:
 @app.get("/")
 def index():
     html = (STATIC / "index.html").read_text(encoding="utf-8")
-    for name in ("app.js", "style.css"):      # a new version of the app never runs with an old cached script
+    for name in ("app.js", "today.js", "style.css"):      # a new version of the app never runs with an old cached script
         html = html.replace(f"/static/{name}", f"/static/{name}?v={int((STATIC / name).stat().st_mtime)}")
     return HTMLResponse(html, headers={"Cache-Control": "no-cache"})
 
 
 # ---- status ----------------------------------------------------------------------------
+def session_view(c: dict, now: datetime) -> dict:
+    """Today's trading hours and the next session, so the Today screen can say what to do now (display only)."""
+    s, today = c["session"], now.date()
+    trading = is_trading_day(today, c)
+    ahead = trading and now.time() <= parse_hhmm(s["market_close"])
+    return {"trading_day": trading, "next": (today if ahead else next_trading_day(today, c)).isoformat(),
+            "open": s["market_open"], "alerts_from": "09:30", "alerts_until": s.get("no_new_trades_after", "14:45"),
+            "exit_by": s.get("square_off_by", "15:10"), "close": s["market_close"]}
+
+
 def _paper_events(s: Store, day: str) -> list[dict]:
     """Today's paper trade moments (taken, half booked, stop to break-even, closed) for the popups."""
     from algotrade import paper
@@ -198,7 +208,7 @@ def status():
     last_p = s.query("SELECT id, underlying, option, status, reason, pnl FROM paper_trades WHERE status != 'skipped' "
                      "ORDER BY id DESC LIMIT 1")
     return clean({
-        "now": now.isoformat(), "market_open": is_market_open(c, now),
+        "now": now.isoformat(), "market_open": is_market_open(c, now), "session": session_view(c, now),
         "collector": {"running": bool(pid), "pid": pid, **cstate},
         "plan": {**prep_status(), "plan_date": meta["plan_date"].iloc[0] if not meta.empty else None,
                  "built_at": meta["built_at"].iloc[0] if not meta.empty else None},

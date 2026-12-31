@@ -449,6 +449,7 @@ Log files rotate at 5 MB, so they never fill your disk.
 | Alerts stop when the Mac sleeps | `./start.sh` keeps the Mac awake while it runs, but closing the lid still sleeps it. Keep the lid open and the charger plugged in during market hours. When prices stop anyway, live data logs in to Groww again by itself after about 12 minutes. |
 | The phone can't open the page | Both must be on the same Wi-Fi (not a guest network), the Mac awake and AlgoTrade running. Turn off a VPN on the phone. If macOS asked about incoming connections for Python, it needs **Allow**: System Settings → Network → Firewall. |
 | The phone asks for a code again | On the Mac, click **Phone**, then **Connect another phone**, and type the new code. |
+| The Plan tab says **The plan builder stopped unexpectedly** | The build ended before it finished, for example because AlgoTrade was closed. Live data builds it again after 3:35 PM and after its 6:05 AM fresh start, or click **Rebuild** on the Plan tab. While it builds, the Plan tab says which step it is on and how far it has got. Each request to Groww gives up after 30 seconds and is tried again, so one that never gets an answer can't hold the build. |
 | The plan shows a date two or more days ahead | Tomorrow is a market holiday or a weekend. The plan is always for the next trading day. |
 | Anything else | Open **System**, click **Create report**, then **Copy report**, and paste it into your chat with Claude. The report has no keys in it. |
 

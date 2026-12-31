@@ -18,6 +18,7 @@ from __future__ import annotations
 import logging
 import math
 from datetime import date, datetime, time, timedelta
+from time import monotonic
 
 import pandas as pd
 
@@ -297,6 +298,30 @@ def _status(state: str, message: str, done: int = 0, total: int = 0) -> None:
                                 "pid": os.getpid(), "updated": now_ist().isoformat()}))
 
 
+STATUS_EVERY_S = 15   # a long phase refreshes the build's status this often: the dashboard calls a build whose
+                      # status is 5 minutes old stopped, and the alert test pauses only for a build with a fresh one
+LOG_EVERY_S = 60      # and logs how far it has got this often
+
+
+class _Progress:
+    """Keeps a long phase of the build visible while it runs: its status for the dashboard and the alert test,
+    and a log line about once a minute. `bar` is what the dashboard's progress bar shows meanwhile (after the
+    download it stays full, as it did before)."""
+
+    def __init__(self, what: str, total: int, bar: tuple[int, int] = (0, 0)):
+        self.what, self.total, self.bar = what, total, bar
+        self.status_at = self.log_at = monotonic()
+
+    def __call__(self, done: int) -> None:
+        now = monotonic()
+        if now - self.status_at >= STATUS_EVERY_S:
+            _status("running", f"{self.what} ({done}/{self.total}) ...", *self.bar)
+            self.status_at = now
+        if now - self.log_at >= LOG_EVERY_S:
+            log.info("%s: %d of %d done.", self.what, done, self.total)
+            self.log_at = now
+
+
 # ---- errors, retries ----------------------------------------------------------
 PLAIN = {
     "rate_limit": "Groww said 'too many requests' (rate limit)",
@@ -439,7 +464,8 @@ def commodity_universe(instruments: pd.DataFrame, today: date) -> pd.DataFrame:
                          "has_options": m["underlying_symbol"].isin(opt_names)}).reset_index(drop=True)
 
 
-def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter, store=None) -> pd.DataFrame:
+def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter, store=None,
+                      bar: tuple[int, int] = (0, 0)) -> pd.DataFrame:
     """Nearest MCX futures per commodity, analysed like any other chart. Best effort: Groww's docs say
     MCX trading isn't available via the API yet; if its data is refused we say so and skip."""
     cu = commodity_universe(inst, now.date())
@@ -447,7 +473,9 @@ def build_commodities(groww, inst: pd.DataFrame, now: datetime, limiter, store=N
         log.info("No MCX commodity contracts in Groww's instrument list; skipping commodities.")
         return pd.DataFrame()
     rows, fails = [], 0
-    for r in cu.itertuples(index=False):
+    progress = _Progress("Analysing MCX commodities", len(cu), bar)
+    for k, r in enumerate(cu.itertuples(index=False), 1):
+        progress(k)
         try:
             df = fetch_fno_daily(groww, r.groww_symbol or f"MCX-{r.contract}", "MCX", r.segment or "COMMODITY",
                                  now, limiter, days=179)
@@ -841,7 +869,9 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
                                     PLAIN[classify_error(e)])
             return build_fno_row(sym, a, ctx, info[sym].get("lot_size"), atm_prem, spreads, cfg, fv)
 
-        for sym, df in daily.items():
+        progress = _Progress("Analysing every symbol", len(daily), (total, total))
+        for i, (sym, df) in enumerate(daily.items(), 1):
+            progress(i)
             try:
                 if df is None or df.empty:
                     skip(sym, "download", "Groww returned no daily candles")
@@ -883,7 +913,7 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         commodities = pd.DataFrame()
         if cfg["universe"].get("commodities", False):
             _status("running", "Analysing MCX commodities ...", total, total)
-            commodities = build_commodities(groww, inst, now, limiter, store)
+            commodities = build_commodities(groww, inst, now, limiter, store, bar=(total, total))
 
         from .mood import advice, market_mood, tilt
 
@@ -905,7 +935,10 @@ def run(groww=None, store=None, cfg=None, limiter=None) -> date:
         liquid = sorted((s for s in analysed if s not in INDEX_NAMES and s not in etf_syms),
                         key=lambda s: -(analysed[s].get("turnover_cr") or 0))[: cfg["shares"]["backtest_symbols"]]
         trades = []
-        for s in [x for x in ("NIFTY", "BANKNIFTY") if x in daily] + liquid:
+        tested = [x for x in ("NIFTY", "BANKNIFTY") if x in daily] + liquid
+        progress = _Progress("Measuring the setups' track record on past data", len(tested), (total, total))
+        for k, s in enumerate(tested, 1):
+            progress(k)
             try:
                 for t in backtest_symbol(daily[s], bench if s != "NIFTY" else None, cfg["shares"]["backtest_days"]):
                     trades.append({**t, "symbol": s})

@@ -81,7 +81,7 @@ Start the app once in the morning with `./start.sh` and leave it running all day
 | 3:30 PM | Market closes | Review what happened |
 | From 3:35 PM | Builds the plan for the next trading day by itself. The first build on your account can take 15 to 25 minutes; later evenings are quicker | Open **Plan** once the Today tab says it is ready, and shortlist ideas |
 
-The app knows NSE holidays for 2026, so it skips them and builds the plan for the next real trading day.
+The app knows NSE holidays for 2026 and 2027, so it skips them and builds the plan for the next real trading day.
 
 ## Finding your way around
 

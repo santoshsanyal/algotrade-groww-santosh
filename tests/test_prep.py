@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -45,6 +45,11 @@ def test_trading_calendar_and_settled_close():
     assert not is_trading_day(date(2026, 12, 25)) and not is_trading_day(date(2026, 12, 12))   # holiday, Saturday
     assert next_trading_day(date(2026, 12, 24)) == date(2026, 12, 28)
     assert prev_trading_day(date(2026, 12, 28)) == date(2026, 12, 24)
+    # 2027 from NSE's circular: New Year's Day trades; Holi and the Ambedkar Jayanti / Ram Navami pair don't
+    assert is_trading_day(date(2027, 1, 1)) and not is_trading_day(date(2027, 3, 22))
+    assert next_trading_day(date(2027, 4, 13)) == date(2027, 4, 16)
+    days = [date(2027, 1, 1) + timedelta(days=k) for k in range(365)]
+    assert sum(d.weekday() < 5 and not is_trading_day(d) for d in days) == 10    # NSE's 10 weekday holidays
     at = lambda *a: datetime(*a, tzinfo=IST)  # noqa: E731
     # the latest finished session: today only once it has closed
     assert last_settled_close(at(2026, 12, 10, 15, 36)).date() == date(2026, 12, 10)

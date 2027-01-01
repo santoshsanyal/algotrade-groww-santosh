@@ -6,14 +6,15 @@ from zoneinfo import ZoneInfo
 
 IST = ZoneInfo("Asia/Kolkata")
 
-# NSE trading holidays (equity and F&O). 2026: NSE circular 212/2025 of 12 Dec 2025.
-# 2027: only the fixed-date ones so far (Republic Day, Good Friday, Ambedkar Jayanti); NSE publishes the full
-# 2027 list in mid-December 2026. Add more under `session: holidays:` in config.yaml (YYYY-MM-DD).
+# NSE trading holidays (equity and F&O). 2026: NSE circular 212/2025 of 12 Dec 2025. 2027: NSE F&O circular
+# 179/2026 of 22 Dec 2026 (the 10 weekday holidays; 29 Oct, Diwali, has only a short Muhurat session).
+# Add more under `session: holidays:` in config.yaml (YYYY-MM-DD).
 NSE_HOLIDAYS = {
     "2026-01-26", "2026-03-03", "2026-03-26", "2026-03-31", "2026-04-03", "2026-04-14", "2026-05-01",
     "2026-05-28", "2026-06-26", "2026-09-14", "2026-10-02", "2026-10-20", "2026-11-10", "2026-11-24",
     "2026-12-25",
-    "2027-01-26", "2027-03-26", "2027-04-14",
+    "2027-01-26", "2027-03-10", "2027-03-22", "2027-03-26", "2027-04-14", "2027-04-15", "2027-04-19",
+    "2027-05-17", "2027-06-16", "2027-10-29",
 }
 
 

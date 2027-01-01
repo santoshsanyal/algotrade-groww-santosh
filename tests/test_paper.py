@@ -737,6 +737,66 @@ def test_paper_trading_off_takes_nothing(home):  # noqa: F811
     assert store.paper_rows().empty
 
 
+class _Clocks:
+    """The wall clock and the monotonic clock: while the computer sleeps, only the wall clock moves."""
+
+    def __init__(self):
+        self.wall, self.mono = 1_000_000.0, 500.0
+
+    def run(self, s):
+        self.wall, self.mono = self.wall + s, self.mono + s
+
+    def sleep(self, s):
+        self.wall += s
+
+
+def _clocked(home, **paper_cfg):  # noqa: F811
+    pt, store, _ = _trader(home, **paper_cfg)
+    c = _Clocks()
+    pt._wall, pt._mono = (lambda: c.wall), (lambda: c.mono)
+    pt.watch_clock()                                                     # the first reading
+    return pt, store, c
+
+
+def test_no_new_paper_trades_right_after_the_computer_wakes(home):  # noqa: F811
+    """On 1 Jan 2027 the Mac slept all day with its lid shut, waking for 45 seconds about once an hour. Every paper
+    trade opened in one of those wake-ups, on alerts that compared prices across the gap, and nothing watched them."""
+    day = datetime(2026, 12, 10, tzinfo=IST).date()
+    pt, store, c = _clocked(home)
+    c.run(30)
+    c.sleep(3600)                                                        # lid shut for an hour
+    c.run(5)
+    assert pt.on_card(dict(SIG), expiry="2026-12-15", now=_at(day, 12, 54)) is None
+    skip = store.paper_rows(statuses=("skipped",)).iloc[0]
+    assert "asleep until 12:54 PM" in skip["reason"] and json.loads(skip["data"])["code"] == "asleep"
+    assert paper._skip_counts([{"code": "asleep"}])[0]["label"] == paper.SKIP_LABELS["asleep"]
+    c.run(14 * 60)
+    assert pt.on_card(dict(SIG), expiry="2026-12-15", now=_at(day, 13, 8)) is None        # still waiting
+    c.run(2 * 60)
+    p = pt.on_card(dict(SIG), expiry="2026-12-15", now=_at(day, 13, 10))                   # 16 minutes awake
+    assert p is not None and p.unwatched_min == 0
+
+
+def test_a_trade_open_while_the_computer_slept_is_marked(home):  # noqa: F811
+    day = datetime(2026, 12, 10, tzinfo=IST).date()
+    pt, store, c = _clocked(home)
+    p = pt.on_card(dict(SIG), expiry="2026-12-15", now=_at(day, 10, 1))
+    c.run(60)
+    c.sleep(47 * 60)
+    c.run(3)
+    assert pt.watch_clock(_at(day, 10, 49)) == pytest.approx(47 * 60)
+    assert p.unwatched_min == 47.0 and pt.woke_at == _at(day, 10, 49)
+    saved = paper.Position.from_json(store.paper_rows(statuses=("open",)).iloc[0]["data"])
+    assert saved.unwatched_min == 47.0                                   # kept through a restart
+    c.run(10)
+    c.sleep(30)                                                          # a short pause isn't sleep
+    c.run(1)
+    assert pt.watch_clock(_at(day, 10, 50)) == 0 and p.unwatched_min == 47.0
+    view = paper.account_view(store, pt.cfg, now=_at(day, 11, 0))
+    assert view["day"]["unwatched"] == 1 and view["day"]["open"][0]["unwatched_min"] == 47.0
+    assert view["history"]["unwatched"] == 1
+
+
 def test_collector_offers_every_alert_to_paper_trading(collector):  # noqa: F811
     c, g = collector()
     assert c.paper is not None

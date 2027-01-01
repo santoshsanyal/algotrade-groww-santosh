@@ -255,7 +255,7 @@ The test also says how many past alerts **1 lot would fit** at your limits, and 
 
 **With a small account, check that 1 lot fits.** With ₹10,000 of capital, 1% risk per trade is ₹100, and almost no index option lot fits: a NIFTY lot (65) with a ₹5 premium stop already risks about ₹450 with slippage and charges, and many stock option lots cost more than ₹10,000. The tab then shows most alerts as "1 lot could lose about ₹… at the stop-loss, more than your risk per trade". That is the rule working. Keep the daily loss limit at 2 to 3 times the risk per trade. To judge the rules on paper, you can set a bigger pretend capital in Settings and read the results in R; before real money, a trade still has to fit your real capital.
 
-Paper trading needs live data on during market hours (it starts with the dashboard). If the app isn't running at 3:10 PM, an open paper trade is closed at its last seen price when the app next starts, and marked so.
+Paper trading needs live data on during market hours (it starts with the dashboard). If the app isn't running at 3:10 PM, an open paper trade is closed at its last seen price when the app next starts, and marked so. If the computer sleeps, nothing watches the open trades. Each trade that was open then is marked **not watched for N min while the computer slept**, and the Paper trades tab says how many on that day were. New paper trades wait 15 minutes after the computer wakes, because an alert right after waking can compare prices across the gap. Keep the computer awake and plugged in from 9:15 AM to 3:30 PM.
 
 ## Plan: ideas for the next trading day
 

@@ -1463,7 +1463,7 @@ function paperTradeDetail(p) {
       ${kv("Break-even price", `₹${fmt(p.be_price)} <span class="muted small">gets the money paid and charges back</span>`)}
       ${open ? kv("Now", `₹${fmt(p.last_price)} <span class="muted small">at ${timeIST(p.last_time)}</span>`) :
         kv("Sold at", `${p.exit_avg != null ? "₹" + fmt(p.exit_avg) + (p.legs.length > 1 ? " average" : "") : "–"} <span class="muted small">${p.closed_at ? "at " + timeIST(p.closed_at) : ""}</span>`)}
-      ${kv("How it ended", open ? "still open" : esc(p.reason), open ? "muted" : p.net >= 0 ? "up" : "down")}
+      ${kv("How it ended", (open ? "still open" : esc(p.reason)) + (unwatchedText(p) ? " " + unwatchedHTML(p, "· ") : ""), open ? "muted" : p.net >= 0 ? "up" : "down")}
     </div>
     ${legs ? `<table class="mini"><thead><tr><th>Sold</th><th>Qty</th><th>Price</th><th>Value</th><th>Why</th></tr></thead><tbody>${legs}</tbody></table>` : ""}
     ${moves ? `<ul class="why">${moves}</ul>` : ""}
@@ -1480,7 +1480,7 @@ function paperTradesTable(list, max = 400) {
       <td class="pc-sym"><b data-sym="${esc(p.underlying)}" data-sym-link="1" class="link" title="Open the chart">${esc(p.underlying)}</b> <span class="${isCall(p.action) ? "up" : "down"}">${isCall(p.action) ? "Call" : "Put"}</span><div class="muted small">${esc(p.level_name)}</div></td>
       <td class="n pc-x">${plural(p.lots, "lot")}</td><td class="n pc-x">₹${fmt(p.entry)}</td>
       <td class="n pc-x">${p.status === "open" ? `<span class="muted">now ₹${fmt(p.last_price)}</span>` : p.exit_avg != null ? "₹" + fmt(p.exit_avg) : "–"}</td>
-      <td class="pc-end">${p.status === "open" ? "Still open" : esc(cap(reasonText(p.reason)))}${(p.legs || []).length > 1 ? `<div class="muted small">half sold earlier</div>` : ""}</td>
+      <td class="pc-end">${p.status === "open" ? "Still open" : esc(cap(reasonText(p.reason)))}${(p.legs || []).length > 1 ? `<div class="muted small">half sold earlier</div>` : ""}${unwatchedText(p) ? `<div>${unwatchedHTML(p)}</div>` : ""}</td>
       <td class="n pc-net"><b class="${pnlCls(p.net)}">${signedRupee(p.net)}</b><div class="muted small" title="In multiples of the planned loss">${rText(p.r)}</div></td></tr>${on ? `<tr class="pt-open"><td colspan="7">${paperTradeDetail(p)}</td></tr>` : ""}`; }).join("")}</tbody></table></div>`;
 }
 function togglePaperTrade(k) {
@@ -1654,8 +1654,9 @@ function renderPaper() {
     : !c.running ? `<div class="notice bad">Live data is off, so no paper trade can be taken or closed. <button class="btn small" data-live-on>Turn on live data</button></div>`
     : D.is_today && D.stopped && market ? `<div class="notice">${esc(D.stopped)}</div>` : "";
   const warn = (P.warnings || []).length ? `<a class="notice" href="#paper/rules" data-goto="paper/rules">${plural(P.warnings.length, "thing")} to check in your paper rules</a>` : "";
+  const slept = D.unwatched ? `<div class="notice">${D.unwatched === 1 ? "1 trade on this day was" : `${fmt0(D.unwatched)} trades on this day were`} open while the computer slept, so nothing watched ${D.unwatched === 1 ? "its" : "their"} stop-loss or target. ${D.unwatched === 1 ? "Its result isn't" : "Their results aren't"} what a watched trade would show. Keep the computer awake and plugged in during market hours.</div>` : "";
   const head = (h, t) => `<div class="page-head"><div><h2>${h}</h2><div class="muted">${t}</div></div></div>`;
-  const today = () => `${head(D.is_today ? "Paper trades today" : `Paper trades on ${esc(niceDate(D.day))}`, "Practice with live prices. No order is ever sent to Groww.")}${state}${warn}${pendingHTML(P.pending)}${dayTiles(P)}
+  const today = () => `${head(D.is_today ? "Paper trades today" : `Paper trades on ${esc(niceDate(D.day))}`, "Practice with live prices. No order is ever sent to Groww.")}${state}${slept}${warn}${pendingHTML(P.pending)}${dayTiles(P)}
     <div class="block"><div class="block-head"><h3>Open now <span class="count">${fmt0((D.open || []).length)}</span></h3></div>
       ${(D.open || []).length ? D.open.map(paperPosHTML).join("") : `<div class="panel empty small">No open trade.${P.enabled && market ? " When an alert passes your rules, it is bought here at the alert's price." : ""}</div>`}</div>
     ${(D.closed || []).length ? `<div class="block"><div class="block-head"><h3>Closed <span class="count">${fmt0(D.closed.length)}</span></h3></div>${paperTradesTable(D.closed)}</div>` : ""}

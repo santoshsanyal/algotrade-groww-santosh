@@ -81,7 +81,7 @@ Start the app once in the morning with `./start.sh` and leave it running all day
 | 3:30 PM | Market closes | Review what happened |
 | From 3:35 PM | Builds the plan for the next trading day by itself. The first build on your account can take 15 to 25 minutes; later evenings are quicker | Open **Plan** once the Today tab says it is ready, and shortlist ideas |
 
-The app knows NSE holidays for 2026, so it skips them and builds the plan for the next real trading day.
+The app knows NSE holidays for 2026 and 2027, so it skips them and builds the plan for the next real trading day.
 
 ## Finding your way around
 
@@ -255,7 +255,7 @@ The test also says how many past alerts **1 lot would fit** at your limits, and 
 
 **With a small account, check that 1 lot fits.** With ₹10,000 of capital, 1% risk per trade is ₹100, and almost no index option lot fits: a NIFTY lot (65) with a ₹5 premium stop already risks about ₹450 with slippage and charges, and many stock option lots cost more than ₹10,000. The tab then shows most alerts as "1 lot could lose about ₹… at the stop-loss, more than your risk per trade". That is the rule working. Keep the daily loss limit at 2 to 3 times the risk per trade. To judge the rules on paper, you can set a bigger pretend capital in Settings and read the results in R; before real money, a trade still has to fit your real capital.
 
-Paper trading needs live data on during market hours (it starts with the dashboard). If the app isn't running at 3:10 PM, an open paper trade is closed at its last seen price when the app next starts, and marked so.
+Paper trading needs live data on during market hours (it starts with the dashboard). If the app isn't running at 3:10 PM, an open paper trade is closed at its last seen price when the app next starts, and marked so. If the computer sleeps, nothing watches the open trades. Each trade that was open then is marked **not watched for N min while the computer slept**, and the Paper trades tab says how many on that day were. New paper trades wait 15 minutes after the computer wakes, because an alert right after waking can compare prices across the gap. Keep the computer awake and plugged in from 9:15 AM to 3:30 PM.
 
 ## Plan: ideas for the next trading day
 
@@ -449,6 +449,7 @@ Log files rotate at 5 MB, so they never fill your disk.
 | Alerts stop when the Mac sleeps | `./start.sh` keeps the Mac awake while it runs, but closing the lid still sleeps it. Keep the lid open and the charger plugged in during market hours. When prices stop anyway, live data logs in to Groww again by itself after about 12 minutes. |
 | The phone can't open the page | Both must be on the same Wi-Fi (not a guest network), the Mac awake and AlgoTrade running. Turn off a VPN on the phone. If macOS asked about incoming connections for Python, it needs **Allow**: System Settings → Network → Firewall. |
 | The phone asks for a code again | On the Mac, click **Phone**, then **Connect another phone**, and type the new code. |
+| The Plan tab says **The plan builder stopped unexpectedly** | The build ended before it finished, for example because AlgoTrade was closed. Live data builds it again after 3:35 PM and after its 6:05 AM fresh start, or click **Rebuild** on the Plan tab. While it builds, the Plan tab says which step it is on and how far it has got. Each request to Groww gives up after 30 seconds and is tried again, so one that never gets an answer can't hold the build. |
 | The plan shows a date two or more days ahead | Tomorrow is a market holiday or a weekend. The plan is always for the next trading day. |
 | Anything else | Open **System**, click **Create report**, then **Copy report**, and paste it into your chat with Claude. The report has no keys in it. |
 

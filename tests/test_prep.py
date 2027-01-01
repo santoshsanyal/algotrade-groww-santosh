@@ -1,5 +1,5 @@
 import json
-from datetime import datetime
+from datetime import datetime, timedelta
 
 import numpy as np
 import pandas as pd
@@ -45,6 +45,11 @@ def test_trading_calendar_and_settled_close():
     assert not is_trading_day(date(2026, 12, 25)) and not is_trading_day(date(2026, 12, 12))   # holiday, Saturday
     assert next_trading_day(date(2026, 12, 24)) == date(2026, 12, 28)
     assert prev_trading_day(date(2026, 12, 28)) == date(2026, 12, 24)
+    # 2027 from NSE's circular: New Year's Day trades; Holi and the Ambedkar Jayanti / Ram Navami pair don't
+    assert is_trading_day(date(2027, 1, 1)) and not is_trading_day(date(2027, 3, 22))
+    assert next_trading_day(date(2027, 4, 13)) == date(2027, 4, 16)
+    days = [date(2027, 1, 1) + timedelta(days=k) for k in range(365)]
+    assert sum(d.weekday() < 5 and not is_trading_day(d) for d in days) == 10    # NSE's 10 weekday holidays
     at = lambda *a: datetime(*a, tzinfo=IST)  # noqa: E731
     # the latest finished session: today only once it has closed
     assert last_settled_close(at(2026, 12, 10, 15, 36)).date() == date(2026, 12, 10)
@@ -179,6 +184,31 @@ def test_prep_run_end_to_end(monkeypatch, tmp_path):
     assert store.plan_table("plan_strategy_meta").iloc[0]["symbols"] == 2
     # second run uses the cache and still works
     run(FakeGroww(), store, cfg, RateLimiter(10**6, 10**7))
+
+
+def test_long_phases_keep_the_status_fresh(monkeypatch, tmp_path, caplog):
+    """After the download, the build left its status unchanged until it ended. On 31 Dec 2026 its analysis ran for
+    hours: the dashboard said the build had stopped, and the alert test, which pauses only for a build whose status
+    is fresh, would have run beside it on the same Groww rate limit."""
+    import logging
+
+    import algotrade.config as c
+    from algotrade import prep
+    monkeypatch.setattr(c, "ROOT", tmp_path)
+    monkeypatch.setattr(prep, "STATUS_EVERY_S", 0)
+    monkeypatch.setattr(prep, "LOG_EVERY_S", 0)
+    seen, real = [], prep._status
+    monkeypatch.setattr(prep, "_status", lambda *a: (seen.append(a), real(*a)))
+    cfg = {**CFG, "shares": {**CFG["shares"], "min_turnover_cr": 0, "backtest_days": 20}}
+    with caplog.at_level(logging.INFO, logger=prep.log.name):
+        run(FakeGroww(), Store(tmp_path / "m.db"), cfg, RateLimiter(10**6, 10**7))
+    analysing = [a for a in seen if a[1].startswith("Analysing every symbol (")]
+    n = len(analysing)
+    assert n >= 3 and analysing[-1][1] == f"Analysing every symbol ({n}/{n}) ..."
+    assert all(a[0] == "running" and a[2] == a[3] > 0 for a in analysing)   # the progress bar stays full, as before
+    assert any(a[1].startswith("Measuring the setups' track record on past data (") for a in seen)
+    assert f"Analysing every symbol: {n} of {n} done." in caplog.text
+    assert seen[-1][0] == "done"
 
 
 def test_prep_run_forbidden(monkeypatch, tmp_path):

@@ -33,8 +33,9 @@ import json
 import logging
 import math
 import threading
+import time as _clock
 from dataclasses import asdict, dataclass, field, fields, replace
-from datetime import datetime, time
+from datetime import datetime, time, timedelta
 
 import pandas as pd
 
@@ -67,6 +68,11 @@ def rupee(v: float) -> str:
 def exit_label(t: time) -> str:
     """'3:10 PM exit' (the same words as the alert test)."""
     return f"{t.hour % 12 or 12}:{t.minute:02d} {'PM' if t.hour >= 12 else 'AM'} exit"
+
+
+SLEEP_MIN_S = 60     # the wall clock ran this much further than the monotonic clock: the computer slept
+WAKE_WAIT_MIN = 15   # after a sleep, new paper trades wait this long: an alert right after waking can compare prices
+                     # across the gap, and a trade needs its stop-loss and target watched from the start
 
 
 # ---- rules ------------------------------------------------------------------------------------------------
@@ -267,6 +273,7 @@ class Position:
     closed_at: str | None = None
     last_price: float | None = None
     last_time: str | None = None
+    unwatched_min: float = 0.0       # minutes it was open while the computer slept: no stop-loss or target watched
 
     def __post_init__(self):
         if self.qty_open < 0:
@@ -722,6 +729,9 @@ class PaperTrader:
         self.edge: dict = {}
         self._chain_at: dict[int, float] = {}
         self._price_misses: dict[int, int] = {}
+        self.woke_at: datetime | None = None         # when the computer last woke from sleep (see watch_clock)
+        self._clocks: tuple[float, float] | None = None
+        self._wall, self._mono = _clock.time, _clock.monotonic   # tests pass their own clocks
         try:
             self.edge = level_edge(priced_alerts(store, cfg), self.rules)
         except Exception as e:
@@ -773,6 +783,37 @@ class PaperTrader:
         except Exception as e:
             log.warning("Paper trading: could not save a paper trade (%s).", e)
 
+    # -- the computer sleeping --
+    def watch_clock(self, now: datetime | None = None) -> float:
+        """Notice the computer sleeping: the wall clock runs on through sleep, the monotonic clock doesn't (macOS and
+        Linux). Trades open across a sleep are marked, because nothing watched their stop-loss or target, and new
+        trades wait WAKE_WAIT_MIN after it wakes. Returns the seconds slept since the last call."""
+        with self.lock:
+            wall, mono = self._wall(), self._mono()
+            last, self._clocks = self._clocks, (wall, mono)
+            slept = (wall - last[0]) - (mono - last[1]) if last else 0.0
+            if slept < SLEEP_MIN_S:
+                return 0.0
+            now = now or now_ist()
+            self.woke_at = now
+            opens = self.book.open() if self.book else []
+            for p in opens:
+                p.unwatched_min = round(p.unwatched_min + slept / 60, 1)
+                self._save(p)
+        if opens or is_market_open(self.cfg, now):     # quiet about sleeps overnight
+            log.warning("PAPER: the computer was asleep for %.0f minutes, until %s.%s New paper trades wait %d minutes.",
+                        slept / 60, now.strftime("%H:%M"),
+                        f" Nothing watched the {len(opens)} open trade(s) meanwhile." if opens else "", WAKE_WAIT_MIN)
+        return slept
+
+    def _just_woke(self, now: datetime) -> str:
+        """Why a new trade waits, if the computer woke from sleep less than WAKE_WAIT_MIN ago."""
+        if self.woke_at is None or now - self.woke_at >= timedelta(minutes=WAKE_WAIT_MIN):
+            return ""
+        at = self.woke_at.time()
+        return (f"The computer was asleep until {at.hour % 12 or 12}:{at.minute:02d} {'PM' if at.hour >= 12 else 'AM'}. "
+                f"New paper trades wait {WAKE_WAIT_MIN} minutes after it wakes, so that prices are watched without gaps.")
+
     # -- alerts --
     def on_card(self, card: dict, exchange: str = "NSE", expiry: str | None = None,
                 now: datetime | None = None) -> Position | None:
@@ -781,8 +822,10 @@ class PaperTrader:
             return None
         now = now or now_ist()
         with self.lock:
+            self.watch_clock(now)        # an alert can arrive before the paper loop notices the computer woke
             day = self._day(now)
-            lots, why, code = day.decide(card, now.time(), self.edge)
+            woke = self._just_woke(now)
+            lots, why, code = (0, woke, "asleep") if woke else day.decide(card, now.time(), self.edge)
             if not lots:
                 row = {"day": day.day, "time": now.isoformat(), "underlying": card.get("underlying"),
                        "kind": card.get("kind"), "action": card.get("action"), "option": card.get("trading_symbol"),
@@ -900,6 +943,7 @@ class PaperTrader:
         while not stop.is_set():
             try:
                 now = now_ist()
+                self.watch_clock(now)
                 if self.enabled and (is_market_open(self.cfg, now) or (self.book and self.book.open())):
                     self.poll_once(now)
             except Exception as e:
@@ -1012,11 +1056,13 @@ def account_view(store, cfg: dict, now: datetime | None = None, limit: int = 500
                 "open_pnl": round(sum(p.net() for p in open_) , 2), "worst_case": round(book.worst_case(), 2),
                 "room": round(book.room(), 2), "trades": len(book.taken), "stopped": book.stopped(),
                 "loss_streak": book.loss_streak(),
+                "unwatched": sum(1 for p in book.taken if p.unwatched_min > 0),
                 "open": [dict(p.view(), stale=getattr(p, "stale", "")) for p in open_],
                 "closed": [p.view() for p in sorted(closed_today, key=lambda p: str(p.closed_at), reverse=True)],
                 "skipped": [x for x in skipped if x["day"] == shown][::-1]},
         "history": {**{k: v for k, v in s.items()},
                     "skipped": len(skipped),
+                    "unwatched": sum(1 for p in taken if p.unwatched_min > 0),
                     "trades_list": [p.view() for p in sorted(taken, key=lambda p: str(p.opened_at), reverse=True)][:limit],
                     "skipped_list": skipped[::-1][:limit],
                     "skip_reasons": _skip_counts(skipped)},
@@ -1029,7 +1075,7 @@ SKIP_LABELS = {"late": "After the last entry time", "level": "Level not in your 
                "max_trades": "Trades per day used up", "max_open": "A trade was already open",
                "symbol": "Already traded that symbol", "costs": "Charges too big for the risk",
                "lot_risk": "1 lot risks more than your limit", "room": "Not enough of the daily limit left",
-               "cash": "Not enough capital for 1 lot"}
+               "cash": "Not enough capital for 1 lot", "asleep": "The computer had just woken from sleep"}
 
 
 def _skip_counts(skipped: list[dict]) -> list[dict]:

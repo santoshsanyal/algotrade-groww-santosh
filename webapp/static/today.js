@@ -29,7 +29,11 @@ const plural = (n, one, many) => `${fmt0(n)} ${Number(n) === 1 ? one : many || o
 const LEVEL_SHORT = { ORB: "Opening range", PDH: "Yesterday's high", PDL: "Yesterday's low", RANGE: "Tight 1-hour range", MOVE: "Fast move" };
 const SKIP_SHORT = { late: "too late in the day", level: "this alert type is off", track: "this type lost money in tests", no_stop: "no valid stop-loss",
   daily_limit: "daily loss limit reached", streak: "stopped after losses in a row", max_trades: "no trades left today", max_open: "another trade was open",
-  symbol: "already traded this stock", costs: "charges too high", lot_risk: "1 lot risks too much", room: "daily limit nearly used", cash: "1 lot costs too much" };
+  symbol: "already traded this stock", costs: "charges too high", lot_risk: "1 lot risks too much", room: "daily limit nearly used", cash: "1 lot costs too much",
+  asleep: "the computer had just woken" };
+// A trade open while the computer slept: nothing watched its stop-loss or target meanwhile (both tabs use these).
+const unwatchedText = (p) => (p && p.unwatched_min > 0 ? `not watched for ${Math.round(p.unwatched_min)} min while the computer slept` : "");
+const unwatchedHTML = (p, lead = "") => (unwatchedText(p) ? `<span class="small" style="color:var(--amber)">${lead}${unwatchedText(p)}</span>` : "");
 
 // ---------- alerts ----------
 const alertKey = (a) => `${a.time}|${a.trading_symbol}|${a.kind || ""}`;
@@ -64,7 +68,7 @@ function alertHTML(a) {
       <div class="lv t"><div class="k">Target</div><div class="v num">₹${fmt(a.target)}</div></div></div>
     <div class="fact-line"><span>${plural(a.lots, "lot")} of ${fmt0(a.lot_size)}</span><span>Costs about <b>${rupee(a.entry * a.lots * a.lot_size)}</b></span>
       <span class="${over ? "down" : ""}">Loses about <b>${rupee(a.risk_rupees)}</b> at the stop-loss${over ? `, over your ${rupee(limit)} limit` : ""}</span><span>Sell by ${hm12(a.exit_by)}</span></div>
-    ${d ? `<div class="verdict ${d.trade ? "" : "skip"}">${d.trade ? `Taken as a paper trade: <b class="${pnlCls(d.trade.net)}">${signedRupee(d.trade.net)}</b>${d.trade.status === "open" ? ", still open" : `, ${esc(reasonText(d.trade.reason))}`}`
+    ${d ? `<div class="verdict ${d.trade ? "" : "skip"}">${d.trade ? `Taken as a paper trade: <b class="${pnlCls(d.trade.net)}">${signedRupee(d.trade.net)}</b>${d.trade.status === "open" ? ", still open" : `, ${esc(reasonText(d.trade.reason))}`}${unwatchedText(d.trade) ? " " + unwatchedHTML(d.trade, "· ") : ""}`
       : `<b>Your rules skip this one.</b> ${esc(d.skip.reason)}`}</div>` : ""}
     <div class="small muted">${a.kind ? `<b>${esc(LEVEL_SHORT[a.kind] || a.kind)}.</b> ` : ""}${esc(why)}</div></div>`;
 }
@@ -102,8 +106,9 @@ function paperPosHTML(p) {
   const open = S.paperOpen.has(paperKeyOf(p)), safe = p.worst_case >= 0;
   const stale = p.stale === "price" ? `<span class="chip a" title="No new option price for over a minute. The stop-loss and target are checked again when prices come back.">price not updating</span>`
     : p.stale === "unclosed" ? `<span class="chip a" title="Live data was off at the exit time. This paper trade is sold at its last seen price when live data starts again.">not closed: live data was off</span>` : "";
+  const slept = unwatchedText(p) ? `<span class="chip a" title="The computer slept while this trade was open, so nothing watched its stop-loss or target. Its result may differ from a watched trade.">${esc(unwatchedText(p))}</span>` : "";
   return `<div class="trade ${p.net >= 0 ? "win" : "loss"}">
-    <div class="alert-head">${sideChip(p.action)}<b class="big link" data-sym="${esc(p.underlying)}" title="Open the chart">${esc(p.underlying)}</b>${stale}<span class="grow"></span>
+    <div class="alert-head">${sideChip(p.action)}<b class="big link" data-sym="${esc(p.underlying)}" title="Open the chart">${esc(p.underlying)}</b>${stale}${slept}<span class="grow"></span>
       <b class="pnl ${pnlCls(p.net)}">${signedRupee(p.net)}</b></div>
     <div class="opt-line"><span class="num">${esc(p.option)}</span><span class="muted small">${plural(p.lots, "lot")} · since ${timeIST(p.opened_at)}${p.qty_open !== p.qty ? ` · ${fmt0(p.qty_open)} of ${fmt0(p.qty)} still held` : ""}</span></div>
     ${priceTrack(p)}
@@ -117,7 +122,7 @@ function paperPosHTML(p) {
 }
 function closedRow(p) {
   return `<button class="arow" data-opentrade="${esc(paperKeyOf(p))}" title="Open this trade"><span class="t muted">${timeIST(p.closed_at || p.opened_at)}</span>
-    <span class="s"><b>${esc(p.underlying)}</b> <span class="${isCall(p.action) ? "up" : "down"}">${isCall(p.action) ? "Call" : "Put"}</span> <span class="muted small">${esc(cap(reasonText(p.reason)))}</span></span>
+    <span class="s"><b>${esc(p.underlying)}</b> <span class="${isCall(p.action) ? "up" : "down"}">${isCall(p.action) ? "Call" : "Put"}</span> <span class="muted small">${esc(cap(reasonText(p.reason)))}</span>${unwatchedText(p) ? " " + unwatchedHTML(p, "· ") : ""}</span>
     <span class="d"><b class="${pnlCls(p.net)}">${signedRupee(p.net)}</b></span><span class="muted x">▸</span></button>`;
 }
 function dayMoney(D) { return (D.realised || 0) + (D.open_pnl || 0); }

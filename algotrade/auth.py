@@ -51,8 +51,45 @@ def get_access_token(secrets: Secrets | None = None, use_cache: bool = True) -> 
     return token
 
 
+REQUEST_TIMEOUT_S = 30   # seconds a Groww call may wait for an answer when the caller sets no time limit
+
+
+def with_time_limits(groww, seconds: float = REQUEST_TIMEOUT_S):
+    """Give every call of a Groww client that takes a `timeout` a time limit, unless the caller sets one.
+    Groww's client waits for ever for an answer by default: on 31 Dec 2026 one option-chain request that never got
+    an answer held the plan build from 10:27 AM into the night. A call that runs out of time raises Groww's timeout
+    error, which the callers already treat as "try again". The client keeps its own type, so code that checks for
+    the Groww SDK (instruments.download) still finds it."""
+    import functools
+    import inspect
+    import types
+
+    for name in dir(type(groww)):
+        if name.startswith("_"):
+            continue
+        raw = inspect.getattr_static(type(groww), name, None)
+        if not isinstance(raw, types.FunctionType):   # plain methods only: no properties, static or class methods
+            continue
+        fn = getattr(groww, name)
+        try:
+            params = list(inspect.signature(fn).parameters)
+        except (TypeError, ValueError):
+            continue
+        if "timeout" not in params:
+            continue
+        at = params.index("timeout")
+
+        def timed(*args, _fn=fn, _at=at, **kwargs):
+            if kwargs.get("timeout") is None and len(args) <= _at:   # not given, by name or by position
+                kwargs["timeout"] = seconds
+            return _fn(*args, **kwargs)
+
+        setattr(groww, name, functools.wraps(fn)(timed))
+    return groww
+
+
 def get_client():
-    """Return a logged-in GrowwAPI client."""
+    """Return a logged-in GrowwAPI client whose calls give up after REQUEST_TIMEOUT_S."""
     from growwapi import GrowwAPI
 
-    return GrowwAPI(get_access_token())
+    return with_time_limits(GrowwAPI(get_access_token()))
